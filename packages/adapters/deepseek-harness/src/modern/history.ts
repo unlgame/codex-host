@@ -1,3 +1,4 @@
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type {
@@ -13,9 +14,9 @@ import type {
   HostThreadSnapshot,
   HostToolExecutionItem,
   HostTurnSnapshot,
-  HostUsage,
   TurnOutcome,
 } from "@codexhost/harness-adapter";
+import { rewriteLocalMediaMarkdown } from "@codexhost/harness-adapter/local-media-markdown";
 import {
   harnessIdSchema,
   hostItemIdSchema,
@@ -31,14 +32,15 @@ import {
   type NativeTurnRef,
 } from "@codexhost/shared-contracts";
 
-import { encodeDeepSeekHarnessModelRef, parseDeepSeekThinkingOptionId } from "../model-catalog.js";
+import {
+  encodeDeepSeekHarnessModelRef,
+  parseDeepSeekThinkingOptionId,
+  type DeepSeekModelIndex,
+} from "../model-catalog.js";
 import {
   isRecord,
-  mergeDeepSeekUsage,
   nonBlankString,
   parseArguments,
-  parseDeepSeekContextWindow,
-  parseDeepSeekUsage,
   projectToolResult,
   projectTurnReason,
   structuredDiffs,
@@ -68,6 +70,7 @@ import {
   ptcDispatchOutput,
 } from "./ptc-dispatch.js";
 import { redactModernCredential } from "./wire.js";
+import { validModernUsage } from "./usage.js";
 
 export const MODERN_HISTORY_MAX_EVENTS = 1_000_000;
 export const MODERN_TOOL_OUTPUT_LIMIT = 64_000;
@@ -75,6 +78,7 @@ export const MODERN_TOOL_OUTPUT_LIMIT = 64_000;
 const DEEPSEEK_HARNESS_ID = harnessIdSchema.parse("deepseek-harness");
 
 const KNOWN_EVENT_TYPES = new Set([
+  "action-cards/decision",
   "agent-preset/selected",
   "agent/inbox/spliced",
   "approval/asked",
@@ -121,6 +125,7 @@ const KNOWN_EVENT_TYPES = new Set([
   "team/member",
   "team/message/delivered",
   "team/message/queued",
+  "team/mode",
   "team/task",
   "todo/write",
   "tool-workflow/agent-end",
@@ -136,6 +141,7 @@ const KNOWN_EVENT_TYPES = new Set([
   "user/message",
   "web/deepseek-search-llm-request",
   "working-directory/change",
+  "workspace-root/change",
   "workspace/changes",
 ]);
 
@@ -328,6 +334,8 @@ export class ModernEventValidator {
         validateImageOffload(data, trace);
         return;
       case "workspace/changes":
+      case "workspace-root/change":
+      case "action-cards/decision":
         return;
       case "working-directory/change":
         exactKeys(data, ["cwd"]);
@@ -357,6 +365,11 @@ export class ModernEventValidator {
       case "plan/mode":
         exactKeys(data, ["active"]);
         if (typeof data.active !== "boolean") fail("Modern history plan/mode is malformed");
+        return;
+      // DSH 0.2.2-rc.2 records the per-Session Team selection as a required log-only event.
+      case "team/mode":
+        exactKeys(data, ["enabled"]);
+        if (typeof data.enabled !== "boolean") fail("Modern history team/mode is malformed");
         return;
       case "sandbox/mode":
         requiredOptionalKeys(data, ["mode"], ["source"]);
@@ -707,8 +720,6 @@ export interface ModernHistoryProjection {
   readonly lastSeq: number;
   readonly effectiveModel: HarnessModelRef | undefined;
   readonly effectiveThinkingOptionId: HarnessThinkingOptionId | undefined;
-  readonly contextWindowTokens: number | undefined;
-  readonly usage: HostUsage | null;
   readonly incompleteTurn: ModernIncompleteTurn | undefined;
 }
 
@@ -777,10 +788,21 @@ export interface ProjectModernHistoryInput {
   readonly events: readonly ModernJournalEvent[];
   readonly harnessId?: HarnessId;
   readonly fallbackModel?: HarnessModelRef;
+  readonly modelIndex?: DeepSeekModelIndex;
   readonly fallbackThinkingOptionId?: HarnessThinkingOptionId;
   readonly toolOutputLimit?: number;
   readonly maxEvents?: number;
   readonly profile?: DeepSeekModernProfile;
+  /**
+   * Session working directory from the journal header. Relative media paths in agent messages
+   * resolve against it when {@link media} is on.
+   */
+  readonly cwd?: string;
+  /**
+   * Rewrite local media in agent messages exactly as live output does, so a reloaded Thread
+   * shows the same images. Defaults to on when `cwd` is given.
+   */
+  readonly media?: boolean;
 }
 
 /** Strictly validate and project one complete authoritative Modern journal prefix. */
@@ -798,28 +820,14 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
   let active: HistoryTurn | null = null;
   let effectiveModel = input.fallbackModel;
   let effectiveThinkingOptionId = input.fallbackThinkingOptionId;
-  let contextWindowTokens: number | undefined;
-  let usage: HostUsage | null = null;
-  const rawUsageByStep = new Map<string, unknown>();
-
-  const rebuildUsage = (): void => {
-    usage = null;
-    for (const raw of rawUsageByStep.values()) {
-      const parsed = parseDeepSeekUsage(raw, contextWindowTokens);
-      if (parsed) usage = mergeDeepSeekUsage(usage, parsed);
-    }
-  };
-  const recordSettlementUsage = (data: Record<string, unknown>, eventSeq: number): void => {
-    const raw = profile.settlementUsage(data);
-    if (!validUsage(raw) || !parseDeepSeekUsage(raw, contextWindowTokens)) return;
-    rawUsageByStep.set(`settlement:${eventSeq}`, raw);
-    rebuildUsage();
-  };
+  let workingDirectory = input.cwd;
+  const media = input.media ?? input.cwd !== undefined;
 
   for (const [index, event] of input.events.entries()) {
     validator.accept(event);
     if (!KNOWN_EVENT_TYPES.has(event.type) || !isRecord(event.data)) continue;
     const data = event.data;
+    workingDirectory = modernWorkingDirectory(workingDirectory, event);
     switch (event.type) {
       case "turn/start":
         active = {
@@ -834,23 +842,19 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
         };
         break;
       case "model/selection": {
-        const selection = selectionFrom(data);
+        const selection = selectionFrom(data, input.modelIndex);
         effectiveModel = selection.model;
         effectiveThinkingOptionId = selection.thinking;
         if (active) active.model = selection.model;
         break;
       }
       case "request/header": {
-        const selection = selectionFromHeader(data);
+        const selection = selectionFromHeader(data, input.modelIndex);
         effectiveModel = selection.model;
         effectiveThinkingOptionId = selection.thinking;
         if (active) active.model = selection.model;
         break;
       }
-      case "request/context":
-        contextWindowTokens = parseDeepSeekContextWindow(data.contextWindow);
-        rebuildUsage();
-        break;
       case "user/message":
         if (
           active &&
@@ -861,13 +865,16 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
           active.input.push(...textInputs(data.content));
         }
         break;
-      case "assistant/attempt":
-        recordSettlementUsage(data, event.seq);
-        break;
       case "assistant/message":
         if (event.surfaceOp === "append") {
-          recordSettlementUsage(data, event.seq);
-          if (active) projectAssistantMessage(active, input.sessionId, data);
+          if (active) {
+            projectAssistantMessage(
+              active,
+              input.sessionId,
+              data,
+              media ? modernMediaRoots(workingDirectory, input.cwd) : undefined,
+            );
+          }
         }
         break;
       case "compaction/start":
@@ -962,8 +969,6 @@ export function projectModernHistory(input: ProjectModernHistoryInput): ModernHi
     lastSeq: input.events.length - 1,
     effectiveModel,
     effectiveThinkingOptionId,
-    contextWindowTokens,
-    usage,
     incompleteTurn: active
       ? { turn: active.turn, events: input.events.slice(active.startIndex) }
       : undefined,
@@ -1002,10 +1007,43 @@ export function modernItemId(sessionId: string, key: string): HostItemId {
   return hostItemIdSchema.parse(`dsh-modern:${sessionId}:${key}`);
 }
 
+/**
+ * Working directory after `event`. DSH records each change its `working_directory` tool made, and
+ * from 0.3.0 each move of the Session to another directory, such as a worktree.
+ */
+export function modernWorkingDirectory(
+  current: string | undefined,
+  event: ModernJournalEvent,
+): string | undefined {
+  if (
+    (event.type !== "working-directory/change" && event.type !== "workspace-root/change") ||
+    !isRecord(event.data) ||
+    typeof event.data.cwd !== "string"
+  ) {
+    return current;
+  }
+  const next = event.data.cwd;
+  if (path.isAbsolute(next)) return path.resolve(next);
+  return current === undefined ? undefined : path.resolve(current, next);
+}
+
+/** Directories that resolve a relative media path: the current, then the Session's. */
+export function modernMediaRoots(
+  workingDirectory: string | undefined,
+  sessionDirectory: string | undefined,
+): string[] {
+  return [
+    ...new Set(
+      [workingDirectory ?? sessionDirectory, sessionDirectory].filter((root) => root !== undefined),
+    ),
+  ];
+}
+
 function projectAssistantMessage(
   turn: HistoryTurn,
   sessionId: string,
   data: Record<string, unknown>,
+  mediaRoots: readonly string[] | undefined,
 ): void {
   const message = data.message as Record<string, unknown>;
   if (Array.isArray(message.content)) {
@@ -1035,7 +1073,7 @@ function projectAssistantMessage(
     const item: HostAgentMessageItem = {
       type: "agentMessage",
       itemId: modernItemId(sessionId, `turn:${turn.turn}:step:${String(data.step)}:assistant`),
-      text,
+      text: mediaRoots ? rewriteLocalMediaMarkdown(text, mediaRoots) : text,
     };
     turn.items.push({ item, outcome: { status: "succeeded" } });
   }
@@ -1184,25 +1222,34 @@ function incompleteToolOutcome(toolName: string): HostItemOutcome {
   };
 }
 
-function selectionFrom(data: Record<string, unknown>): {
+function selectionFrom(
+  data: Record<string, unknown>,
+  index?: DeepSeekModelIndex,
+): {
   model: HarnessModelRef;
   thinking: HarnessThinkingOptionId | undefined;
 } {
   return {
-    model: encodeDeepSeekHarnessModelRef({
-      provider: data.provider as string,
-      model: data.model as string,
-    }),
+    model: encodeDeepSeekHarnessModelRef(
+      {
+        provider: data.provider as string,
+        model: data.model as string,
+      },
+      index,
+    ),
     thinking: parseDeepSeekThinkingOptionId(data.reasoningEffort as string | undefined),
   };
 }
 
-function selectionFromHeader(data: Record<string, unknown>): {
+function selectionFromHeader(
+  data: Record<string, unknown>,
+  index?: DeepSeekModelIndex,
+): {
   model: HarnessModelRef;
   thinking: HarnessThinkingOptionId | undefined;
 } {
   const header = data.header as Record<string, unknown>;
-  return selectionFrom(header.config as Record<string, unknown>);
+  return selectionFrom(header.config as Record<string, unknown>, index);
 }
 
 function textInputs(value: unknown): HostTextInput[] {
@@ -1338,30 +1385,9 @@ function requiredFields(value: Record<string, unknown>, fields: readonly string[
 }
 
 function validateUsage(value: unknown): void {
-  if (!validUsage(value)) fail("Modern history usage is malformed");
-}
-
-function validUsage(value: unknown): value is Record<string, unknown> {
-  if (!isRecord(value)) return false;
-  const fields = [
-    "inputTokens",
-    "outputTokens",
-    "totalTokens",
-    "cacheReadTokens",
-    "cacheWriteTokens",
-    "reasoningTokens",
-  ] as const;
-  if (
-    Reflect.ownKeys(value).some((key) => typeof key !== "string" || !fields.includes(key as never))
-  ) {
-    return false;
+  if (!validModernUsage(value)) {
+    fail("Modern history usage is malformed");
   }
-  if (!nonNegativeSafeInteger(value.inputTokens) || !nonNegativeSafeInteger(value.outputTokens)) {
-    return false;
-  }
-  return fields
-    .slice(2)
-    .every((field) => value[field] === undefined || nonNegativeSafeInteger(value[field]));
 }
 
 function validateTurnReason(value: unknown): void {
@@ -1393,24 +1419,7 @@ function validateTurnReason(value: unknown): void {
       return;
     case "error":
       exactKeys(value, ["kind", "error"]);
-      if (!isRecord(value.error)) fail("Modern history Turn error is malformed");
-      requiredOptionalKeys(
-        value.error,
-        ["message", "code"],
-        ["status", "providerRetryAfterMs", "requestId"],
-      );
-      if (typeof value.error.message !== "string" || typeof value.error.code !== "string") {
-        fail("Modern history Turn error is malformed");
-      }
-      if (value.error.status !== undefined) {
-        nonNegativeInteger(value.error.status, "Turn error status");
-      }
-      if (value.error.providerRetryAfterMs !== undefined) {
-        nonNegativeInteger(value.error.providerRetryAfterMs, "Turn error providerRetryAfterMs");
-      }
-      if (value.error.requestId !== undefined) {
-        requiredString(value.error.requestId, "Turn error requestId");
-      }
+      validateLlmFailure(value.error, "Turn error");
       return;
     default:
       fail("Modern history contains an unknown required Turn outcome");
@@ -1486,13 +1495,26 @@ function validateInboxSplice(data: Record<string, unknown>, profile: DeepSeekMod
 }
 
 function validateApprovalAsked(data: Record<string, unknown>): void {
-  requiredOptionalKeys(data, ["id", "toolName"], ["callId", "reason"]);
+  requiredOptionalKeys(data, ["id", "toolName"], ["callId", "reason", "displayReason"]);
   requiredString(data.id, "approval/asked id");
   requiredString(data.toolName, "approval/asked toolName");
   if (data.callId !== undefined) requiredString(data.callId, "approval/asked callId");
   if (data.reason !== undefined && typeof data.reason !== "string") {
     fail("Modern history approval/asked reason is malformed");
   }
+  if (data.displayReason !== undefined && !isApprovalDisplayReason(data.displayReason)) {
+    fail("Modern history approval/asked displayReason is malformed");
+  }
+}
+
+function isApprovalDisplayReason(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return false;
+  return entries.every(
+    ([locale, text]) =>
+      locale.length > 0 && typeof text === "string" && text.length > 0 && nonBlankString(text),
+  );
 }
 
 function validateApprovalDecided(data: Record<string, unknown>): void {

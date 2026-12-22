@@ -5,6 +5,7 @@ import {
   discoverHarnessPlugins,
   readPluginIcon,
 } from "@codexhost/harness-plugin-files";
+import type { HarnessPluginDescriptor } from "@codexhost/shared-contracts";
 
 import { dataDirectory } from "./paths.js";
 
@@ -19,7 +20,10 @@ export interface ConsoleHarness {
   launchCommand: boolean;
   links: { documentation?: string | undefined; installation?: string | undefined } | null;
   icon: string | null;
+  iconStyle: HarnessPluginDescriptor["iconStyle"] | null;
   launchPath: string | null;
+  /** Why the saved launch settings cannot be read; saving or resetting replaces them. */
+  launchPathError: string | null;
 }
 
 /**
@@ -64,10 +68,16 @@ export interface ConsoleHarnesses {
 export function createConsoleHarnesses(
   roots: readonly string[],
   environment: NodeJS.ProcessEnv = process.env,
+  sharedChunkRoots?: readonly string[],
 ): ConsoleHarnesses {
   const store = new HarnessLaunchSettingsStore(environment);
   const list = async (): Promise<ConsoleHarness[]> => {
-    const { plugins } = await discoverHarnessPlugins(roots);
+    const { plugins } = await discoverHarnessPlugins(
+      roots,
+      undefined,
+      undefined,
+      sharedChunkRoots !== undefined ? { sharedChunkRoots } : undefined,
+    );
     const seen = new Set<string>();
     const harnesses: ConsoleHarness[] = [];
     for (const plugin of plugins) {
@@ -78,12 +88,15 @@ export function createConsoleHarnesses(
       const icon = manifest.icon
         ? await readPluginIcon(plugin.root, manifest.icon).catch(() => null)
         : null;
-      const launchPath = manifest.launchCommand
-        ? await store.get(manifest.id).then(
-            (settings) => settings.path,
-            () => null,
-          )
-        : null;
+      let launchPath: string | null = null;
+      let launchPathError: string | null = null;
+      if (manifest.launchCommand) {
+        try {
+          launchPath = (await store.get(manifest.id)).path;
+        } catch (error) {
+          launchPathError = error instanceof Error ? error.message : String(error);
+        }
+      }
       harnesses.push({
         id: manifest.id,
         name: manifest.name,
@@ -92,7 +105,9 @@ export function createConsoleHarnesses(
         launchCommand: manifest.launchCommand === true,
         links: manifest.links ?? null,
         icon,
+        iconStyle: manifest.iconStyle ?? null,
         launchPath,
+        launchPathError,
       });
     }
     return harnesses.sort(
@@ -110,7 +125,7 @@ export function createConsoleHarnesses(
       }
       try {
         const settings = await store.set(id, value);
-        return { ...harness, launchPath: settings.path };
+        return { ...harness, launchPath: settings.path, launchPathError: null };
       } catch (error) {
         throw new ConsoleHarnessError(400, error instanceof Error ? error.message : String(error));
       }

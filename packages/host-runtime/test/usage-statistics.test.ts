@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   HarnessUsageEntry,
@@ -21,11 +31,40 @@ import {
 
 import { ModelPriceCatalog } from "../src/model-prices.js";
 import { UsageStatistics, usageEntryCostUsd } from "../src/usage-statistics.js";
+import {
+  forEachDeduplicatedHarnessEntry,
+  readPersistedHarnessCache,
+} from "../src/usage-statistics-store.js";
 import type { UsageSessionTitleRecord } from "../src/usage-session-titles.js";
 import { createFixture, stopFixture, writeRequest } from "./app-server-host-fixture.js";
 
 const NOW = new Date(2026, 9, 5, 12).getTime();
 const DAY = 24 * 60 * 60 * 1000;
+const IDLE = 10 * 60 * 1000;
+
+function persistedEntryIds(filePath: string): string[] {
+  const db = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    const rows = db
+      .prepare("SELECT id FROM entries ORDER BY source_ord ASC, entry_ord ASC")
+      .all() as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  } finally {
+    db.close();
+  }
+}
+
+function persistedCanonicalIds(filePath: string): string[] {
+  const db = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    const rows = db
+      .prepare("SELECT id FROM canonical_entries ORDER BY source_ord ASC, entry_ord ASC")
+      .all() as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  } finally {
+    db.close();
+  }
+}
 
 function entry(
   id: string,
@@ -76,6 +115,7 @@ beforeEach(async () => {
   );
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -224,9 +264,18 @@ describe("UsageStatistics", () => {
     vi.spyOn(storage, "listSources").mockReturnValueOnce(pending.promise);
     now += 11_000;
     expect((await stats.get("all")).reading.complete).toBe(false);
-    pending.resolve([]);
-    await stats.settled();
-    expect((await stats.get("all")).reading.complete).toBe(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const progress = stats.get({ range: "all", waitForRefresh: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await progress).reading.complete).toBe(false);
+    vi.useRealTimers();
+    storage.sources.set("new", { fingerprint: "1", entries: [entry("new")] });
+    const followUp = stats.get({ range: "all", waitForRefresh: true });
+    pending.resolve(await storage.listSources());
+    expect(await followUp).toMatchObject({
+      reading: { complete: true, read: 1, sources: 1 },
+      totals: { requests: 1 },
+    });
     stats.close();
   });
 
@@ -512,6 +561,48 @@ describe("UsageStatistics", () => {
     expect(missing).not.toHaveBeenCalled();
   });
 
+  it("counts cache reads with unknown writes only for the cache hit rate", async () => {
+    const entries = [
+      entry("read-only", {
+        inputTokens: 1_000,
+        cachedInputTokens: 900,
+        cacheWriteInputTokens: undefined,
+      }),
+      entry("zero-read", {
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: undefined,
+      }),
+      entry("unknown", {
+        inputTokens: 250,
+        cachedInputTokens: undefined,
+        cacheWriteInputTokens: undefined,
+      }),
+    ];
+    const stats = statistics();
+    stats.attach(() => [
+      {
+        harness: "antigravity",
+        capability: new FakeStorage(new Map([["one", { fingerprint: "1", entries }]])),
+      },
+    ]);
+
+    const result = await settledGet(stats);
+
+    expect(result.totals).toMatchObject({
+      inputTokens: 1_750,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      cacheKnownInputTokens: 0,
+      cacheHitCachedInputTokens: 900,
+      cacheHitInputTokens: 1_500,
+    });
+    expect(result.byHarness[0]).toMatchObject({
+      cacheHitCachedInputTokens: 900,
+      cacheHitInputTokens: 1_500,
+    });
+  });
+
   it("does not treat unknown cache counts or cache prices as zero", () => {
     const price = { input: 1, output: 2 };
     expect(usageEntryCostUsd(price, entry("x", { cachedInputTokens: undefined }))).toBeNull();
@@ -529,31 +620,353 @@ describe("UsageStatistics", () => {
     ).toBeCloseTo(0.05 + 0.5 + 0.2 + 2, 10);
   });
 
-  it("reads a source again only when its fingerprint changes, and survives a restart", async () => {
+  it("reads a source only once asked and when its fingerprint changes, and survives an idle release and a restart", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let now = NOW;
     const storage = new FakeStorage(
       new Map([
         ["one", { fingerprint: "1", entries: [entry("a")] }],
         ["two", { fingerprint: "1", entries: [entry("b")] }],
       ]),
     );
-    const stats = statistics();
+    const cache = path.join(directory, "usage-statistics", "v9");
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory }),
+      now: () => now,
+    });
     stats.attach(() => [{ harness: "claude-code", capability: storage }]);
+    // Attached sources are left alone until statistics are asked for.
+    await vi.advanceTimersByTimeAsync(IDLE);
+    expect(storage.reads).toEqual([]);
     const first = await settledGet(stats);
     expect(storage.reads).toEqual(["one", "two"]);
-    expect(await readdir(path.join(directory, "usage-statistics", "v7"))).toEqual([
-      "claude-code.json",
-    ]);
+    expect(await readdir(cache)).toEqual(["claude-code.sqlite"]);
+
+    // After ten idle minutes the next request answers from the disk cache alone.
+    now += IDLE;
+    await vi.advanceTimersByTimeAsync(IDLE);
+    expect({ ...(await stats.get("all")), reading: first.reading }).toEqual(first);
+    await stats.settled();
+    expect(storage.reads).toEqual(["one", "two"]);
+
+    // Nothing stays in memory: without the disk cache every source is read again.
+    now += IDLE;
+    await vi.advanceTimersByTimeAsync(IDLE);
+    await rm(cache, { recursive: true });
+    expect(await settledGet(stats)).toEqual(first);
+    expect(storage.reads).toEqual(["one", "two", "one", "two"]);
+    stats.close();
 
     // A new runtime starts from the cache and reads only what changed.
     storage.sources.set("two", { fingerprint: "2", entries: [entry("b"), entry("c")] });
     storage.sources.delete("one");
-    const later = statistics(NOW + 60 * 1000);
+    const later = statistics(now + 60 * 1000);
     later.attach(() => [{ harness: "claude-code", capability: storage }]);
     const second = await settledGet(later);
-    expect(storage.reads).toEqual(["one", "two", "two"]);
+    expect(storage.reads).toEqual(["one", "two", "one", "two", "two"]);
     expect(first.totals.requests).toBe(2);
     expect(second.totals.requests).toBe(2);
     expect(second.byHarness.map((row) => row.harness)).toEqual(["claude-code"]);
+  });
+
+  it("flushes incremental staged upserts and deletes on an already-persisted Harness at batch end and preserves backoff on write failure", async () => {
+    let now = NOW;
+    const diagnose = vi.fn();
+    const sourceMap = new Map<string, { fingerprint: string; entries: HarnessUsageEntry[] }>([
+      [
+        "parent",
+        {
+          fingerprint: "fp-1",
+          entries: [entry("shared-req", { occurredAtMs: NOW - 45 * DAY }), entry("parent-only")],
+        },
+      ],
+      [
+        "fork",
+        {
+          fingerprint: "fp-1",
+          entries: [entry("shared-req", { occurredAtMs: NOW - DAY })],
+        },
+      ],
+    ]);
+    const storage = new FakeStorage(sourceMap);
+    const cacheFile = path.join(directory, "usage-statistics", "v9", "pi.sqlite");
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory }),
+      now: () => now,
+      diagnose,
+    });
+    stats.attach(() => [{ harness: "pi", capability: storage }]);
+    try {
+      await settledGet(stats);
+      expect(persistedCanonicalIds(cacheFile)).toEqual(["shared-req", "parent-only"]);
+      expect((await stats.get("7d")).totals.requests).toBe(1);
+
+      // Incremental upsert within 60s flushes immediately at batch end into canonical_entries,
+      // keeping global cross-source fork dedup intact.
+      now += 11_000;
+      sourceMap.set("fork", {
+        fingerprint: "fp-2",
+        entries: [
+          entry("shared-req", { occurredAtMs: NOW - DAY }),
+          entry("fork-new", { occurredAtMs: NOW - DAY }),
+        ],
+      });
+      await settledGet(stats);
+      expect(persistedCanonicalIds(cacheFile)).toEqual(["shared-req", "parent-only", "fork-new"]);
+      expect((await stats.get("7d")).totals.requests).toBe(2);
+      expect((await stats.get("all")).totals.requests).toBe(3);
+
+      // A newly appended earlier copy wins, even when the fork is already canonical.
+      now += 11_000;
+      sourceMap.set("parent", {
+        fingerprint: "fp-2",
+        entries: [
+          entry("shared-req", { occurredAtMs: NOW - 45 * DAY }),
+          entry("parent-only"),
+          entry("fork-new", { occurredAtMs: NOW - 45 * DAY }),
+        ],
+      });
+      expect((await settledGet(stats, "7d")).totals.requests).toBe(1);
+      expect(persistedCanonicalIds(cacheFile)).toEqual(["shared-req", "parent-only", "fork-new"]);
+
+      // Identical IDs are not enough to reuse a prefix. A rewrite can also truncate the tail.
+      now += 11_000;
+      sourceMap.set("parent", {
+        fingerprint: "fp-3",
+        entries: [
+          entry("shared-req", { occurredAtMs: NOW - 45 * DAY }),
+          entry("parent-only", { credits: 0.5 }),
+        ],
+      });
+      const rewritten = await settledGet(stats, "7d");
+      expect(rewritten.totals.requests).toBe(2);
+      expect(rewritten.credits).toMatchObject([{ credits: 0.5 }]);
+
+      // Source deletion within 60s also flushes at batch end and re-elects fork's shared-req as canonical.
+      now += 11_000;
+      sourceMap.delete("parent");
+      await settledGet(stats);
+      expect(persistedCanonicalIds(cacheFile)).toEqual(["shared-req", "fork-new"]);
+      // Fork's copy (NOW - DAY) is now canonical, so 7d includes both requests.
+      expect((await stats.get("7d")).totals.requests).toBe(2);
+
+      // Write failure on batch-end flush keeps staged data readable and backs off for 60s.
+      const backup = `${cacheFile}.bak`;
+      const origReadSource = storage.readSource.bind(storage);
+      vi.spyOn(storage, "readSource").mockImplementationOnce(async (id, signal) => {
+        const entries = await origReadSource(id, signal);
+        await rename(cacheFile, backup);
+        await mkdir(path.join(cacheFile, "blocker"), { recursive: true });
+        return entries;
+      });
+      now += 11_000;
+      sourceMap.set("fork", {
+        fingerprint: "fp-3",
+        entries: [
+          entry("shared-req", { occurredAtMs: NOW - DAY }),
+          entry("fork-new", { occurredAtMs: NOW - DAY }),
+          entry("staged-fallback", { occurredAtMs: NOW }),
+        ],
+      });
+      await settledGet(stats);
+      expect(diagnose).toHaveBeenCalledTimes(1);
+      await rm(cacheFile, { recursive: true, force: true });
+      await rename(backup, cacheFile);
+      // Still served from staged fallback while not yet persisted on disk.
+      expect(persistedEntryIds(cacheFile)).not.toContain("staged-fallback");
+      expect((await stats.get("all")).totals.requests).toBe(3);
+
+      // Within 60s backoff window, another incremental change must not retry disk writes.
+      now += 15_000;
+      sourceMap.set("fork", {
+        fingerprint: "fp-4",
+        entries: [
+          entry("shared-req", { occurredAtMs: NOW - DAY }),
+          entry("fork-new", { occurredAtMs: NOW - DAY }),
+          entry("staged-fallback", { occurredAtMs: NOW }),
+          entry("staged-backoff", { occurredAtMs: NOW }),
+        ],
+      });
+      await settledGet(stats);
+      expect(diagnose).toHaveBeenCalledTimes(1);
+      expect(persistedEntryIds(cacheFile)).not.toContain("staged-backoff");
+      expect((await stats.get("all")).totals.requests).toBe(4);
+
+      // Once 60s pass since the failed attempt, the next refresh flushes cleanly.
+      now += 46_000;
+      await settledGet(stats);
+      expect(persistedEntryIds(cacheFile)).toContain("staged-fallback");
+      expect(persistedEntryIds(cacheFile)).toContain("staged-backoff");
+      expect((await stats.get("all")).totals.requests).toBe(4);
+    } finally {
+      stats.close();
+    }
+  });
+
+  it("checkpoints parsed sources to disk periodically before a long Harness scan finishes", async () => {
+    let now = NOW;
+    const third = Promise.withResolvers<HarnessUsageEntry[]>();
+    const secondDone = Promise.withResolvers<undefined>();
+    const sources: HarnessUsageSource[] = [
+      { id: "first", fingerprint: "1" },
+      { id: "second", fingerprint: "1" },
+      { id: "third", fingerprint: "1" },
+    ];
+    const capability: HarnessUsageStatisticsCapability = {
+      listSources: async () => sources,
+      readSource: async (id) => {
+        if (id === "first") return [entry("e1")];
+        if (id === "second") {
+          await new Promise((resolve) => setImmediate(resolve));
+          now += 61_000;
+          return [entry("e2")];
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+        secondDone.resolve(undefined);
+        return third.promise;
+      },
+    };
+    const cacheFile = path.join(directory, "usage-statistics", "v9", "codex-usage.sqlite");
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory }),
+      now: () => now,
+    });
+    stats.attach(() => [{ harness: "codex-usage", capability }]);
+    try {
+      await stats.get("all");
+      await secondDone.promise;
+      await vi.waitFor(
+        () => {
+          const persisted = persistedEntryIds(cacheFile);
+          expect(persisted).toContain("e1");
+          expect(persisted).toContain("e2");
+        },
+        { timeout: 5_000 },
+      );
+      third.resolve([entry("e3")]);
+      await stats.settled();
+      expect((await stats.get("all")).totals.requests).toBe(3);
+    } finally {
+      stats.close();
+    }
+  });
+
+  it("backs off for the persist interval after a failed checkpoint write and retries while staying dirty", async () => {
+    let now = NOW;
+    const firstFailed = Promise.withResolvers<undefined>();
+    const diagnose = vi.fn(() => {
+      firstFailed.resolve(undefined);
+    });
+    let sources: HarnessUsageSource[] = [{ id: "seed", fingerprint: "1" }];
+    const second = Promise.withResolvers<HarnessUsageEntry[]>();
+    const third = Promise.withResolvers<HarnessUsageEntry[]>();
+    const fourth = Promise.withResolvers<HarnessUsageEntry[]>();
+    const fifth = Promise.withResolvers<HarnessUsageEntry[]>();
+    const capability: HarnessUsageStatisticsCapability = {
+      listSources: async () => sources,
+      readSource: async (id) => {
+        if (id === "seed") return [entry("seed")];
+        if (id === "first") return [entry("e1")];
+        if (id === "second") return second.promise;
+        if (id === "third") return third.promise;
+        if (id === "fourth") return fourth.promise;
+        return fifth.promise;
+      },
+    };
+    const cacheFile = path.join(directory, "usage-statistics", "v9", "codex-usage.sqlite");
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory }),
+      now: () => now,
+      diagnose,
+    });
+    stats.attach(() => [{ harness: "codex-usage", capability }]);
+    try {
+      await settledGet(stats);
+      expect(persistedEntryIds(cacheFile)).toContain("seed");
+
+      // Block rename onto the cache path with a non-empty directory so checkpoint persist fails.
+      await rm(cacheFile);
+      await mkdir(path.join(cacheFile, "blocker"), { recursive: true });
+      sources = [
+        { id: "seed", fingerprint: "1" },
+        { id: "first", fingerprint: "1" },
+        { id: "second", fingerprint: "1" },
+        { id: "third", fingerprint: "1" },
+        { id: "fourth", fingerprint: "1" },
+        { id: "fifth", fingerprint: "1" },
+      ];
+      now += 61_000;
+      await stats.get("all");
+      await firstFailed.promise;
+      expect(diagnose).toHaveBeenCalledTimes(1);
+
+      // Within the 60s interval after the failed attempt, later sources must not retry persisting.
+      now += 30_000;
+      second.resolve([entry("e2")]);
+      third.resolve([entry("e3")]);
+      await vi.waitFor(async () => expect((await stats.get("all")).totals.requests).toBe(4));
+      expect(diagnose).toHaveBeenCalledTimes(1);
+
+      // Once 60s have passed since the failed attempt, dirty state triggers a retry that persists.
+      await rm(cacheFile, { recursive: true, force: true });
+      now += 30_000;
+      fourth.resolve([entry("e4")]);
+      await vi.waitFor(
+        () => {
+          const persisted = persistedEntryIds(cacheFile);
+          expect(persisted).toContain("seed");
+          expect(persisted).toContain("e1");
+          expect(persisted).toContain("e2");
+          expect(persisted).toContain("e3");
+        },
+        { timeout: 5_000 },
+      );
+
+      fifth.resolve([entry("e5")]);
+      await stats.settled();
+      expect(diagnose).toHaveBeenCalledTimes(1);
+      expect((await stats.get("all")).totals.requests).toBe(6);
+    } finally {
+      stats.close();
+    }
+  });
+
+  it("reparses unchanged native sources instead of retaining a v8 cache", async () => {
+    const storage = new FakeStorage(
+      new Map([["one", { fingerprint: "1", entries: [entry("a")] }]]),
+    );
+    const first = statistics();
+    first.attach(() => [{ harness: "antigravity", capability: storage }]);
+    await settledGet(first);
+    await rename(
+      path.join(directory, "usage-statistics", "v9"),
+      path.join(directory, "usage-statistics", "v8"),
+    );
+    storage.reads.length = 0;
+    storage.sources.set("one", { fingerprint: "1", entries: [entry("a"), entry("b")] });
+    const next = statistics();
+    next.attach(() => [{ harness: "antigravity", capability: storage }]);
+    expect((await settledGet(next)).totals.requests).toBe(2);
+    expect(storage.reads).toEqual(["one"]);
+  });
+
+  it("removes caches older than the previous format and keeps the previous and newer ones", async () => {
+    const root = path.join(directory, "usage-statistics");
+    for (const name of ["v1", "v7", "v8", "v10"]) {
+      await mkdir(path.join(root, name), { recursive: true });
+      await writeFile(path.join(root, name, "pi.json"), "{}");
+    }
+    const storage = new FakeStorage(
+      new Map([["one", { fingerprint: "1", entries: [entry("a")] }]]),
+    );
+    const usage = statistics();
+    usage.attach(() => [{ harness: "antigravity", capability: storage }]);
+    await settledGet(usage);
+    expect((await readdir(root)).sort()).toEqual(["v10", "v8", "v9"]);
   });
 
   it("rebuilds a deleted or broken cache from native storage", async () => {
@@ -563,10 +976,244 @@ describe("UsageStatistics", () => {
     const stats = statistics();
     stats.attach(() => [{ harness: "pi", capability: storage }]);
     const before = await settledGet(stats);
-    await writeFile(path.join(directory, "usage-statistics", "v7", "pi.json"), "{broken");
+    await writeFile(path.join(directory, "usage-statistics", "v9", "pi.sqlite"), "{broken");
     const again = statistics();
     again.attach(() => [{ harness: "pi", capability: storage }]);
     expect((await settledGet(again)).totals).toEqual(before.totals);
+  });
+
+  it("streams multi-source SQLite history incrementally across updates, forks, and date ranges", async () => {
+    const totalSources = 24;
+    const perSource = 250;
+    const sourceMap = new Map<string, { fingerprint: string; entries: HarnessUsageEntry[] }>();
+    for (let s = 0; s < totalSources; s += 1) {
+      const items: HarnessUsageEntry[] = [];
+      for (let i = 0; i < perSource; i += 1) {
+        const ageDays = s < 4 ? 0 : 45;
+        items.push(
+          entry(`req-${s}-${i}`, {
+            occurredAtMs: NOW - ageDays * DAY - i * 1_000,
+            sessionId: `sess-${s}`,
+            cwd: `/work/proj-${s % 3}`,
+          }),
+        );
+      }
+      sourceMap.set(`source-${s}`, { fingerprint: "fp-1", entries: items });
+    }
+    // Fork source-0 so its 250 entries repeat in fork-0 plus 5 new entries.
+    sourceMap.set("fork-0", {
+      fingerprint: "fp-1",
+      entries: [
+        ...sourceMap.get("source-0")!.entries,
+        ...Array.from({ length: 5 }, (_, idx) =>
+          entry(`fork-extra-${idx}`, { occurredAtMs: NOW - idx * 1_000, sessionId: "sess-fork" }),
+        ),
+      ],
+    });
+
+    const storage = new FakeStorage(sourceMap);
+    const stats = statistics();
+    stats.attach(() => [{ harness: "pi", capability: storage }]);
+    try {
+      const all = await settledGet(stats);
+      expect(all.totals.requests).toBe(totalSources * perSource + 5);
+      const sevenDays = await stats.get("7d");
+      expect(sevenDays.totals.requests).toBe(4 * perSource + 5);
+
+      // Restart from SQLite cache: only modified source-1 and removed source-2 touch native storage.
+      storage.reads.length = 0;
+      sourceMap.delete("source-2");
+      sourceMap.set("source-1", {
+        fingerprint: "fp-2",
+        entries: [
+          ...sourceMap.get("source-1")!.entries,
+          entry("req-1-extra", { occurredAtMs: NOW }),
+        ],
+      });
+      const restarted = statistics(NOW + 65_000);
+      restarted.attach(() => [{ harness: "pi", capability: storage }]);
+      try {
+        const updated = await settledGet(restarted);
+        expect(storage.reads).toEqual(["source-1"]);
+        expect(updated.totals.requests).toBe((totalSources - 1) * perSource + 5 + 1);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      stats.close();
+    }
+  });
+
+  it("preserves global source-order deduplication when a fork rewrites timestamps and recovers from warm cache deletion", async () => {
+    let now = NOW;
+    // Parent recorded request 45 days ago; fork copied the same request ID with yesterday's timestamp.
+    const sourceMap = new Map<string, { fingerprint: string; entries: HarnessUsageEntry[] }>([
+      [
+        "parent",
+        {
+          fingerprint: "fp-1",
+          entries: [entry("shared-prompt", { occurredAtMs: NOW - 45 * DAY })],
+        },
+      ],
+      [
+        "fork",
+        {
+          fingerprint: "fp-1",
+          entries: [entry("shared-prompt", { occurredAtMs: NOW - DAY })],
+        },
+      ],
+    ]);
+    const storage = new FakeStorage(sourceMap);
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory }),
+      now: () => now,
+    });
+    stats.attach(() => [{ harness: "grok", capability: storage }]);
+    try {
+      // Persisted canonical_entries path: parent (45d ago) wins dedup, so 7d must report 0 requests.
+      const allPersisted = await settledGet(stats);
+      expect(allPersisted.totals.requests).toBe(1);
+      expect((await stats.get("7d")).totals.requests).toBe(0);
+
+      // Dirty in-memory staged path (< 60s persist interval): dedup order must also hold before flush.
+      now += 11_000;
+      sourceMap.set("fork", {
+        fingerprint: "fp-2",
+        entries: [
+          entry("shared-prompt", { occurredAtMs: NOW - DAY }),
+          entry("fork-own", { occurredAtMs: NOW - DAY }),
+        ],
+      });
+      await stats.get("all");
+      await stats.settled();
+      expect((await stats.get("all")).totals.requests).toBe(2);
+      expect((await stats.get("7d")).totals.requests).toBe(1);
+
+      // Delete the SQLite file within the 10s freshness window: next get() must report incomplete and rebuild.
+      now += 65_000;
+      await settledGet(stats);
+      const cacheFile = path.join(directory, "usage-statistics", "v9", "grok.sqlite");
+      await rm(cacheFile);
+      const rebuildGate = Promise.withResolvers<HarnessUsageEntry[]>();
+      vi.spyOn(storage, "readSource").mockImplementationOnce(() => rebuildGate.promise);
+      now += 2_000;
+      const duringRebuild = await stats.get("all");
+      expect(duringRebuild.reading.complete).toBe(false);
+      rebuildGate.resolve(sourceMap.get("parent")!.entries);
+      await stats.settled();
+      const recovered = await stats.get("all");
+      expect(recovered.reading.complete).toBe(true);
+      expect(recovered.totals.requests).toBe(2);
+
+      // Corrupt SQLite pages past the 16-byte header within the 10s window: mid-query failure marks incomplete and rebuilds.
+      now += 65_000;
+      await settledGet(stats);
+      const rawBytes = await readFile(cacheFile);
+      rawBytes.fill(0xff, 32, Math.min(rawBytes.length, 512));
+      await writeFile(cacheFile, rawBytes);
+      now += 2_000;
+      const duringPageCorrupt = await stats.get("all");
+      expect(duringPageCorrupt.reading.complete).toBe(false);
+      await stats.settled();
+      const recoveredAfterCorrupt = await stats.get("all");
+      expect(recoveredAfterCorrupt.reading.complete).toBe(true);
+      expect(recoveredAfterCorrupt.totals.requests).toBe(2);
+
+      // Verify canonical_entries ORDER BY (source_ord, entry_ord) uses PK directly with no temp B-tree sort.
+      const db = new DatabaseSync(cacheFile, { readOnly: true });
+      try {
+        const plan = db
+          .prepare(
+            "EXPLAIN QUERY PLAN SELECT id FROM canonical_entries ORDER BY source_ord ASC, entry_ord ASC",
+          )
+          .all() as Array<{ detail?: string }>;
+        expect(plan.some((row) => String(row.detail).includes("TEMP B-TREE"))).toBe(false);
+      } finally {
+        db.close();
+      }
+
+      // Delete SQLite while fork has an unpersisted dirty update (< 60s): rebuilding must preserve
+      // parent's earlier source_ord so parent (45d ago) still wins deduplication over fork (1d ago).
+      now += 11_000;
+      sourceMap.set("fork", {
+        fingerprint: "fp-3",
+        entries: [
+          entry("shared-prompt", { occurredAtMs: NOW - DAY }),
+          entry("fork-own", { occurredAtMs: NOW - DAY }),
+          entry("fork-own-2", { occurredAtMs: NOW - DAY }),
+        ],
+      });
+      await settledGet(stats);
+      // Now fork is staged in memory while parent is only in SQLite; delete SQLite and rebuild!
+      await rm(cacheFile);
+      now += 2_000;
+      await stats.get("all");
+      await stats.settled();
+      expect((await stats.get("7d")).totals.requests).toBe(2);
+      expect((await stats.get("all")).totals.requests).toBe(3);
+
+      // Mid-refresh cache deletion: if an in-flight scan already skipped unchanged sources before the
+      // SQLite file was deleted, invalidation epoch must chain a recovery pass before reporting complete.
+      now += 65_000;
+      await settledGet(stats);
+      const thirdGate = Promise.withResolvers<HarnessUsageEntry[]>();
+      sourceMap.set("extra", { fingerprint: "fp-1", entries: [entry("extra-1")] });
+      const origRead = storage.readSource.bind(storage);
+      vi.spyOn(storage, "readSource").mockImplementationOnce((id, signal) =>
+        id === "extra" ? thirdGate.promise : origRead(id, signal),
+      );
+      now += 15_000;
+      // Starts #refresh(epoch N) which skips unchanged "parent" & "fork" and awaits "extra".
+      await stats.get("all");
+      // Delete SQLite while #refresh is mid-flight, then query get("all") to trigger invalidation!
+      await rm(cacheFile);
+      const midInvalidated = await stats.get("all");
+      expect(midInvalidated.reading.complete).toBe(false);
+      thirdGate.resolve([entry("extra-1")]);
+      await stats.settled();
+      const fullyRecovered = await stats.get("all");
+      expect(fullyRecovered.reading.complete).toBe(true);
+      expect(fullyRecovered.totals.requests).toBe(4);
+
+      // Intra-source entry reordering ([a, b] -> [b, a]) must persist cleanly without PK collision
+      // and survive reopening from disk.
+      sourceMap.set("extra", {
+        fingerprint: "fp-reordered-1",
+        entries: [
+          entry("reord-a", { sessionId: "s-reord", sessionTitle: "Title A", occurredAtMs: NOW }),
+          entry("reord-b", { sessionId: "s-reord", sessionTitle: "Title B", occurredAtMs: NOW }),
+        ],
+      });
+      now += 65_000;
+      await settledGet(stats);
+      sourceMap.set("extra", {
+        fingerprint: "fp-reordered-2",
+        entries: [
+          entry("reord-b", { sessionId: "s-reord", sessionTitle: "Title B", occurredAtMs: NOW }),
+          entry("reord-a", { sessionId: "s-reord", sessionTitle: "Title A", occurredAtMs: NOW }),
+        ],
+      });
+      now += 65_000;
+      await settledGet(stats);
+      const reopened = new UsageStatistics({
+        directory: path.join(directory, "usage-statistics"),
+        prices: new ModelPriceCatalog({ directory }),
+        now: () => now,
+      });
+      storage.reads.length = 0;
+      reopened.attach(() => [{ harness: "grok", capability: storage }]);
+      try {
+        const fromDisk = await settledGet(reopened);
+        expect(storage.reads).toEqual([]);
+        expect(fromDisk.totals.requests).toBe(5);
+        expect(fromDisk.sessions.find((s) => s.sessionId === "s-reord")?.title).toBe("Title A");
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      stats.close();
+    }
   });
 
   it("keeps other Harnesses when one cannot be read", async () => {
@@ -731,6 +1378,7 @@ it("uses persisted Desktop titles by Harness/native identity and reflects rename
     );
     expect(renamed.totals).toEqual(initial.totals);
     expect(storage.reads).toEqual(reads);
+    const fullThreadsSpy = vi.spyOn(fixture.mappingStore, "listThreads");
     await fixture.mappingStore.setTitle(record.hostThreadId, "");
     expect((await usageStatistics.get("all")).sessions).toContainEqual(
       expect.objectContaining({
@@ -739,7 +1387,10 @@ it("uses persisted Desktop titles by Harness/native identity and reflects rename
         title: "Raw first prompt",
       }),
     );
-    vi.spyOn(fixture.mappingStore, "listThreads").mockRejectedValueOnce(new Error("unavailable"));
+    expect(fullThreadsSpy).not.toHaveBeenCalled();
+    vi.spyOn(fixture.mappingStore, "listThreadSummaries").mockRejectedValueOnce(
+      new Error("unavailable"),
+    );
     expect((await usageStatistics.get("all")).sessions).toContainEqual(
       expect.objectContaining({
         harness: "pi",
@@ -960,12 +1611,26 @@ describe("UsageStatistics queries", () => {
   it("narrows to one day while the daily series keeps the whole range", async () => {
     const stats = await seeded([
       entry("today", { occurredAtMs: NOW }),
-      entry("yesterday", { occurredAtMs: NOW - DAY }),
+      entry("yesterday", { occurredAtMs: NOW - DAY, model: "older-model", cwd: "/older" }),
       entry("before", { occurredAtMs: NOW - 2 * DAY }),
     ]);
+    const week = await stats.get("7d");
+    const today = await stats.get("today");
+    const current = await stats.get({ range: "7d", date: "2026-10-05" });
+    expect(current).toEqual({
+      ...today,
+      range: "7d",
+      from: week.from,
+      filters: { ...week.filters, date: week.to },
+      daily: week.daily,
+      options: week.options,
+      modelLabels: week.modelLabels,
+    });
     const result = await stats.get({ range: "7d", date: "2026-10-04" });
     expect(result.filters.date).toBe("2026-10-04");
     expect(result.totals.requests).toBe(1);
+    expect(result.byModel.map((row) => row.model)).toEqual(["older-model"]);
+    expect(result.options).toEqual(week.options);
     expect(result.daily.map((row) => row.date)).toEqual(["2026-10-03", "2026-10-04", "2026-10-05"]);
     // A date outside the range is ignored rather than returning nothing.
     expect((await stats.get({ range: "today", date: "2026-10-01" })).filters.date).toBeNull();
@@ -1049,5 +1714,600 @@ describe("UsageStatistics queries", () => {
       sessionId: "s1",
       title: "Fix the login page",
     });
+  });
+
+  it("isolates cache keys across null/undefined filters, pricing.json updates, midnight rollovers, timeZones, and single-harness options pruning", async () => {
+    let now = NOW;
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory, now: () => now }),
+      now: () => now,
+    });
+    stats.attach(() => [
+      {
+        harness: "pi",
+        capability: Object.assign(
+          new FakeStorage(
+            new Map([
+              [
+                "pi-1",
+                {
+                  fingerprint: "1",
+                  entries: [
+                    entry("pi-priced", { cwd: "/work/a", sessionId: "s-pi" }),
+                    entry("pi-nomodel", {
+                      model: undefined,
+                      cwd: "/work/a",
+                      sessionId: "s-pi",
+                    }),
+                    entry("pi-yesterday", {
+                      occurredAtMs: NOW - DAY,
+                      cwd: "/work/a",
+                      sessionId: "s-pi",
+                    }),
+                  ],
+                },
+              ],
+            ]),
+          ),
+          { readModelLabels: async () => ({ "priced-model": "Pi Priced" }) },
+        ),
+      },
+      {
+        harness: "codex",
+        capability: Object.assign(
+          new FakeStorage(
+            new Map([
+              [
+                "codex-1",
+                {
+                  fingerprint: "1",
+                  entries: [entry("codex-noproj", { model: "other-model", cwd: undefined })],
+                },
+              ],
+            ]),
+          ),
+          { readModelLabels: async () => ({ "other-model": "Codex Other" }) },
+        ),
+      },
+    ]);
+    try {
+      await settledGet(stats);
+
+      // Warm range options with full 7d query, then verify single-harness pruning keeps full options & modelLabels.
+      const full7d = await stats.get({ range: "7d", timeZone: "Asia/Shanghai" });
+      expect(full7d.options).toEqual({
+        harnesses: ["codex", "pi"],
+        models: ["other-model", "priced-model", null],
+        projects: ["/work/a", null],
+      });
+      const onlyPi = await stats.get({ range: "7d", harness: "pi", timeZone: "Asia/Shanghai" });
+      expect(onlyPi.totals.requests).toBe(3);
+      expect(onlyPi.options).toEqual(full7d.options);
+      expect(onlyPi.modelLabels).toEqual(full7d.modelLabels);
+
+      // Strict null vs undefined separation in cache keys.
+      const allModels = await stats.get({ range: "7d", timeZone: "Asia/Shanghai" });
+      const nullModel = await stats.get({ range: "7d", model: null, timeZone: "Asia/Shanghai" });
+      const allProjects = await stats.get({ range: "7d", timeZone: "Asia/Shanghai" });
+      const nullProject = await stats.get({
+        range: "7d",
+        project: null,
+        timeZone: "Asia/Shanghai",
+      });
+      expect(allModels.totals.requests).toBe(4);
+      expect(nullModel.totals.requests).toBe(1);
+      expect(nullModel.filters).toMatchObject({ model: null, unknownModel: true });
+      expect(allProjects.totals.requests).toBe(4);
+      expect(nullProject.totals.requests).toBe(1);
+      expect(nullProject.filters).toMatchObject({ project: null, unknownProject: true });
+
+      // Single-day date filter keeps full-range daily series and does not collide with unfiltered 7d.
+      const singleDay = await stats.get({
+        range: "7d",
+        date: "2026-10-04",
+        timeZone: "Asia/Shanghai",
+      });
+      expect(singleDay.totals.requests).toBe(1);
+      expect(singleDay.daily.map((row) => row.date)).toEqual([
+        "2026-10-04",
+        "2026-10-05",
+        "2026-10-05",
+      ]);
+
+      // Concurrent identical queries coalesce cleanly via single-flight and return identical results.
+      const [c1, c2] = await Promise.all([
+        stats.get({ range: "7d", harness: "codex", timeZone: "Asia/Shanghai" }),
+        stats.get({ range: "7d", harness: "codex", timeZone: "Asia/Shanghai" }),
+      ]);
+      expect(c1).toEqual(c2);
+      expect(c1.totals.requests).toBe(1);
+      expect(c1.options).toEqual(full7d.options);
+
+      // Updating pricing.json immediately invalidates cached cost results even inside the 10s stale window.
+      const beforePricing = await stats.get({
+        range: "today",
+        harness: "pi",
+        timeZone: "Asia/Shanghai",
+      });
+      expect(beforePricing.totals.costUsd).toBe(3);
+      await writeFile(
+        path.join(directory, "pricing.json"),
+        JSON.stringify({
+          models: {
+            "priced-model": { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 },
+          },
+        }),
+      );
+      const afterPricing = await stats.get({
+        range: "today",
+        harness: "pi",
+        timeZone: "Asia/Shanghai",
+      });
+      expect(afterPricing.totals.costUsd).toBe(30);
+
+      // Crossing midnight or switching timezone invalidates cached date bounds.
+      const shanghaiToday = await stats.get({ range: "today", timeZone: "Asia/Shanghai" });
+      expect(shanghaiToday.to).toBe("2026-10-05");
+      const nyToday = await stats.get({ range: "today", timeZone: "America/New_York" });
+      expect(nyToday.to).toBe("2026-10-05");
+      now += DAY;
+      const nextDay = await stats.get({ range: "today", timeZone: "Asia/Shanghai" });
+      expect(nextDay.to).toBe("2026-10-06");
+      expect(nextDay.totals.requests).toBe(0);
+    } finally {
+      stats.close();
+    }
+  });
+
+  it("skips corrupted SQLite columns (including Infinity, invalid tokens_unknown, oversized model, and out-of-range timestamps) without caching stale data or throwing", async () => {
+    const stats = await seeded([entry("valid-1", { cwd: "/work/ok", sessionId: "s1" })]);
+    const cacheFile = path.join(directory, "usage-statistics", "v9", "pi.sqlite");
+    try {
+      // Warm #resultCache on the live stats instance first.
+      expect((await stats.get("all")).totals.requests).toBe(1);
+
+      const db = new DatabaseSync(cacheFile);
+      try {
+        const insert = db.prepare(`
+          INSERT INTO canonical_entries (
+            source_ord, entry_ord, id, occurred_at_ms, model,
+            input_tokens, cached_input_tokens, cache_write_input_tokens, cache_write_1h_input_tokens,
+            output_tokens, reasoning_output_tokens, session_id, cwd,
+            cost_usd, credits, tokens_unknown, session_title
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        // Negative tokens
+        insert.run(
+          99,
+          1,
+          "bad-neg",
+          NOW,
+          "priced-model",
+          -5,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+        // Non-numeric text in token column
+        insert.run(
+          99,
+          2,
+          "bad-text",
+          NOW,
+          "priced-model",
+          "oops",
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+        // Negative cost
+        insert.run(
+          99,
+          3,
+          "bad-cost-neg",
+          NOW,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          -1,
+          null,
+          0,
+          null,
+        );
+        // Cache overflow > input
+        insert.run(
+          99,
+          4,
+          "bad-cache",
+          NOW,
+          "priced-model",
+          10,
+          8,
+          5,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+        // Relative cwd
+        insert.run(
+          99,
+          5,
+          "bad-cwd",
+          NOW,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "relative/path",
+          null,
+          null,
+          0,
+          null,
+        );
+        // Zero and out-of-JS-Date-range timestamps
+        insert.run(
+          99,
+          6,
+          "bad-time-zero",
+          0,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+        insert.run(
+          99,
+          7,
+          "bad-time-overflow",
+          9_000_000_000_000_000,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+        // Blank title
+        insert.run(
+          99,
+          8,
+          "bad-title",
+          NOW,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          "   ",
+        );
+        // Negative credits
+        insert.run(
+          99,
+          9,
+          "bad-credits-neg",
+          NOW,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          -2,
+          0,
+          null,
+        );
+        // Invalid tokens_unknown (neither 0 nor 1)
+        insert.run(
+          99,
+          10,
+          "bad-unknown-int",
+          NOW,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          2,
+          null,
+        );
+        insert.run(
+          99,
+          11,
+          "bad-unknown-str",
+          NOW,
+          "priced-model",
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          "yes",
+          null,
+        );
+        // Oversized model (> 512 chars)
+        insert.run(
+          99,
+          12,
+          "bad-model-len",
+          NOW,
+          "m".repeat(513),
+          10,
+          0,
+          0,
+          null,
+          10,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+        // Real SQLite +Infinity / -Infinity in cost_usd and credits
+        db.exec(`
+          INSERT INTO canonical_entries (
+            source_ord, entry_ord, id, occurred_at_ms, model,
+            input_tokens, cached_input_tokens, cache_write_input_tokens, cache_write_1h_input_tokens,
+            output_tokens, reasoning_output_tokens, session_id, cwd,
+            cost_usd, credits, tokens_unknown, session_title
+          ) VALUES
+            (99, 13, 'bad-cost-inf', ${NOW}, 'priced-model', 10, 0, 0, NULL, 10, NULL, 's1', '/work/ok', 9e999, NULL, 0, NULL),
+            (99, 14, 'bad-credits-inf', ${NOW}, 'priced-model', 10, 0, 0, NULL, 10, NULL, 's1', '/work/ok', NULL, 9e999, 0, NULL),
+            (99, 15, 'bad-cost-nan-text', ${NOW}, 'priced-model', 10, 0, 0, NULL, 10, NULL, 's1', '/work/ok', 'NaN', NULL, 0, NULL)
+        `);
+        // Also insert a valid external row so we prove the SAME live stats instance invalidates its cache.
+        insert.run(
+          99,
+          16,
+          "external-valid-2",
+          NOW,
+          "priced-model",
+          1_000_000,
+          0,
+          0,
+          null,
+          1_000_000,
+          null,
+          "s1",
+          "/work/ok",
+          null,
+          null,
+          0,
+          null,
+        );
+      } finally {
+        db.close();
+      }
+
+      // Querying the SAME warm instance immediately sees the external SQLite modification and skips all corrupt rows.
+      const sameInstanceResult = await stats.get("all");
+      expect(sameInstanceResult.totals.requests).toBe(2);
+      expect(Number.isFinite(sameInstanceResult.totals.costUsd)).toBe(true);
+      expect(sameInstanceResult.totals.costUsd).toBe(6);
+      expect(usageStatisticsResultSchema.safeParse(sameInstanceResult).success).toBe(true);
+
+      // Caller exceptions inside visit() must propagate directly without marking a healthy cache as corrupt.
+      const loaded = readPersistedHarnessCache(cacheFile, NOW)!;
+      expect(loaded).not.toBeNull();
+      expect(() =>
+        forEachDeduplicatedHarnessEntry(cacheFile, loaded, null, () => {
+          throw new Error("caller aggregation error");
+        }),
+      ).toThrow("caller aggregation error");
+      expect(loaded.persistedOnDisk).toBe(true);
+    } finally {
+      stats.close();
+    }
+  });
+
+  it("does not cache incomplete results or options when a Harness SQLite file is temporarily busy", async () => {
+    const stats = await seeded(
+      [entry("pi-1", { cwd: "/work/pi", sessionId: "s-pi" })],
+      [entry("codex-1", { model: "other-model", cwd: "/work/codex", sessionId: "s-codex" })],
+    );
+    const piFile = path.join(directory, "usage-statistics", "v9", "pi.sqlite");
+    const reopened = statistics();
+    let lockDb: DatabaseSync | null = null;
+    try {
+      // Load metadata first while unlocked, before warming any aggregation cache.
+      await reopened.get("today");
+      // Recreate a cold instance so neither #resultCache nor #optionsCache has 7d entries yet.
+      reopened.close();
+
+      const cold = statistics();
+      try {
+        // Trigger initial #load() with both files unlocked, using a different range ("today") so "7d" is cold.
+        await cold.get("today");
+        await cold.settled();
+
+        // Hold an exclusive SQLite lock on pi.sqlite; release via ROLLBACK with zero disk changes.
+        lockDb = new DatabaseSync(piFile);
+        lockDb.exec("BEGIN EXCLUSIVE");
+        const duringBusy = await cold.get("7d");
+        expect(duringBusy.reading.complete).toBe(false);
+        expect(duringBusy.totals.requests).toBe(1);
+        expect(duringBusy.options.harnesses).toEqual(["codex"]);
+        expect(duringBusy.daily.map((row) => row.harness)).toEqual(["codex"]);
+
+        lockDb.exec("ROLLBACK");
+        lockDb.close();
+        lockDb = null;
+
+        // Immediately re-query with identical disk signature & fingerprints: full totals, options, and daily must recover.
+        const recovered = await cold.get("7d");
+        expect(recovered.reading.complete).toBe(true);
+        expect(recovered.totals.requests).toBe(2);
+        expect(recovered.options.harnesses).toEqual(["codex", "pi"]);
+        expect(recovered.daily.map((row) => row.harness).sort()).toEqual(["codex", "pi"]);
+
+        // Now #optionsCache is warm for 7d; verify narrow single-harness query under busy lock does NOT cache truncated daily.
+        lockDb = new DatabaseSync(piFile);
+        lockDb.exec("BEGIN EXCLUSIVE");
+        const narrowBusy = await cold.get({ range: "7d", harness: "pi" });
+        expect(narrowBusy.totals.requests).toBe(0);
+        expect(narrowBusy.daily).toEqual([]);
+
+        lockDb.exec("ROLLBACK");
+        lockDb.close();
+        lockDb = null;
+
+        const narrowRecovered = await cold.get({ range: "7d", harness: "pi" });
+        expect(narrowRecovered.totals.requests).toBe(1);
+        expect(narrowRecovered.daily.map((row) => row.harness)).toEqual(["pi"]);
+        expect(narrowRecovered.options.harnesses).toEqual(["codex", "pi"]);
+      } finally {
+        cold.close();
+      }
+    } finally {
+      try {
+        lockDb?.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      try {
+        lockDb?.close();
+      } catch {
+        // ignore
+      }
+      stats.close();
+    }
+  }, 30_000);
+
+  it("reloads persisted source metadata on external SQLite file replacement (new inode) on the same live instance", async () => {
+    let now = NOW;
+    const sourceMap = new Map<string, { fingerprint: string; entries: HarnessUsageEntry[] }>([
+      ["orig-src", { fingerprint: "fp-orig", entries: [entry("orig-1")] }],
+    ]);
+    const storage = new FakeStorage(sourceMap);
+    const stats = new UsageStatistics({
+      directory: path.join(directory, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory }),
+      now: () => now,
+    });
+    stats.attach(() => [{ harness: "pi", capability: storage }]);
+
+    // Build a second valid SQLite cache in a separate directory representing another Host writing a new file.
+    const otherDir = await mkdtemp(path.join(os.tmpdir(), "usage-replace-"));
+    const replacementSourceMap = new Map<
+      string,
+      { fingerprint: string; entries: HarnessUsageEntry[] }
+    >([
+      [
+        "replaced-src",
+        {
+          fingerprint: "fp-replaced",
+          entries: [entry("rep-1"), entry("rep-2")],
+        },
+      ],
+    ]);
+    const otherStats = new UsageStatistics({
+      directory: path.join(otherDir, "usage-statistics"),
+      prices: new ModelPriceCatalog({ directory: otherDir }),
+      now: () => now,
+    });
+    otherStats.attach(() => [{ harness: "pi", capability: new FakeStorage(replacementSourceMap) }]);
+    try {
+      await settledGet(stats);
+      expect((await stats.get("all")).totals.requests).toBe(1);
+
+      await settledGet(otherStats);
+      otherStats.close();
+
+      // Atomically replace pi.sqlite with the other Host's SQLite file (new inode).
+      const targetFile = path.join(directory, "usage-statistics", "v9", "pi.sqlite");
+      const replacementFile = path.join(otherDir, "usage-statistics", "v9", "pi.sqlite");
+      await rename(replacementFile, targetFile);
+
+      // Same live stats instance immediately reads the replaced DB and invalidates its cached result.
+      expect((await stats.get("all")).totals.requests).toBe(2);
+
+      // On the next refresh, the reloaded fingerprint for "replaced-src" prevents unnecessary reparsing.
+      storage.reads.length = 0;
+      sourceMap.clear();
+      sourceMap.set("replaced-src", {
+        fingerprint: "fp-replaced",
+        entries: [entry("rep-1"), entry("rep-2")],
+      });
+      now += 15_000;
+      await settledGet(stats);
+      expect(storage.reads).toEqual([]);
+      expect((await stats.get("all")).totals.requests).toBe(2);
+    } finally {
+      otherStats.close();
+      stats.close();
+      await rm(otherDir, { recursive: true, force: true });
+    }
   });
 });

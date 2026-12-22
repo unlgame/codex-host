@@ -24,6 +24,8 @@ vi.mock("@qoder-ai/qoder-agent-sdk", async (original) => ({
   getSessionMessages: vi.fn(),
   getSessionInfo: vi.fn(),
   forkSession: vi.fn(),
+  // Config-scoped daemon must not spawn a real CLI in unit tests.
+  startDaemon: vi.fn(async () => ({ stop: vi.fn(async () => undefined) })),
 }));
 vi.mock("@qodercn-ai/qodercn-agent-sdk", async (original) => ({
   ...(await original<typeof cnSdk>()),
@@ -31,6 +33,7 @@ vi.mock("@qodercn-ai/qodercn-agent-sdk", async (original) => ({
   getSessionMessages: vi.fn(),
   getSessionInfo: vi.fn(),
   forkSession: vi.fn(),
+  startDaemon: vi.fn(async () => ({ stop: vi.fn(async () => undefined) })),
 }));
 
 class Query implements QoderQuery {
@@ -104,11 +107,13 @@ for (const v of variants)
   describe(v.id, () => {
     function setup(environment: Record<string, string> = {}) {
       const query = new Query();
-      // Only the native SDK calls are mocked; auth helpers retain each published package's defaults.
       vi.mocked(v.sdk.query).mockReturnValue(query as unknown as ReturnType<typeof v.sdk.query>);
       vi.mocked(v.sdk.getSessionMessages).mockResolvedValue(history());
       vi.mocked(v.sdk.getSessionInfo).mockResolvedValue(undefined);
       vi.mocked(v.sdk.forkSession).mockResolvedValue({ sessionId: "derived" });
+      vi.mocked(v.sdk.startDaemon).mockResolvedValue({
+        stop: vi.fn(async () => undefined),
+      } as never);
       const resolveExecutable = vi.fn(() => v.command);
       const adapter = new QoderAdapter({ variant: v.variant, environment, resolveExecutable });
       adapters.push(adapter);
@@ -146,8 +151,12 @@ for (const v of variants)
       });
       expect(checkQoderLogin).toHaveBeenCalledWith(
         v.command,
-        { QODER_SDK_CUSTOM_BASE_URL_BYOK: "1" },
+        {
+          QODER_SDK_CUSTOM_BASE_URL_BYOK: "1",
+          [v.variant === "cn" ? "QODERCN_EXPOSE_TOKEN_USAGE" : "QODER_EXPOSE_TOKEN_USAGE"]: "1",
+        },
         undefined,
+        expect.any(AbortSignal),
       );
     });
 
@@ -179,12 +188,8 @@ for (const v of variants)
       expect(resolveExecutable).toHaveBeenCalledWith(
         expect.objectContaining({ command: v.variant === "cn" ? "cn-command" : "global-command" }),
       );
-      expect(v.sdk.query).toHaveBeenCalledWith(
-        expect.objectContaining({
-          options: expect.objectContaining({
-            auth: { type: "accessToken", accessToken: { envVar: v.token } },
-          }),
-        }),
+      expect(v.sdk.startDaemon).toHaveBeenCalledWith(
+        expect.objectContaining({ auth: v.sdk.accessTokenFromEnv() }),
       );
       vi.mocked(v.sdk.query).mockReturnValue(
         new Query() as unknown as ReturnType<typeof v.sdk.query>,
@@ -195,15 +200,18 @@ for (const v of variants)
         environment: { [v.token]: "session-token" },
       });
       expect(opened.ok).toBe(true);
-      expect(v.sdk.query).toHaveBeenLastCalledWith(
+      expect(v.sdk.startDaemon).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          options: expect.objectContaining({
-            env: expect.objectContaining({ [v.token]: "session-token" }),
-            auth: { type: "accessToken", accessToken: { envVar: v.token } },
-          }),
+          env: expect.objectContaining({ [v.token]: "session-token" }),
+          auth: { type: "accessToken", accessToken: { envVar: v.token } },
         }),
       );
+      const sessionOptions = vi.mocked(v.sdk.query).mock.lastCall?.[0].options;
+      expect(sessionOptions?.daemon).toBeDefined();
+      expect(sessionOptions).not.toHaveProperty("env");
+      expect(sessionOptions).not.toHaveProperty("auth");
       expect(v.other.query).not.toHaveBeenCalled();
+      expect(v.other.startDaemon).not.toHaveBeenCalled();
     });
 
     it("does not use the other distribution's token", async () => {
@@ -212,15 +220,19 @@ for (const v of variants)
           "other-token",
       });
       await adapter.inspect();
-      expect(v.sdk.query).toHaveBeenCalledWith(
-        expect.objectContaining({
-          options: expect.objectContaining({ auth: { type: "qodercli" } }),
-        }),
+      expect(v.sdk.startDaemon).toHaveBeenCalledWith(
+        expect.objectContaining({ auth: v.sdk.qodercliAuth() }),
       );
     });
 
     it("preserves its Harness identity in live state, Turn and checkpoint refs", async () => {
       const { adapter, query } = setup();
+      vi.mocked(v.sdk.query).mockImplementation(
+        ({ prompt }) =>
+          (typeof prompt === "string" ? new Query() : query) as unknown as ReturnType<
+            typeof v.sdk.query
+          >,
+      );
       const opened = await adapter.open({ kind: "create", cwd: "/workspace" });
       if (!opened.ok) throw new Error(opened.error.message);
       const session = opened.value;
@@ -412,5 +424,17 @@ for (const v of variants)
           { isExecutable: (candidate) => candidate === `/bin/${v.command}` },
         ),
       ).toThrow("not installed");
+    });
+
+    it("finds a desktop-bundled CLI in its command directory", () => {
+      const home = "C:\\Users\\person";
+      const configDirectory = v.variant === "cn" ? ".qoder-cn" : ".qoder";
+      const executable = `${home}\\${configDirectory}\\bin\\${v.command}\\${v.command}.exe`;
+      expect(
+        resolveQoderExecutable(
+          { variant: v.variant, platform: "win32", homeDirectory: home, environment: {} },
+          { isExecutable: (candidate) => candidate === executable },
+        ),
+      ).toBe(executable);
     });
   });

@@ -1,0 +1,1111 @@
+/** Public Group Chat timeline: human bubbles, Morandi ambient Agent cards, system dividers, and live process awareness. */
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
+import clsx from "clsx";
+import { stripGroupMentionLinks } from "@codexhost/shared-contracts/group-chat";
+import type {
+  GroupAttachment,
+  GroupMember,
+  GroupMessage,
+  GroupRoom,
+} from "@codexhost/shared-contracts";
+import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
+import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
+import {
+  IconChevronDownOutlineRegular,
+  locateResponseAnnotation,
+  SelectionActions,
+  writeClipboard,
+  type SelectionAnnotationDraft,
+} from "@deepseek-ai/dsh-client-ui-primitives";
+import { resolveWorkspacePath } from "@deepseek-ai/dsh-util-workspace-path";
+import {
+  canUploadGroupAttachments,
+  groupAttachmentDownloadUrl,
+  groupAttachmentImageUrl,
+  hasCustomGroupRpcTransport,
+  isDirectGroupAttachmentId,
+  isGroupAttachmentsEnabled,
+} from "./api.ts";
+import { peekGroupAttachmentImage, type GroupAttachmentImageSource } from "./attachment-images.ts";
+import { remoteSessionHostIdOf, resolveMemberHost, type RemotePeerSummaryLike } from "./derive.ts";
+import { MAX_GROUP_COMPOSER_ATTACHMENTS, type GroupDraftAnnotation } from "./composer-drafts.ts";
+import {
+  GroupAvatarStack,
+  PLAIN_HARNESS_ACCENT,
+  resolveMemberAccent,
+} from "./GroupAvatarStack.tsx";
+import { FilterFunnelIcon } from "./GroupChatHeader.tsx";
+import {
+  GroupImageLightbox,
+  GroupLinkMenu,
+  type GroupPreviewImageState,
+} from "./GroupLinkMenu.tsx";
+import { GroupLiveStack } from "./GroupLiveStack.tsx";
+import {
+  fileNameOfPath,
+  isInlinePreviewableImagePath,
+  isSafeGroupFilePath,
+  resolveGroupFileImageUrl,
+  type GroupLinkMenuState,
+  type GroupOpenFileHandler,
+  type GroupOpenFileOptions,
+} from "./GroupMessageMarkdown.tsx";
+import {
+  formatGroupPrivateVisibilityLabel,
+  GroupTimelineRow,
+  type GroupTimelineMemberVisual,
+} from "./GroupTimelineRow.tsx";
+import {
+  collectInlineSteerReceipts,
+  extractInlineSteerReceipt,
+  formatGroupSystemNotice,
+  type GroupSteerReceiptRecord,
+} from "./group-system-notice.ts";
+import type { GroupLiveMemberEntry, GroupLiveObserver } from "./live-observer.ts";
+import {
+  groupAnnotationLabels,
+  groupImageAnnotatorLabels,
+  groupMarkdownLabels,
+  groupSelectionLabels,
+} from "./locales.ts";
+import { GroupFileOpenTimeoutError, GroupSidebarUnavailableError } from "./open-file.ts";
+import {
+  buildAgentReplyAnnotationsMap,
+  EMPTY_GROUP_ANNOTATIONS,
+  parseGroupAnnotatedContent,
+} from "./response-annotations.tsx";
+import {
+  EMPTY_SENDER_FILTER,
+  filterGroupLiveEntries,
+  filterGroupMessages,
+  matchesSenderFilter,
+  serializeSenderFilterKey,
+} from "./sender-filter.ts";
+import type { GroupStore } from "./store.ts";
+import {
+  GROUP_OWN_MESSAGE_FOLLOW_THRESHOLD_PX,
+  useGroupTimelineScroll,
+} from "./use-group-timeline-scroll.ts";
+import type { MemberPreviewControl } from "./GroupMemberPreview.tsx";
+import css from "./GroupChatPage.module.css";
+
+export {
+  GROUP_OWN_MESSAGE_FOLLOW_THRESHOLD_PX,
+  isSafeGroupFilePath,
+  resolveGroupFileImageUrl,
+  type GroupOpenFileHandler,
+  type GroupOpenFileOptions,
+};
+
+export interface GroupRevealAnnotationRequest {
+  readonly roomId: string;
+  readonly annotation: GroupDraftAnnotation;
+  readonly seq: number;
+}
+
+export interface GroupTimelineProps {
+  readonly preview?: MemberPreviewControl | undefined;
+  readonly room: GroupRoom;
+  readonly messages: readonly GroupMessage[];
+  readonly steerReceiptsBySeq?:
+    Readonly<Record<number, readonly GroupSteerReceiptRecord[]>> | undefined;
+  readonly hasMore: boolean;
+  readonly loadingOlder: boolean;
+  readonly liveEntries?: readonly GroupLiveMemberEntry[] | undefined;
+  readonly liveObserver?: GroupLiveObserver | undefined;
+  readonly hasLiveEntries?: boolean | undefined;
+  readonly harnessLabelOf: (harnessId: string) => string;
+  readonly workspacesSnapshot?: Pick<WorkspaceSnapshot, "items"> | undefined;
+  readonly peersByHostId?: ReadonlyMap<string, RemotePeerSummaryLike> | undefined;
+  readonly cwdOfThread?: ((threadId: string) => string | undefined) | undefined;
+  readonly groupStore: GroupStore;
+  readonly revealAnnotationRequest?: GroupRevealAnnotationRequest | null | undefined;
+  readonly onLoadEarlier: () => void | boolean | Promise<void | boolean>;
+  readonly onJumpThread: (threadId: string) => void;
+  readonly onStopMember?: ((memberId: string, threadId: string) => void) | undefined;
+  readonly stoppingMemberIds?: ReadonlySet<string> | undefined;
+  readonly onReply: (message: GroupMessage) => void;
+  readonly onFollowingTailChange?: ((followingTail: boolean) => void) | undefined;
+  readonly onOpenFile?: GroupOpenFileHandler | undefined;
+  readonly hideLocalFileActions?: boolean | undefined;
+  readonly selectedSenderIds?: ReadonlySet<string> | undefined;
+  readonly selectedSenderSummary?: string | undefined;
+  readonly onClearSenderFilter?: (() => void) | undefined;
+  readonly t: TranslateNS<"codexhostGroups">;
+}
+
+const OLDER_LOADING_LABEL_DELAY_MS = 200;
+
+/** Delay the loading label by 200ms so fast local pages finish silently without flicker. */
+function DelayedOlderLoadingLabel({ label }: { readonly label: string }): ReactNode {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setVisible(true), OLDER_LOADING_LABEL_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+  return (
+    <span className={css.olderLoadingLabel} role="status">
+      {label}
+    </span>
+  );
+}
+
+function pointRect(x: number, y: number): DOMRect {
+  return {
+    x,
+    y,
+    top: y,
+    bottom: y,
+    left: x,
+    right: x,
+    width: 0,
+    height: 0,
+    toJSON: () => ({ x, y, top: y, bottom: y, left: x, right: x, width: 0, height: 0 }),
+  } as DOMRect;
+}
+
+function sameRoleSnapshotVisual(
+  a: GroupMember["roleSnapshot"],
+  b: GroupMember["roleSnapshot"],
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return (
+    a.name === b.name &&
+    a.accentColor === b.accentColor &&
+    JSON.stringify(a.avatar) === JSON.stringify(b.avatar)
+  );
+}
+
+export const GroupTimeline = memo(function GroupTimeline({
+  preview,
+  room,
+  messages,
+  steerReceiptsBySeq,
+  hasMore,
+  loadingOlder,
+  liveEntries,
+  liveObserver,
+  hasLiveEntries,
+  harnessLabelOf,
+  workspacesSnapshot,
+  peersByHostId,
+  cwdOfThread,
+  groupStore,
+  revealAnnotationRequest = null,
+  onLoadEarlier,
+  onJumpThread,
+  onStopMember,
+  stoppingMemberIds,
+  onReply,
+  onFollowingTailChange,
+  onOpenFile,
+  hideLocalFileActions = false,
+  selectedSenderIds,
+  selectedSenderSummary,
+  onClearSenderFilter,
+  t,
+}: GroupTimelineProps): ReactNode {
+  const [previewImage, setPreviewImage] = useState<GroupPreviewImageState | null>(null);
+  const [linkMenu, setLinkMenu] = useState<GroupLinkMenuState | null>(null);
+  const activeFilterIds = selectedSenderIds ?? EMPTY_SENDER_FILTER;
+  const isFilterActive = activeFilterIds.size > 0;
+  const filterKey = useMemo(() => serializeSenderFilterKey(activeFilterIds), [activeFilterIds]);
+  const viewKey = filterKey === "" ? room.roomId : `${room.roomId}::${filterKey}`;
+  const filteredMessages = useMemo(
+    () => filterGroupMessages(messages, activeFilterIds),
+    [messages, activeFilterIds],
+  );
+  const displayMessages = useMemo(() => {
+    const foldableTargetSeqs = new Set(
+      filteredMessages.filter((row) => row.senderType !== "system").map((row) => row.seq),
+    );
+    return filteredMessages.filter((msg) => {
+      const inlineReceipt = extractInlineSteerReceipt(msg, t);
+      return !(inlineReceipt !== null && foldableTargetSeqs.has(inlineReceipt.targetSeq));
+    });
+  }, [filteredMessages, t]);
+  const effectiveHasLiveEntries =
+    hasLiveEntries ??
+    (liveEntries !== undefined && filterGroupLiveEntries(liveEntries, activeFilterIds).length > 0);
+
+  const scroll = useGroupTimelineScroll({
+    roomId: room.roomId,
+    viewKey,
+    isFilterActive,
+    messages: displayMessages,
+    allMessages: messages,
+    activeFilterIds,
+    matchesFilter: matchesSenderFilter,
+    hasMore,
+    loadingOlder,
+    hasLiveEntries: effectiveHasLiveEntries,
+    groupStore,
+    onLoadEarlier,
+    onFollowingTailChange,
+  });
+
+  const showToast = useCallback(
+    (text: string) => {
+      groupStore.showNotice(text);
+    },
+    [groupStore],
+  );
+
+  const closeLinkMenu = useCallback(() => setLinkMenu(null), []);
+  const closePreviewImage = useCallback(() => setPreviewImage(null), []);
+
+  const mdLabels = useMemo(() => groupMarkdownLabels(t), [t]);
+  const selectionLabels = useMemo(() => groupSelectionLabels(t), [t]);
+  const annotationLabels = useMemo(() => groupAnnotationLabels(t), [t]);
+  const replyAnnotationsBySeq = useMemo(() => buildAgentReplyAnnotationsMap(messages), [messages]);
+  const lastHandledRevealSeqRef = useRef(0);
+  const pendingRevealRef = useRef<{
+    readonly annotation: GroupDraftAnnotation;
+    attempts: number;
+  } | null>(null);
+  const [revealRetryTick, setRevealRetryTick] = useState(0);
+  const revealHoverTimerRef = useRef<number | null>(null);
+
+  const handleAddSelection = useCallback(
+    (draft: SelectionAnnotationDraft, host: Element): boolean => {
+      const from = host.getAttribute("data-selection-from")?.trim() || undefined;
+      const rawSeq = host.getAttribute("data-selection-seq");
+      const seq = rawSeq !== null && /^\d+$/u.test(rawSeq) ? Number(rawSeq) : undefined;
+      return groupStore.composerDrafts.addAnnotation(room.roomId, {
+        ...draft,
+        ...(from !== undefined ? { from } : {}),
+        ...(seq !== undefined ? { seq } : {}),
+      });
+    },
+    [groupStore, room.roomId],
+  );
+  const annotatorLabels = useMemo(() => groupImageAnnotatorLabels(t), [t]);
+  const imageLabels = useMemo(
+    () => ({
+      open: t("markdown.image.open"),
+      loading: t("markdown.image.loading"),
+      failed: t("markdown.image.failed"),
+      dialog: t("markdown.image.dialog"),
+      close: t("markdown.image.close"),
+      annotator: annotatorLabels,
+    }),
+    [annotatorLabels, t],
+  );
+  const canInsertAnnotatedImage = canUploadGroupAttachments(room);
+  const insertAnnotatedImage = useCallback(
+    (file: File): boolean => {
+      if (!canInsertAnnotatedImage) return false;
+      const { added, limitExceeded } = groupStore.composerDrafts.enqueueFiles(room.roomId, [file]);
+      if (limitExceeded) {
+        showToast(t("composer.attachmentLimit", { max: String(MAX_GROUP_COMPOSER_ATTACHMENTS) }));
+      }
+      if (added > 0) {
+        showToast(t("image.annotator.toastInserted"));
+        return true;
+      }
+      return false;
+    },
+    [canInsertAnnotatedImage, groupStore, room.roomId, showToast, t],
+  );
+  const expandCodeLabel = useCallback(
+    (count: number) => t("markdown.codeBlock.expand", { count }),
+    [t],
+  );
+  const collapseCodeLabel = t("markdown.codeBlock.collapse");
+  const isRemoteRoom = room.remote !== undefined;
+  const remoteAttachments = room.remote?.attachments === true;
+  const remoteFilePreview = room.remote?.filePreview === true;
+  const canOpenFiles = !isRemoteRoom || remoteFilePreview;
+  const effectiveHideLocalFileActions = hideLocalFileActions || isRemoteRoom;
+  const defaultMemberThreadId = useMemo(
+    () => room.members.find((m) => m.status !== "removed")?.threadId ?? room.members[0]?.threadId,
+    [room.members],
+  );
+  const remoteProxySessionId = isRemoteRoom ? defaultMemberThreadId : undefined;
+  const openExternalLink = useCallback((href: string) => {
+    window.open(href, "_blank", "noopener,noreferrer");
+  }, []);
+  const copyText = useCallback(
+    (value: string, successText?: string) => {
+      void writeClipboard(value).then((copied) => {
+        if (!copied) {
+          showToast(t("markdown.linkMenu.copyFailed"));
+        } else if (successText) {
+          showToast(successText);
+        }
+      });
+    },
+    [showToast, t],
+  );
+  const reportOpenFileFailure = useCallback(
+    (error: unknown) => {
+      if (error instanceof GroupFileOpenTimeoutError) {
+        showToast(t("markdown.fileOpen.sidebarTimeout"));
+        return;
+      }
+      const message = error instanceof Error && error.message ? error.message : String(error);
+      showToast(t("markdown.fileOpen.failed", { message }));
+    },
+    [showToast, t],
+  );
+  const isRemoteFileContext = useCallback(
+    (threadId?: string): boolean => {
+      if (isRemoteRoom) return true;
+      if (threadId === undefined) return false;
+      if (remoteSessionHostIdOf(threadId) !== undefined) return true;
+      const matchedMember = room.members.find((m) => m.threadId === threadId);
+      return (
+        matchedMember !== undefined &&
+        resolveMemberHost(matchedMember, room, workspacesSnapshot, peersByHostId).isRemote
+      );
+    },
+    [isRemoteRoom, room, workspacesSnapshot, peersByHostId],
+  );
+  const openImageLightbox = useCallback(
+    (path: string, effectiveCwd: string, threadId?: string): boolean => {
+      if (!isInlinePreviewableImagePath(path)) return false;
+      const matchedMember =
+        threadId !== undefined ? room.members.find((m) => m.threadId === threadId) : undefined;
+      const matchedMemberHost =
+        matchedMember !== undefined
+          ? resolveMemberHost(matchedMember, room, workspacesSnapshot, peersByHostId)
+          : undefined;
+      const threadRemoteHostId = threadId ? remoteSessionHostIdOf(threadId) : undefined;
+      const isRemoteContext =
+        isRemoteRoom || threadRemoteHostId !== undefined || matchedMemberHost?.isRemote === true;
+      if (hasCustomGroupRpcTransport() && !isRemoteContext) {
+        const resolvedPath = resolveWorkspacePath(effectiveCwd || room.defaultCwd, path);
+        if (!isSafeGroupFilePath(resolvedPath)) return false;
+        const rpcSource: GroupAttachmentImageSource = { roomId: room.roomId, path: resolvedPath };
+        const cachedUrl = peekGroupAttachmentImage(rpcSource);
+        setPreviewImage({
+          ...(cachedUrl !== undefined ? { url: cachedUrl } : {}),
+          rpcSource,
+          name: fileNameOfPath(path),
+        });
+        return true;
+      }
+      const effectiveRemoteFilePreview = isRemoteRoom
+        ? remoteFilePreview
+        : matchedMemberHost?.filePreview === true;
+      const imageUrl = resolveGroupFileImageUrl({
+        baseUri: typeof document === "undefined" ? undefined : document.baseURI,
+        room: {
+          defaultCwd: room.defaultCwd,
+          ...(isRemoteContext
+            ? {
+                remote: {
+                  hostId: threadRemoteHostId ?? "",
+                  displayName: "",
+                  state: "connected",
+                  ...(effectiveRemoteFilePreview ? { filePreview: true } : {}),
+                },
+              }
+            : {}),
+        },
+        senderThreadId: threadId,
+        remoteProxySessionId: isRemoteContext
+          ? (threadId ?? remoteProxySessionId)
+          : remoteProxySessionId,
+        cwd: effectiveCwd,
+        rawPath: path,
+      });
+      if (imageUrl === undefined) return false;
+      setPreviewImage({ url: imageUrl, name: fileNameOfPath(path) });
+      return true;
+    },
+    [
+      room,
+      isRemoteRoom,
+      remoteFilePreview,
+      remoteProxySessionId,
+      workspacesSnapshot,
+      peersByHostId,
+    ],
+  );
+  const invokeOpenFile = useCallback(
+    (path: string, options?: GroupOpenFileOptions) => {
+      if (!isSafeGroupFilePath(path)) {
+        showToast(t("markdown.fileOpen.failed", { message: t("markdown.fileOpen.invalidPath") }));
+        return;
+      }
+      const effectiveCwd = options?.cwd ?? room.defaultCwd;
+      const effectiveExternal = effectiveHideLocalFileActions ? false : options?.external === true;
+      const effectiveReveal = effectiveHideLocalFileActions ? false : options?.reveal === true;
+      const bypassHostLocalOpen =
+        hasCustomGroupRpcTransport() && isRemoteFileContext(options?.threadId);
+      if (canOpenFiles && onOpenFile !== undefined && !bypassHostLocalOpen) {
+        void Promise.resolve(
+          onOpenFile(path, {
+            ...(options?.line === undefined ? {} : { line: options.line }),
+            ...(effectiveExternal ? { external: true } : {}),
+            ...(effectiveReveal ? { reveal: true } : {}),
+            threadId: options?.threadId ?? defaultMemberThreadId,
+            cwd: effectiveCwd,
+          }),
+        ).catch((error: unknown) => {
+          if (
+            !effectiveExternal &&
+            !effectiveReveal &&
+            error instanceof GroupSidebarUnavailableError &&
+            openImageLightbox(path, effectiveCwd, options?.threadId)
+          ) {
+            return;
+          }
+          reportOpenFileFailure(error);
+        });
+        return;
+      }
+      if (
+        !effectiveExternal &&
+        !effectiveReveal &&
+        openImageLightbox(path, effectiveCwd, options?.threadId)
+      ) {
+        return;
+      }
+      if (!canOpenFiles) return;
+      copyText(path, t("markdown.fileOpen.copiedFallback"));
+    },
+    [
+      room.defaultCwd,
+      effectiveHideLocalFileActions,
+      canOpenFiles,
+      onOpenFile,
+      openImageLightbox,
+      isRemoteFileContext,
+      copyText,
+      defaultMemberThreadId,
+      reportOpenFileFailure,
+      showToast,
+      t,
+    ],
+  );
+  const invokeOpenFileBypassLightbox = useCallback(
+    (path: string, options?: GroupOpenFileOptions) => {
+      if (!isSafeGroupFilePath(path)) {
+        showToast(t("markdown.fileOpen.failed", { message: t("markdown.fileOpen.invalidPath") }));
+        return;
+      }
+      if (!canOpenFiles) return;
+      if (
+        onOpenFile === undefined ||
+        (hasCustomGroupRpcTransport() && isRemoteFileContext(options?.threadId))
+      ) {
+        copyText(path, t("markdown.fileOpen.copiedFallback"));
+        return;
+      }
+      const effectiveCwd = options?.cwd ?? room.defaultCwd;
+      const effectiveExternal = effectiveHideLocalFileActions ? false : options?.external === true;
+      const effectiveReveal = effectiveHideLocalFileActions ? false : options?.reveal === true;
+      void Promise.resolve(
+        onOpenFile(path, {
+          ...(options?.line === undefined ? {} : { line: options.line }),
+          ...(effectiveExternal ? { external: true } : {}),
+          ...(effectiveReveal ? { reveal: true } : {}),
+          threadId: options?.threadId ?? defaultMemberThreadId,
+          cwd: effectiveCwd,
+        }),
+      ).catch(reportOpenFileFailure);
+    },
+    [
+      canOpenFiles,
+      room.defaultCwd,
+      effectiveHideLocalFileActions,
+      onOpenFile,
+      isRemoteFileContext,
+      copyText,
+      defaultMemberThreadId,
+      reportOpenFileFailure,
+      showToast,
+      t,
+    ],
+  );
+  const openAttachmentContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLElement>, item: GroupAttachment) => {
+      const useCustomRpc = hasCustomGroupRpcTransport();
+      const downloadUrl =
+        !useCustomRpc &&
+        isGroupAttachmentsEnabled() &&
+        isDirectGroupAttachmentId(item.attachmentId) &&
+        (!isRemoteRoom || remoteAttachments)
+          ? groupAttachmentDownloadUrl(item.attachmentId, {
+              ...(isRemoteRoom ? { roomId: room.roomId } : {}),
+              name: item.name,
+            })
+          : undefined;
+      const previewImageSource: GroupAttachmentImageSource | undefined =
+        useCustomRpc && !isRemoteRoom && item.kind === "image"
+          ? item.attachmentId.startsWith("web-image:")
+            ? { roomId: room.roomId, attachmentId: item.attachmentId }
+            : isSafeGroupFilePath(item.path)
+              ? { roomId: room.roomId, path: item.path }
+              : undefined
+          : undefined;
+      const previewImageUrl =
+        previewImageSource === undefined &&
+        !useCustomRpc &&
+        item.kind === "image" &&
+        isGroupAttachmentsEnabled() &&
+        item.attachmentId.startsWith("web-image:") &&
+        (!isRemoteRoom || remoteAttachments)
+          ? groupAttachmentImageUrl(item.attachmentId, isRemoteRoom ? room.roomId : undefined)
+          : undefined;
+      const canOpenAttachment =
+        canOpenFiles &&
+        isSafeGroupFilePath(item.path) &&
+        (!isRemoteRoom || remoteProxySessionId !== undefined);
+      if (
+        isRemoteRoom &&
+        !canOpenAttachment &&
+        downloadUrl === undefined &&
+        previewImageUrl === undefined &&
+        previewImageSource === undefined
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setLinkMenu({
+        target: {
+          kind: "file",
+          href: item.path,
+          path: item.path,
+          position: pointRect(event.clientX, event.clientY),
+          trigger: event.currentTarget,
+        },
+        threadId: defaultMemberThreadId,
+        cwd: room.defaultCwd,
+        ...(previewImageUrl !== undefined ? { previewImageUrl } : {}),
+        ...(previewImageSource !== undefined ? { previewImageSource } : {}),
+        ...(downloadUrl !== undefined ? { downloadUrl, downloadName: item.name } : {}),
+      });
+    },
+    [
+      isRemoteRoom,
+      remoteAttachments,
+      canOpenFiles,
+      remoteProxySessionId,
+      room.roomId,
+      defaultMemberThreadId,
+      room.defaultCwd,
+    ],
+  );
+
+  const memberById = useMemo(
+    () => new Map(room.members.map((m) => [m.memberId, m])),
+    [room.members],
+  );
+
+  // Stabilize per-member visual identity so non-visual updates (`lastDeliveredSeq`, etc.)
+  // never break memoization of historical message rows.
+  const memberVisualCacheRef = useRef<Map<string, GroupTimelineMemberVisual>>(new Map());
+  const memberVisualById = useMemo(() => {
+    const prevCache = memberVisualCacheRef.current;
+    const nextCache = new Map<string, GroupTimelineMemberVisual>();
+    for (const member of room.members) {
+      const accent = resolveMemberAccent(member);
+      const host = resolveMemberHost(member, room, workspacesSnapshot, peersByHostId);
+      const hostId = !isRemoteRoom && host.isRemote ? host.hostId : undefined;
+      const hostDisplayName = hostId !== undefined ? host.displayName : undefined;
+      const hostColor = hostId !== undefined ? host.color : undefined;
+      const prev = prevCache.get(member.memberId);
+      if (
+        prev !== undefined &&
+        prev.displayName === member.displayName &&
+        prev.harnessId === member.harnessId &&
+        prev.hostId === hostId &&
+        prev.hostDisplayName === hostDisplayName &&
+        prev.hostColor === hostColor &&
+        prev.roleSlug === member.roleSlug &&
+        prev.accent === accent &&
+        sameRoleSnapshotVisual(prev.roleSnapshot, member.roleSnapshot)
+      ) {
+        nextCache.set(member.memberId, prev);
+      } else {
+        nextCache.set(member.memberId, {
+          displayName: member.displayName,
+          harnessId: member.harnessId,
+          ...(hostId !== undefined ? { hostId } : {}),
+          ...(hostDisplayName !== undefined ? { hostDisplayName } : {}),
+          ...(hostColor !== undefined ? { hostColor } : {}),
+          ...(member.roleSlug !== undefined ? { roleSlug: member.roleSlug } : {}),
+          ...(member.roleSnapshot !== undefined ? { roleSnapshot: member.roleSnapshot } : {}),
+          accent,
+        });
+      }
+    }
+    memberVisualCacheRef.current = nextCache;
+    return nextCache;
+  }, [room, isRemoteRoom, workspacesSnapshot, peersByHostId]);
+
+  const messageBySeq = useMemo(() => new Map(messages.map((m) => [m.seq, m])), [messages]);
+  const inlineSteerReceipts = useMemo(
+    () =>
+      collectInlineSteerReceipts({
+        messages,
+        room,
+        recordedReceiptsBySeq: steerReceiptsBySeq,
+        t,
+      }),
+    [messages, room, steerReceiptsBySeq, t],
+  );
+
+  useLayoutEffect(() => {
+    if (!isFilterActive) return;
+    return groupStore.acquireSenderFilterProtection(room.roomId);
+  }, [groupStore, room.roomId, isFilterActive]);
+
+  const flashAnnotationHighlight = useCallback(
+    (annotationId: string) => {
+      groupStore.composerDrafts.setHoveredAnnotation(room.roomId, annotationId);
+      if (revealHoverTimerRef.current !== null) {
+        window.clearTimeout(revealHoverTimerRef.current);
+      }
+      const targetRoomId = room.roomId;
+      revealHoverTimerRef.current = window.setTimeout(() => {
+        revealHoverTimerRef.current = null;
+        if (
+          groupStore.composerDrafts.getSnapshot(targetRoomId).hoveredAnnotationId === annotationId
+        ) {
+          groupStore.composerDrafts.setHoveredAnnotation(targetRoomId, null);
+        }
+      }, 1_400);
+    },
+    [groupStore, room.roomId],
+  );
+
+  const alignMountedAnnotation = useCallback(
+    (annotation: GroupDraftAnnotation): boolean => {
+      const scrollEl = scroll.scrollRef.current;
+      const innerEl = scroll.innerRef.current;
+      if (scrollEl === null || innerEl === null) return false;
+      const scrollTopEdge = scrollEl.getBoundingClientRect().top;
+      let targetTop: number | null = null;
+      if (annotation.anchor !== undefined) {
+        const located = locateResponseAnnotation(innerEl, annotation.anchor, annotation.text);
+        if (located !== undefined) {
+          const rect =
+            Array.from(located.range.getClientRects()).find(
+              (candidate) => candidate.width !== 0 || candidate.height !== 0,
+            ) ??
+            (() => {
+              const fallback = located.range.getBoundingClientRect();
+              return fallback.width === 0 && fallback.height === 0 ? undefined : fallback;
+            })();
+          if (rect !== undefined) {
+            targetTop = Math.max(
+              0,
+              scrollEl.scrollTop + rect.top - scrollTopEdge - scrollEl.clientHeight * 0.3,
+            );
+          }
+        }
+      }
+      if (targetTop === null && annotation.seq !== undefined) {
+        const row = innerEl.querySelector<HTMLElement>(
+          `[data-group-msg-seq="${String(annotation.seq)}"]`,
+        );
+        if (row !== null) {
+          targetTop = Math.max(
+            0,
+            scrollEl.scrollTop +
+              row.getBoundingClientRect().top -
+              scrollTopEdge -
+              scrollEl.clientHeight * 0.25,
+          );
+        }
+      }
+      if (targetTop === null) return false;
+      scroll.scrollToNavigationTop(targetTop);
+      flashAnnotationHighlight(annotation.id);
+      return true;
+    },
+    [flashAnnotationHighlight, scroll],
+  );
+
+  useEffect(() => {
+    pendingRevealRef.current = null;
+    return () => {
+      if (revealHoverTimerRef.current !== null) {
+        window.clearTimeout(revealHoverTimerRef.current);
+        revealHoverTimerRef.current = null;
+      }
+    };
+  }, [room.roomId]);
+
+  useEffect(() => {
+    if (
+      revealAnnotationRequest === null ||
+      revealAnnotationRequest.roomId !== room.roomId ||
+      revealAnnotationRequest.seq === lastHandledRevealSeqRef.current
+    ) {
+      return;
+    }
+    lastHandledRevealSeqRef.current = revealAnnotationRequest.seq;
+    const target = revealAnnotationRequest.annotation;
+    if (alignMountedAnnotation(target)) return;
+    if (target.seq !== undefined && scroll.revealMessageBySeq(target.seq, "center")) {
+      pendingRevealRef.current = { annotation: target, attempts: 0 };
+      setRevealRetryTick((n) => n + 1);
+      return;
+    }
+    showToast(t("annotation.revealUnavailable"));
+  }, [revealAnnotationRequest, room.roomId, alignMountedAnnotation, scroll, showToast, t]);
+
+  useLayoutEffect(() => {
+    const pending = pendingRevealRef.current;
+    if (pending === null) return;
+    if (alignMountedAnnotation(pending.annotation)) {
+      pendingRevealRef.current = null;
+      return;
+    }
+    if (pending.attempts < 2) {
+      pending.attempts += 1;
+      if (pending.annotation.seq !== undefined) {
+        scroll.revealMessageBySeq(pending.annotation.seq, "center");
+      }
+      setRevealRetryTick((n) => n + 1);
+      return;
+    }
+    pendingRevealRef.current = null;
+    showToast(t("annotation.revealUnavailable"));
+  }, [revealRetryTick, filteredMessages, alignMountedAnnotation, scroll, showToast, t]);
+
+  const virtualItems = scroll.virtualizer.getVirtualItems();
+  const totalSize = scroll.virtualizer.getTotalSize();
+  const firstItem = virtualItems[0];
+  const lastItem = virtualItems.at(-1);
+  // Top spacer geometry with negative lead margin for `@tanstack/virtual-core >= 3.22.2`
+  // iOS `_holdOffset` corrections.
+  const beforeOffset = firstItem === undefined ? 0 : firstItem.start;
+  const beforeSpacerHeight = Math.max(0, beforeOffset);
+  const negativeLeadMargin = beforeOffset < 0 ? beforeOffset : 0;
+  const afterSpacerHeight = Math.max(0, totalSize - (lastItem?.end ?? 0));
+
+  const renderMessageRow = (msg: GroupMessage): ReactNode => {
+    const member = msg.senderMemberId ? memberById.get(msg.senderMemberId) : undefined;
+    const memberVisual = msg.senderMemberId ? memberVisualById.get(msg.senderMemberId) : undefined;
+    const harnessId = memberVisual?.harnessId ?? "codex";
+    const resolvedThreadId = msg.senderThreadId ?? member?.threadId;
+    const senderHost =
+      member !== undefined
+        ? resolveMemberHost(member, room, workspacesSnapshot, peersByHostId)
+        : undefined;
+    const rowIsRemoteSender =
+      isRemoteRoom ||
+      senderHost?.isRemote === true ||
+      msg.senderHostId !== undefined ||
+      (resolvedThreadId !== undefined && remoteSessionHostIdOf(resolvedThreadId) !== undefined);
+    const rowRemoteFilePreview = isRemoteRoom
+      ? remoteFilePreview
+      : senderHost?.filePreview === true;
+    const rowCanOpenFiles =
+      msg.senderType === "user" ? canOpenFiles : !rowIsRemoteSender || rowRemoteFilePreview;
+    const rowHideLocalFileActions =
+      msg.senderType === "user"
+        ? effectiveHideLocalFileActions
+        : effectiveHideLocalFileActions || rowIsRemoteSender;
+    const messageCwd =
+      (resolvedThreadId ? cwdOfThread?.(resolvedThreadId) : undefined) ??
+      member?.cwd ??
+      room.defaultCwd;
+
+    let replyToSender: string | undefined;
+    let replyToExcerpt: string | undefined;
+    if (msg.replyToSeq !== undefined) {
+      const target = messageBySeq.get(msg.replyToSeq);
+      const targetMember =
+        target?.senderMemberId !== undefined
+          ? memberVisualById.get(target.senderMemberId)
+          : undefined;
+      replyToSender =
+        target === undefined
+          ? `#${String(msg.replyToSeq)}`
+          : target.senderType === "user"
+            ? t("timeline.you")
+            : (targetMember?.displayName ?? target.senderName ?? `#${String(msg.replyToSeq)}`);
+      const parsedTarget =
+        target !== undefined && target.senderType === "user"
+          ? parseGroupAnnotatedContent(target.content)
+          : null;
+      const excerptSource =
+        parsedTarget !== null
+          ? parsedTarget.body || parsedTarget.annotations[0]?.text || ""
+          : (target?.content ?? "");
+      const textExcerpt = excerptSource
+        ? stripGroupMentionLinks(excerptSource).replace(/\s+/gu, " ").trim().slice(0, 72)
+        : "";
+      const firstAttachment = target?.attachments?.[0];
+      replyToExcerpt =
+        textExcerpt ||
+        (firstAttachment
+          ? firstAttachment.kind === "image"
+            ? t("timeline.attachmentImage")
+            : `${t("timeline.attachmentFile")} ${firstAttachment.name}`
+          : "");
+    }
+
+    const systemNotice =
+      msg.senderType === "system"
+        ? formatGroupSystemNotice(msg.content, room, t, workspacesSnapshot, peersByHostId)
+        : undefined;
+    const privateVisibilityLabel =
+      formatGroupPrivateVisibilityLabel(
+        msg.visibleToMemberIds,
+        (memberId) =>
+          memberVisualById.get(memberId)?.displayName ?? memberById.get(memberId)?.displayName,
+        t,
+      ) ?? undefined;
+
+    const interactionAnswerMemberName =
+      msg.interactionAnswer === undefined
+        ? undefined
+        : ((msg.interactionAnswer.memberId !== undefined
+            ? (memberVisualById.get(msg.interactionAnswer.memberId)?.displayName ??
+              memberById.get(msg.interactionAnswer.memberId)?.displayName)
+            : undefined) ?? msg.interactionAnswer.memberName);
+
+    return (
+      <GroupTimelineRow
+        msg={msg}
+        deliveryReceipt={inlineSteerReceipts.get(msg.seq)}
+        privateVisibilityLabel={privateVisibilityLabel}
+        interactionAnswerMemberName={interactionAnswerMemberName}
+        systemNotice={systemNotice}
+        memberVisual={memberVisual}
+        fallbackAccent={PLAIN_HARNESS_ACCENT}
+        resolvedThreadId={resolvedThreadId}
+        harnessLabel={harnessLabelOf(harnessId)}
+        messageCwd={messageCwd}
+        replyToSender={replyToSender}
+        replyToExcerpt={replyToExcerpt}
+        defaultCwd={room.defaultCwd}
+        isRemoteRoom={isRemoteRoom}
+        isRemoteSender={rowIsRemoteSender}
+        remoteAttachments={remoteAttachments}
+        remoteFilePreview={rowRemoteFilePreview}
+        remoteProxySessionId={
+          rowIsRemoteSender ? (resolvedThreadId ?? remoteProxySessionId) : remoteProxySessionId
+        }
+        canOpenFiles={rowCanOpenFiles}
+        effectiveHideLocalFileActions={rowHideLocalFileActions}
+        mdLabels={mdLabels}
+        annotationLabels={annotationLabels}
+        draftStore={groupStore.composerDrafts}
+        replyAnnotations={
+          msg.senderType === "agent"
+            ? (replyAnnotationsBySeq.get(msg.seq) ?? EMPTY_GROUP_ANNOTATIONS)
+            : EMPTY_GROUP_ANNOTATIONS
+        }
+        imageLabels={imageLabels}
+        onInsertAnnotatedImage={canInsertAnnotatedImage ? insertAnnotatedImage : undefined}
+        expandCodeLabel={expandCodeLabel}
+        collapseCodeLabel={collapseCodeLabel}
+        onJumpThread={onJumpThread}
+        onReply={onReply}
+        onOpenExternalLink={openExternalLink}
+        onOpenFileLink={invokeOpenFile}
+        onOpenAttachmentContextMenu={openAttachmentContextMenu}
+        onOpenContextMenu={setLinkMenu}
+        onPreviewImage={setPreviewImage}
+        onImageLoad={scroll.notifyTailGrowth}
+        t={t}
+      />
+    );
+  };
+
+  return (
+    <>
+      <div className={css.timelineFrame} data-group-virtualized="">
+        <div
+          ref={scroll.scrollRef}
+          className={css.timelineScroll}
+          data-group-timeline-scroll=""
+          data-group-room-id={room.roomId}
+          data-group-view-key={viewKey}
+        >
+          <div ref={scroll.innerRef} className={css.timelineInner}>
+            {hasMore &&
+              !(isFilterActive && filteredMessages.length === 0 && !effectiveHasLiveEntries) && (
+                <div
+                  ref={scroll.olderSentinelRef}
+                  className={css.olderSentinel}
+                  data-group-older-sentinel=""
+                >
+                  {loadingOlder && (
+                    <DelayedOlderLoadingLabel label={t("timeline.loadingEarlier")} />
+                  )}
+                </div>
+              )}
+
+            {!isFilterActive && messages.length === 0 && !effectiveHasLiveEntries && (
+              <div className={css.emptyTimeline}>
+                <GroupAvatarStack members={room.members} avatar={room.avatar} size="md" />
+                <h2 className={css.emptyTitle}>{t("timeline.emptyTitle")}</h2>
+                <p className={css.emptyBody}>{t("timeline.emptyBody")}</p>
+              </div>
+            )}
+
+            {isFilterActive && filteredMessages.length === 0 && !effectiveHasLiveEntries && (
+              <div className={css.emptyTimeline} data-group-filter-empty="">
+                <span className={css.filterEmptyIconWrap} aria-hidden="true">
+                  <FilterFunnelIcon size={20} />
+                </span>
+                <h2 className={css.emptyTitle}>{t("filter.emptyTitle")}</h2>
+                <p className={css.emptyBody}>
+                  {t(hasMore ? "filter.emptyBodyHasMore" : "filter.emptyBody", {
+                    names: selectedSenderSummary ?? "",
+                  })}
+                </p>
+                <div className={css.filterEmptyActions}>
+                  {hasMore && (
+                    <button
+                      type="button"
+                      className={clsx(css.filterEmptyAction, css.filterEmptyPrimaryAction)}
+                      disabled={loadingOlder}
+                      data-group-filter-empty-load-earlier=""
+                      onClick={scroll.loadEarlier}
+                    >
+                      {loadingOlder ? t("timeline.loadingEarlier") : t("timeline.loadEarlier")}
+                    </button>
+                  )}
+                  {onClearSenderFilter !== undefined && (
+                    <button
+                      type="button"
+                      className={css.filterEmptyAction}
+                      data-group-filter-empty-clear=""
+                      onClick={onClearSenderFilter}
+                    >
+                      {t("filter.clearFilter")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {displayMessages.length > 0 && (
+              <>
+                {beforeSpacerHeight > 0 && (
+                  <div style={{ height: beforeSpacerHeight }} aria-hidden="true" />
+                )}
+                {virtualItems.map((virtualItem, i) => {
+                  const msg = displayMessages[virtualItem.index];
+                  if (msg === undefined) return null;
+                  return (
+                    <div
+                      key={virtualItem.key}
+                      data-index={virtualItem.index}
+                      ref={scroll.virtualizer.measureElement}
+                      className={css.virtualRow}
+                      style={
+                        i === 0 && negativeLeadMargin < 0
+                          ? { marginTop: negativeLeadMargin }
+                          : undefined
+                      }
+                    >
+                      {renderMessageRow(msg)}
+                    </div>
+                  );
+                })}
+                {afterSpacerHeight > 0 && (
+                  <div style={{ height: afterSpacerHeight }} aria-hidden="true" />
+                )}
+              </>
+            )}
+
+            <GroupLiveStack
+              preview={preview}
+              roomId={room.roomId}
+              roomRemote={room.remote}
+              workspacesSnapshot={workspacesSnapshot}
+              peersByHostId={peersByHostId}
+              liveObserver={liveObserver}
+              liveEntries={liveEntries}
+              selectedSenderIds={activeFilterIds}
+              defaultCwd={room.defaultCwd}
+              isRemoteRoom={isRemoteRoom}
+              remoteFilePreview={remoteFilePreview}
+              remoteProxySessionId={remoteProxySessionId}
+              canOpenFiles={canOpenFiles}
+              effectiveHideLocalFileActions={effectiveHideLocalFileActions}
+              harnessLabelOf={harnessLabelOf}
+              cwdOfThread={cwdOfThread}
+              stoppingMemberIds={stoppingMemberIds}
+              onJumpThread={onJumpThread}
+              onStopMember={onStopMember}
+              mdLabels={mdLabels}
+              imageLabels={imageLabels}
+              onInsertAnnotatedImage={canInsertAnnotatedImage ? insertAnnotatedImage : undefined}
+              expandCodeLabel={expandCodeLabel}
+              collapseCodeLabel={collapseCodeLabel}
+              onOpenExternalLink={openExternalLink}
+              onOpenFileLink={invokeOpenFile}
+              onOpenContextMenu={setLinkMenu}
+              onTailGrowth={scroll.notifyTailGrowth}
+              t={t}
+            />
+          </div>
+          {previewImage !== null && (
+            <GroupImageLightbox
+              image={previewImage}
+              closeLabel={t("close")}
+              loadingLabel={t("markdown.image.loading")}
+              failedLabel={t("markdown.image.failed")}
+              onClose={closePreviewImage}
+              annotatorLabels={annotatorLabels}
+              annotate={{
+                fileName: previewImage.name,
+                onInsert: canInsertAnnotatedImage ? insertAnnotatedImage : undefined,
+              }}
+            />
+          )}
+        </div>
+        {scroll.showReturnButton && (
+          <div className={css.toBottomSlot}>
+            <button
+              type="button"
+              className={css.toBottom}
+              aria-label={t("timeline.toBottom")}
+              data-group-scroll-to-bottom=""
+              onClick={scroll.returnToBottom}
+            >
+              <IconChevronDownOutlineRegular />
+            </button>
+          </div>
+        )}
+      </div>
+      <SelectionActions
+        key={room.roomId}
+        labels={selectionLabels}
+        onAdd={handleAddSelection}
+        container={scroll.innerRef}
+      />
+      {linkMenu !== null && (
+        <GroupLinkMenu
+          linkMenu={linkMenu}
+          room={room}
+          remoteProxySessionId={remoteProxySessionId}
+          canOpenFiles={canOpenFiles}
+          hideLocalFileActions={effectiveHideLocalFileActions}
+          onOpenFile={hasCustomGroupRpcTransport() && isRemoteRoom ? undefined : onOpenFile}
+          onClose={closeLinkMenu}
+          onPreviewImage={setPreviewImage}
+          onOpenFileBypassLightbox={invokeOpenFileBypassLightbox}
+          onOpenExternalLink={openExternalLink}
+          onCopyText={copyText}
+          t={t}
+        />
+      )}
+    </>
+  );
+});

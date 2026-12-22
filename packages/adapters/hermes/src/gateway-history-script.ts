@@ -1,3 +1,5 @@
+import { GATEWAY_STORAGE_SCRIPT } from "./gateway-storage-script.js";
+
 // Use the installed native storage API regardless of the reported release/contract;
 // never rewrite the source transcript or send a model prompt to derive history.
 export const GATEWAY_HISTORY_SCRIPT = String.raw`
@@ -7,13 +9,13 @@ sys.stdout = sys.stderr
 import hashlib, json, sqlite3
 from pathlib import Path
 from urllib.parse import quote
-from tui_gateway.server import _history_to_messages
-from agent.context_compressor import user_originated_turn_view
-from hermes_state import SessionDB
-from hermes_state_ids import new_session_id
+${GATEWAY_STORAGE_SCRIPT}
 p = json.load(sys.stdin)
 sid = p['sessionId']
 public_sid = sid
+if p['operation'] != 'title':
+    from tui_gateway.server import _history_to_messages
+    from agent.context_compressor import user_originated_turn_view
 
 class HistoryFailure(Exception):
     def __init__(self, code, message):
@@ -42,8 +44,8 @@ def capture(db):
     active = exported['messages']
     lineage = db.get_compression_lineage(sid)
     if not lineage: raise RuntimeError('Hermes session lineage is missing')
-    _, display = db.get_resume_conversations(sid)
-    # get_resume_conversations preserves tool relations but sanitizes display text.
+    display = resume_display(db, sid)
+    # Hermes preserves tool relations in resume history but sanitizes display text.
     # Read the same native rows verbatim and native display identities through a
     # separate mode=ro connection; MIN(id) preserves identity across tail cloning.
     uri = 'file:' + quote(str(Path(db.db_path).resolve()), safe='/') + '?mode=ro'
@@ -83,21 +85,25 @@ def capture(db):
             boundaries[str(row['id'])] = {'count': end, 'digest': digest(active[:end])}
     return exported, {'rows': rows, 'derivable': derivable, 'boundaries': boundaries, 'physicalSessionId': sid}
 
+def ensure_session_row(db):
+    if db.get_session(sid) is None:
+        from hermes_constants import parse_reasoning_effort
+        initial = {}
+        if isinstance(p.get('provider'), str) and p['provider']: initial['provider'] = p['provider']
+        if isinstance(p.get('model'), str) and p['model']: initial['model'] = p['model']
+        if isinstance(p.get('reasoningEffort'), str):
+            reasoning = parse_reasoning_effort(p['reasoningEffort'])
+            if reasoning is not None: initial['reasoning_config'] = reasoning
+        if isinstance(p.get('yolo'), bool): initial['yolo_mode'] = p['yolo']
+        source = p['source'] if isinstance(p.get('source'), str) and p['source'] else 'cli'
+        db.create_session(session_id=sid, source=source, cwd=p['cwd'], model=p.get('model'), model_config=initial)
+    return {'created': True}
+
 try:
     if p['operation'] == 'ensure':
         db = SessionDB()
         try:
-            if db.get_session(sid) is None:
-                from hermes_constants import parse_reasoning_effort
-                initial = {}
-                if isinstance(p.get('provider'), str) and p['provider']: initial['provider'] = p['provider']
-                if isinstance(p.get('model'), str) and p['model']: initial['model'] = p['model']
-                if isinstance(p.get('reasoningEffort'), str):
-                    reasoning = parse_reasoning_effort(p['reasoningEffort'])
-                    if reasoning is not None: initial['reasoning_config'] = reasoning
-                if isinstance(p.get('yolo'), bool): initial['yolo_mode'] = p['yolo']
-                db.create_session(session_id=sid, source='cli', cwd=p['cwd'], model=p.get('model'), model_config=initial)
-            result = {'created': True}
+            result = ensure_session_row(db)
         finally: db.close()
     elif p['operation'] == 'discard':
         child = p['derivedSessionId']
@@ -110,6 +116,13 @@ try:
                     and config(row.get('model_config')).get('_branched_from') == sid
                     and digest(db.get_messages(child)) == p['expectedDigest']):
                 result['deleted'] = db.delete_session(child, expected_delete_ids=[child])
+        finally: db.close()
+    elif p['operation'] == 'title':
+        db = SessionDB(read_only=True)
+        try:
+            row = db.get_session(db.resolve_resume_session_id(public_sid)) or {}
+            # A derived title can still be replaced by Hermes' title model.
+            result = {'title': row.get('title') if row.get('title_source') in ('llm', 'user') else None}
         finally: db.close()
     else:
         db = SessionDB(read_only=True)

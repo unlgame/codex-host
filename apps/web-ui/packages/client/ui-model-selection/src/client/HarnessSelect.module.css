@@ -1,0 +1,566 @@
+.controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Keep the Harness in normal flow only while measuring intrinsic demand. */
+:global([data-phone-toolbar]:not([data-toolbar-measuring])) .harnessSeat {
+  position: absolute;
+  inset-block: 2px 6px;
+  right: calc(
+    var(--dsh-composer-edge-inset) + var(--dsh-composer-end-width, 44px) +
+      var(--dsh-composer-edge-gap)
+  );
+  z-index: 1;
+  align-items: center;
+}
+
+:global([data-phone-toolbar]) .harnessSeat .trigger {
+  width: var(--dsh-composer-harness-width);
+  padding: 0;
+}
+
+:global([data-phone-toolbar]) .harnessSeat .roleTriggerName {
+  display: none;
+}
+
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background-color 120ms ease,
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.trigger:hover:not(:disabled),
+.trigger[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.trigger:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.trigger:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color);
+  outline-offset: 2px;
+}
+
+.trigger:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.icon {
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+  border-radius: 3px;
+}
+
+.menu[role="menu"] {
+  width: 236px;
+  min-width: min(236px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(420px, calc(100dvh - 48px));
+  border-radius: 12px;
+}
+
+.menu [role="presentation"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Role rows carry a quiet Harness sub-label, so the picker widens slightly. */
+.menu.menuWide[role="menu"] {
+  width: 272px;
+  min-width: min(272px, calc(100vw - 24px));
+}
+
+/* Compact two-column Role + Harness popover reusing the native Menu frosted glass surface. */
+.menu.menuTwoCol[role="menu"] {
+  width: 520px;
+  min-width: min(520px, calc(100vw - 24px));
+  max-width: min(536px, calc(100vw - 24px));
+  max-height: min(420px, calc(100dvh - 48px));
+  padding: 0;
+  overflow: hidden;
+}
+
+.menu.menuTwoCol[role="menu"] > [role="presentation"]:has(> .columns) {
+  overflow: hidden;
+}
+
+.menu.menuTwoCol[role="menu"] > [role="presentation"]:not(:has(> .columns)) {
+  margin-top: 0;
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.harnessColumn {
+  border-left: 1px solid var(--dsw-alias-border-l2);
+}
+
+.columnTitle {
+  flex: none;
+  padding: 9px 10px 4px;
+}
+
+.columnScroll {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(356px, 56vh);
+  padding: 2px 6px 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.columnHighlight {
+  min-width: 0;
+}
+
+.slideIndicator {
+  border-radius: var(--dsw-radius-sm);
+}
+
+/* A bound Role shows its portrait and name; the plain Harness trigger stays icon-only. */
+.trigger.roleTrigger {
+  width: auto;
+  max-width: 168px;
+  gap: 6px;
+  padding: 0 8px 0 2px;
+  border-radius: 14px;
+}
+
+.roleTriggerName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font:
+    500 12px/16px system-ui,
+    sans-serif;
+  color: var(--dsw-alias-label-primary);
+}
+
+.roleIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+
+.roleRowButton {
+  gap: 8px;
+  padding: 5px 10px 5px 7px;
+}
+
+.roleRowButton[data-current] {
+  padding-right: 30px;
+}
+
+.roleName {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roleHarness {
+  flex: 0 2 auto;
+  min-width: 0;
+  max-width: 44%;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.row {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+}
+
+.rowButton {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 30px 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font:
+    500 13px/20px system-ui,
+    sans-serif;
+  letter-spacing: 0;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 120ms ease;
+}
+
+.rowButton:focus-visible:not(:disabled) {
+  outline: var(--dsw-focus-ring-width) solid
+    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+.menu:not(.menuTwoCol) [data-highlight-disabled] .rowButton:hover:not(:disabled),
+.menu:not(.menuTwoCol) [data-highlight-disabled] .rowButton:focus-visible:not(:disabled),
+.columnHighlight[data-highlight-disabled] .rowButton:hover:not(:disabled),
+.columnHighlight[data-highlight-disabled] .rowButton:focus-visible:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.rowButton[data-current],
+.rowButton[data-current]:hover:not(:disabled),
+.rowButton[data-current]:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.rowButton:disabled {
+  cursor: not-allowed;
+}
+
+.rowButton:disabled:not([data-current]) {
+  opacity: 0.48;
+}
+
+.rowIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--dsw-alias-label-primary);
+}
+
+.rowIcon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.harnessName {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actionSlot {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  pointer-events: none;
+}
+
+.checkBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+}
+
+.checkIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.handoffIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--dsw-alias-label-tertiary);
+  transition: color 120ms ease;
+}
+
+.row:hover .handoffIcon,
+.row:focus-within .handoffIcon {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.rowActionButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.rowActionButton:hover,
+.rowActionButton:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: none;
+}
+
+.installButton {
+  font:
+    600 18px/1 system-ui,
+    sans-serif;
+  opacity: 0.72;
+}
+
+.installButton:hover,
+.installButton:focus-visible {
+  opacity: 1;
+}
+
+.errorButton {
+  color: #f87171;
+  font:
+    800 13px/1 system-ui,
+    sans-serif;
+}
+
+.separator {
+  height: 0.5px;
+  margin: 4px 2px;
+  background: var(--dsw-alias-border-l2);
+}
+
+.sectionLabel {
+  padding: 5px 8px 4px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.moreToggle {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  margin-top: 2px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font:
+    500 12px/1 system-ui,
+    sans-serif;
+  cursor: pointer;
+  text-align: left;
+  touch-action: manipulation;
+}
+
+.moreToggle:hover,
+.moreToggle:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  outline: none;
+}
+
+.moreArrow {
+  width: 12px;
+  flex: none;
+  text-align: center;
+  opacity: 0.75;
+}
+
+.morePanel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 6px;
+  margin-top: 2px;
+}
+
+.manageLink {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 28px;
+  margin-top: 2px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-link, #6d9fff);
+  font:
+    500 11px/1 system-ui,
+    sans-serif;
+  cursor: pointer;
+  text-align: left;
+  touch-action: manipulation;
+}
+
+.manageLink:hover,
+.manageLink:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  outline: none;
+}
+
+.hideUnusedCta {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  margin-top: 4px;
+  padding: 2px 8px 0;
+  border: 0;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  border-radius: 0 0 8px 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font:
+    500 11.5px/1 system-ui,
+    sans-serif;
+  cursor: pointer;
+  text-align: left;
+  touch-action: manipulation;
+}
+
+.hideUnusedCta:hover,
+.hideUnusedCta:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+  outline: none;
+}
+
+@media (max-width: 560px) {
+  .menu.menuTwoCol[role="menu"] {
+    width: 328px;
+    min-width: min(328px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: min(420px, calc(100dvh - 48px));
+  }
+
+  .menu.menuTwoCol[role="menu"] > [role="presentation"]:has(> .columns) {
+    overflow-y: auto;
+  }
+
+  .columns {
+    display: block;
+    flex: none;
+  }
+
+  .column {
+    display: block;
+    flex: none;
+  }
+
+  .harnessColumn {
+    border-left: 0;
+    border-top: 1px solid var(--dsw-alias-border-l2);
+  }
+
+  .columnScroll {
+    flex: none;
+    max-height: none;
+    padding-bottom: 6px;
+    overflow-y: visible;
+  }
+}
+
+@media (pointer: coarse) {
+  .rowButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .trigger {
+    width: 40px;
+    height: 44px;
+  }
+
+  .rowButton {
+    min-height: 44px;
+    padding-block: 8px;
+  }
+
+  .moreToggle,
+  .hideUnusedCta {
+    min-height: 40px;
+  }
+
+  .manageLink {
+    min-height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger,
+  .rowButton,
+  .handoffIcon {
+    transition: none;
+  }
+}

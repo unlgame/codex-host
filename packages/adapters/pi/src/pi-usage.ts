@@ -5,6 +5,7 @@ import {
   type HostUsageRequest,
 } from "@codexhost/harness-adapter";
 
+import { piAssistantWasAborted } from "./pi-assistant-outcome.js";
 import { activePiEntries, type PiSessionHistory } from "./pi-history.js";
 
 export type PiSessionStats = HostUsage;
@@ -31,7 +32,10 @@ export function latestPiCacheHitRatePercent(history: PiSessionHistory): number |
   let latest: number | null = null;
   for (const entry of activePiEntries(history)) {
     if (entry.type === "message" && isRecord(entry.message) && entry.message.role === "assistant") {
-      latest = optionalPiCacheHitRatePercent(entry.message);
+      const cacheHitRatePercent = optionalPiCacheHitRatePercent(entry.message);
+      if (!piAssistantWasAborted(entry.message) && cacheHitRatePercent !== null) {
+        latest = cacheHitRatePercent;
+      }
     }
   }
   return latest;
@@ -63,8 +67,15 @@ export function parsePiSessionUsage(response: Record<string, unknown>): PiSessio
   if (tokens !== undefined && !isRecord(tokens)) {
     throw new Error("Pi RPC Session stats tokens are invalid");
   }
+  const input = isRecord(tokens) ? nonNegativeSafeInteger(tokens.input) : null;
+  const cacheRead = isRecord(tokens) ? nonNegativeSafeInteger(tokens.cacheRead) : null;
+  const cacheWrite = isRecord(tokens) ? nonNegativeSafeInteger(tokens.cacheWrite) : null;
   return parseHostUsage({
-    ...(isRecord(tokens) && tokens.input !== undefined ? { inputTokens: tokens.input } : {}),
+    ...(isRecord(tokens) && tokens.input !== undefined
+      ? {
+          inputTokens: input === null ? tokens.input : input + (cacheRead ?? 0) + (cacheWrite ?? 0),
+        }
+      : {}),
     ...(isRecord(tokens) && tokens.cacheRead !== undefined
       ? { cachedInputTokens: tokens.cacheRead }
       : {}),

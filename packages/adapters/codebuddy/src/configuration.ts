@@ -1,7 +1,9 @@
-import type {
-  HarnessModelRef,
-  HarnessSessionCapabilities,
-  HarnessSessionState,
+import {
+  normalizeLegacyBase64ModelRef,
+  type HarnessModelCatalog,
+  type HarnessModelRef,
+  type HarnessSessionCapabilities,
+  type HarnessSessionState,
 } from "@codexhost/harness-adapter";
 import {
   harnessModelCatalogSchema,
@@ -9,6 +11,8 @@ import {
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionSchema,
+  HARNESS_MODEL_LABEL_MAX_LENGTH,
+  type HarnessModel,
 } from "@codexhost/shared-contracts";
 import {
   CODEBUDDY_RUNTIME_PROFILE,
@@ -20,6 +24,8 @@ import {
 } from "./common.js";
 import { permissionLocalizations } from "./permission-presentation.js";
 
+const CUSTOM_LOCAL_MODEL_PREFIX = "custom-local:";
+
 export const CODEBUDDY_CAPABILITIES: HarnessSessionCapabilities = {
   configuration: {
     selectModel: true,
@@ -29,6 +35,7 @@ export const CODEBUDDY_CAPABILITIES: HarnessSessionCapabilities = {
   },
   history: { fork: true, forkAcrossCwd: false, rollbackLastTurn: true },
   subagents: { observe: true, readTranscript: true },
+  autonomousTurns: { observe: true },
 };
 
 export function capabilitiesForProfile(
@@ -41,51 +48,118 @@ export function capabilitiesForProfile(
 }
 
 export function modelRef(modelId: string): HarnessModelRef {
-  return harnessModelRefSchema.parse({ id: `cb.${Buffer.from(modelId).toString("base64url")}` });
+  return harnessModelRefSchema.parse({ id: modelId });
 }
 
-export function nativeModel(ref: HarnessModelRef): string {
-  const value = Buffer.from(ref.id.slice(3), "base64url").toString("utf8");
-  if (!value || !ref.id.startsWith("cb.") || modelRef(value).id !== ref.id)
-    throw new CodeBuddyError("invalidRequest", "Invalid native Model Ref");
-  return value;
+export function normalizeStoredCodeBuddyModelRef(
+  ref: HarnessModelRef,
+  catalog: HarnessModelCatalog,
+): HarnessModelRef | undefined {
+  return normalizeLegacyBase64ModelRef(ref, catalog, "cb.");
 }
 
 export function configuration(
   value: unknown,
   profile: CodeBuddyRuntimeProfile = CODEBUDDY_RUNTIME_PROFILE,
+  nativeModels: unknown = [],
+  preferredModel?: string,
+  pendingModel?: string,
 ) {
   const options = rows(value);
   const get = (id: string) => options.find((option) => option.id === id) ?? {};
   const model = get("model"),
     mode = get("mode"),
     thought = get("thought_level");
-  const thinkingOptions = rows(thought.options).map((option) =>
+  const nativeThinkingOptions = rows(thought.options).map((option) =>
     harnessThinkingOptionSchema.parse({ id: option.value, label: option.name }),
   );
-  const currentThinking = thinkingOptions.find((option) => option.id === thought.currentValue);
-  const models = rows(model.options).map((option) => ({
-    ref: modelRef(text(option.value)),
-    label: text(option.name),
-  }));
+  const metadata = new Map(rows(nativeModels).map((row) => [row.modelId, record(row._meta)]));
+  const thinkingById = new Map(nativeThinkingOptions.map((option) => [option.id, option]));
+  const models: HarnessModel[] = rows(model.options).map((option) => {
+    const details = metadata.get(option.value);
+    const label = text(option.name);
+    const rate = profile.modelRates
+      ? /^x(\d+(?:\.\d+)?)(?:\s+credits)?$/iu.exec(
+          (text(details?.credits) || text(option.description)).trim(),
+        )
+      : null;
+    const annotatedLabel = rate
+      ? `${label} · ${Number(rate[1]) === 0 ? "Free" : `${rate[1]}x`}`
+      : label;
+    let supportedThinkingOptionIds;
+    if (details && (Array.isArray(details.effortOptions) || details.supportsReasoning === false)) {
+      const efforts = details.supportsReasoning === false ? [] : rows(details.effortOptions);
+      const supported = efforts.map((effort) =>
+        harnessThinkingOptionSchema.parse({ id: effort.value, label: effort.name }),
+      );
+      const defaultOption = nativeThinkingOptions.find(
+        (entry) => entry.id === profile.defaultThinkingOptionId,
+      );
+      if (defaultOption && details.supportsReasoning !== false) {
+        supported.push(defaultOption);
+      }
+      for (const entry of supported) {
+        thinkingById.set(entry.id, entry);
+      }
+      supportedThinkingOptionIds = [...new Set(supported.map((entry) => entry.id))];
+    }
+    return {
+      ref: modelRef(text(option.value)),
+      label: annotatedLabel.length <= HARNESS_MODEL_LABEL_MAX_LENGTH ? annotatedLabel : label,
+      ...(supportedThinkingOptionIds ? { supportedThinkingOptionIds } : {}),
+    };
+  });
   const currentModelRef = modelRef(text(model.currentValue));
+  const listedIds = models.map((item) => item.ref.id);
+  // A reply can replace the option list while still confirming the validated
+  // selection. Keep its exact echo as state, never as a new selectable option.
+  const matchesKnownModel =
+    preferredModel === currentModelRef.id || pendingModel === currentModelRef.id;
+  const supplemental = profile.supplementalModels?.acceptsUnlistedCurrent(
+    listedIds,
+    matchesKnownModel,
+  );
   let currentModel = models.find((item) => item.ref.id === currentModelRef.id);
-  if (!currentModel && profile.allowUnlistedModelSelection) {
+  if (
+    !currentModel &&
+    (!supplemental || !matchesKnownModel) &&
+    !currentModelRef.id.startsWith(CUSTOM_LOCAL_MODEL_PREFIX)
+  ) {
+    currentModel = models.find(
+      (item) => item.ref.id === `${CUSTOM_LOCAL_MODEL_PREFIX}${currentModelRef.id}`,
+    );
+  }
+  if (!currentModel && supplemental) {
     currentModel = { ref: currentModelRef, label: text(model.currentValue) };
     models.push(currentModel);
   }
-  if (!currentModel)
+  if (!currentModel) {
     throw new CodeBuddyError("protocolError", "ACP did not report a valid current Model");
+  }
+  const availableThinkingOptions = currentModel.supportedThinkingOptionIds
+    ? currentModel.supportedThinkingOptionIds.map((id) => thinkingById.get(id)!)
+    : nativeThinkingOptions;
+  const currentThinking = availableThinkingOptions.find(
+    (option) => option.id === thought.currentValue,
+  );
+  const defaultThinking = profile.defaultThinkingOptionId
+    ? [...thinkingById.values()].find((option) => option.id === profile.defaultThinkingOptionId)
+    : currentThinking;
+  const thinkingOptions = [...thinkingById.values()];
+  const completeModelThinking = models.every(
+    (item) => item.supportedThinkingOptionIds !== undefined,
+  );
   const catalog = harnessModelCatalogSchema.parse({
     models: models.map((item) => ({
       ...item,
-      ...(item === currentModel
-        ? { supportedThinkingOptionIds: thinkingOptions.map((option) => option.id) }
+      ...(item === currentModel && item.supportedThinkingOptionIds === undefined
+        ? { supportedThinkingOptionIds: availableThinkingOptions.map((option) => option.id) }
         : {}),
     })),
     defaultModel: currentModel.ref,
     thinkingOptions,
-    ...(currentThinking ? { defaultThinkingOptionId: currentThinking.id } : {}),
+    thinkingOptionsScope: completeModelThinking ? "catalog" : "activeModel",
+    ...(defaultThinking ? { defaultThinkingOptionId: defaultThinking.id } : {}),
   });
   const permissionModes = harnessPermissionModeCatalogSchema.parse({
     modes: rows(mode.options).map((option) => ({
@@ -103,10 +177,95 @@ export function configuration(
     effectiveModel: currentModel.ref,
     resolvedModelLabel: currentModel.label,
     effectivePermissionModeId: harnessPermissionModeIdSchema.parse(mode.currentValue),
-    availableThinkingOptions: thinkingOptions,
+    availableThinkingOptions,
     ...(currentThinking ? { effectiveThinkingOptionId: currentThinking.id } : {}),
   };
-  return { catalog, permissionModes, state, options };
+  return { catalog, permissionModes, state, options, nativeModels, listedIds };
+}
+
+type Configuration = ReturnType<typeof configuration>;
+
+// ACP can omit the custom-local prefix. At open, only a known product ID
+// can take precedence over that alias. Later replies use the selection itself.
+export async function openedConfiguration(
+  value: unknown,
+  profile: CodeBuddyRuntimeProfile,
+  environment: NodeJS.ProcessEnv,
+  nativeModels: unknown = [],
+): Promise<Configuration> {
+  const config = configuration(value, profile, nativeModels);
+  const raw = text(config.options.find((item) => item.id === "model")?.currentValue);
+  if (
+    raw !== config.state.effectiveModel?.id &&
+    (await profile.supplementalModels?.includes(raw, config.listedIds, environment))
+  ) {
+    return configuration(value, profile, nativeModels, raw);
+  }
+  return config;
+}
+
+function effectiveOptionValue(config: Configuration, id: string): unknown {
+  if (id === "model") return config.state.effectiveModel?.id;
+  return config.options.find((option) => option.id === id)?.currentValue;
+}
+
+export async function selectConfiguration(
+  config: Configuration | undefined,
+  id: string,
+  value: string,
+  profile: CodeBuddyRuntimeProfile,
+  request: (id: string, value: string) => Promise<unknown>,
+  environment: NodeJS.ProcessEnv,
+): Promise<Configuration> {
+  const option = config?.options.find((option) => option.id === id);
+  const listed =
+    id === "thought_level"
+      ? config?.state.availableThinkingOptions?.some((option) => option.id === value)
+      : rows(option?.options).some((option) => option.value === value);
+  const supplemental =
+    !listed &&
+    id === "model" &&
+    config &&
+    (await profile.supplementalModels?.includes(value, config.listedIds, environment));
+  if (!listed && !supplemental) {
+    throw new CodeBuddyError(
+      "invalidRequest",
+      `Unavailable ${profile.displayName} ${id} selection`,
+    );
+  }
+  return confirmedConfiguration(
+    await request(id, value),
+    id,
+    value,
+    profile,
+    config?.nativeModels,
+    config?.state.effectiveModel?.id,
+  );
+}
+
+export async function restoreConfiguration(
+  config: Configuration,
+  saved: HarnessSessionState,
+  profile: CodeBuddyRuntimeProfile,
+  request: (id: string, value: string) => Promise<unknown>,
+  environment: NodeJS.ProcessEnv,
+): Promise<Configuration> {
+  const selections = [
+    ["model", saved.effectiveModel?.id],
+    ["thought_level", saved.effectiveThinkingOptionId],
+    ["mode", saved.effectivePermissionModeId],
+  ] as const;
+  const matches = (id: string, value: string) => effectiveOptionValue(config, id) === value;
+  for (const [id, value] of selections) {
+    if (value && !matches(id, value))
+      config = await selectConfiguration(config, id, value, profile, request, environment);
+  }
+  // A later selection may reset another option. Only publish a fully restored state.
+  for (const [id, value] of selections) {
+    if (value && !matches(id, value))
+      throw new CodeBuddyError("protocolError", `ACP did not restore ${id}`);
+  }
+  return config;
 }
 
 export function confirmedConfiguration(
@@ -114,9 +273,17 @@ export function confirmedConfiguration(
   id: string,
   value: string,
   profile: CodeBuddyRuntimeProfile = CODEBUDDY_RUNTIME_PROFILE,
+  nativeModels: unknown = [],
+  previousModel?: string,
 ) {
-  const result = configuration(record(response).configOptions, profile);
-  if (result.options.find((option) => option.id === id)?.currentValue !== value) {
+  const reply = record(response);
+  const result = configuration(
+    reply.configOptions,
+    profile,
+    record(reply.models).availableModels ?? nativeModels,
+    id === "model" ? value : previousModel,
+  );
+  if (effectiveOptionValue(result, id) !== value) {
     throw new CodeBuddyError("protocolError", `ACP did not confirm ${id}`);
   }
   return result;

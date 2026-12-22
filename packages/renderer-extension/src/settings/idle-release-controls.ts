@@ -7,11 +7,11 @@ import {
 import {
   IDLE_RELEASE_CHANGE_EVENT,
   IDLE_RELEASE_STATUS_EVENT,
-  IDLE_RELEASE_STORAGE_KEY,
   readIdleReleasePreference,
   writeIdleReleasePreference,
   type IdleReleaseSyncStatus,
 } from "../renderer-idle-release-preference.js";
+import { rendererHarnessPreferenceStatus } from "../renderer-harness-preferences.js";
 import type { RendererSettingsMessages } from "./localization.js";
 import type { RendererSettingsPageMountContext } from "./core.js";
 import { mountLoadedSessionsTable, type LoadedSessionsClient } from "./loaded-sessions-table.js";
@@ -23,16 +23,36 @@ import {
   preferenceId,
 } from "./preference-ui.js";
 
+export interface MountIdleReleaseControlsOptions {
+  readonly headingTarget?: {
+    readonly header: HTMLElement;
+    readonly headingId: string;
+  };
+}
+
 export function mountIdleReleaseControls(
   context: RendererSettingsPageMountContext,
   messages: RendererSettingsMessages,
   getLoadedSessionsClient: () => LoadedSessionsClient | null,
+  options?: MountIdleReleaseControlsOptions,
 ): () => void {
   const { content } = context;
   const document = content.ownerDocument;
   const owner = document.defaultView;
   if (!owner) return () => undefined;
-  const { group, header, card } = createPreferenceGroup(document, messages.idleReleaseSection);
+  let group: HTMLElement;
+  let header: HTMLElement;
+  let card: HTMLElement;
+  if (options?.headingTarget) {
+    group = document.createElement("section");
+    group.setAttribute("aria-labelledby", options.headingTarget.headingId);
+    header = options.headingTarget.header;
+    card = document.createElement("div");
+    card.className = "rounded-[12px] border border-settings-border bg-settings-panel";
+    group.append(card);
+  } else {
+    ({ group, header, card } = createPreferenceGroup(document, messages.idleReleaseSection));
+  }
 
   const status = document.createElement("div");
   status.className =
@@ -70,9 +90,16 @@ export function mountIdleReleaseControls(
     max: IDLE_RELEASE_TIMEOUT_MINUTES_MAX,
   });
   timeout.item.append(field);
-  timeout.item.id = preferenceId("idle-release-timeout");
-  enabled.setAttribute("aria-controls", timeout.item.id);
-  card.append(toggle.item, timeout.item);
+  const timeoutCollapse = document.createElement("div");
+  timeoutCollapse.id = preferenceId("idle-release-timeout");
+  timeoutCollapse.className = "settings-idle-timeout-row border-t border-settings-divider";
+  const timeoutInner = document.createElement("div");
+  timeoutInner.className = "settings-idle-timeout-row__inner";
+  timeout.item.className = timeout.item.className.replace("border-t border-settings-divider", "");
+  timeoutInner.append(timeout.item);
+  timeoutCollapse.append(timeoutInner);
+  enabled.setAttribute("aria-controls", timeoutCollapse.id);
+  card.append(toggle.item, timeoutCollapse);
   content.append(group);
   const disposeTable = mountLoadedSessionsTable(
     { ...context, content: card },
@@ -103,8 +130,10 @@ export function mountIdleReleaseControls(
   const sync = (): void => {
     const settings = readIdleReleasePreference(owner);
     enabled.checked = settings.enabled;
-    // The timeout only matters while release is enabled; hiding it discards an invalid draft.
-    timeout.item.hidden = !settings.enabled;
+    // The timeout only matters while release is enabled; collapsing it discards an invalid draft.
+    timeoutCollapse.dataset.open = String(settings.enabled);
+    timeoutCollapse.setAttribute("aria-hidden", String(!settings.enabled));
+    timeoutCollapse.inert = !settings.enabled;
     if (!settings.enabled && minutes.getAttribute("aria-invalid") === "true") setInvalid(false);
     // Otherwise keep an invalid draft visible until the user corrects it.
     if (minutes.getAttribute("aria-invalid") !== "true") {
@@ -122,7 +151,7 @@ export function mountIdleReleaseControls(
   });
   minutes.addEventListener("change", () => {
     const parsed = idleReleaseSettingsSchema.safeParse({
-      enabled: readIdleReleasePreference(owner).enabled,
+      ...readIdleReleasePreference(owner),
       timeoutMinutes: minutes.valueAsNumber,
     });
     setInvalid(!parsed.success);
@@ -131,22 +160,15 @@ export function mountIdleReleaseControls(
   minutes.addEventListener("input", () => {
     if (minutes.getAttribute("aria-invalid") === "true") setInvalid(false);
   });
-  const storage = (event: StorageEvent): void => {
-    if (event.key === IDLE_RELEASE_STORAGE_KEY || event.key === null) sync();
-  };
   const onStatus = (event: Event): void =>
     showStatus((event as CustomEvent<IdleReleaseSyncStatus>).detail);
   owner.addEventListener(IDLE_RELEASE_CHANGE_EVENT, sync);
   owner.addEventListener(IDLE_RELEASE_STATUS_EVENT, onStatus);
-  owner.addEventListener("storage", storage);
   sync();
-  showStatus("pending");
-  // Ask the installed connection synchronizer to report whether the saved setting was applied.
-  owner.dispatchEvent(new Event(IDLE_RELEASE_CHANGE_EVENT));
+  showStatus(rendererHarnessPreferenceStatus());
   return () => {
     disposeTable();
     owner.removeEventListener(IDLE_RELEASE_CHANGE_EVENT, sync);
     owner.removeEventListener(IDLE_RELEASE_STATUS_EVENT, onStatus);
-    owner.removeEventListener("storage", storage);
   };
 }

@@ -10,12 +10,17 @@ import {
   hostThreadIdSchema,
   nativeSessionRefSchema,
 } from "@codexhost/shared-contracts";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   aggregateThreadList,
+  OfficialThreadListError,
+  OfficialThreadListRemainderCache,
   officialThreadListPageFromResponse,
 } from "../src/thread-list-aggregator.js";
+import { ThreadListTiming } from "../src/thread-list-timing.js";
+
+afterEach(() => vi.unstubAllEnvs());
 
 const harnessId = harnessIdSchema.parse("pi");
 
@@ -116,7 +121,7 @@ describe("aggregated Thread list", () => {
     expect(rows.map((row) => row.id)).toEqual(["shared", "local", "native", "shared-old"]);
     expect(rows[0]).toMatchObject({ status: { type: "active" } });
   });
-  it("paginates mixed Harness and single native pages through exact prefix queries", async () => {
+  it("paginates mixed Harness and native pages without cursor_repair prefix queries", async () => {
     const source = officialSource([
       official("official-5", 5),
       official("official-4", 4),
@@ -124,6 +129,7 @@ describe("aggregated Thread list", () => {
       official("official-1", 1),
     ]);
     const records = [external("external-6", 6), external("external-3", 3)];
+    const cache = new OfficialThreadListRemainderCache();
     const ids: unknown[] = [];
     let cursor: string | null = null;
     for (let index = 0; index < 4; index += 1) {
@@ -131,6 +137,7 @@ describe("aggregated Thread list", () => {
       const page = await aggregateThreadList({
         query: decoded,
         records,
+        officialRemainderCache: cache,
         runtimeFor: () => null,
         requestOfficialPage: source.request,
       });
@@ -147,8 +154,95 @@ describe("aggregated Thread list", () => {
       "official-2",
       "official-1",
     ]);
-    expect(source.calls.filter((params) => params.limit === 1)).toHaveLength(2);
+    // Page 1 fetches [5, 4] (caches remainder [4]), Page 2 hits cache with 0 RPCs,
+    // Page 3 fetches [2, 1]: only 2 official RPCs total and zero limit=1 cursor_repair calls.
+    expect(source.calls).toHaveLength(2);
+    expect(source.calls.filter((params) => params.limit === 1)).toHaveLength(0);
     expect(cursor).toBeNull();
+  });
+
+  it("skips untouched official import mirrors without breaking pagination", async () => {
+    const source = officialSource([
+      { ...official("mirror-5", 5), recencyAt: 5 },
+      { ...official("continued-4", 4), recencyAt: 90 },
+      { ...official("mirror-3", 3), recencyAt: 3 },
+      { ...official("native-2", 2), section: { id: "custom" } },
+    ]);
+    const officialImportTimes = new Map([
+      ["mirror-5", 10],
+      ["continued-4", 10],
+      ["mirror-3", 10],
+      ["native-2", 10],
+    ]);
+    const ids: unknown[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = await aggregateThreadList({
+        query: query({ cursor, limit: 1, sortDirection: "desc" }),
+        records: [],
+        officialImportTimes,
+        runtimeFor: () => null,
+        requestOfficialPage: source.request,
+      });
+      ids.push(...page.data.map((thread) => thread.id));
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(ids).toEqual(["continued-4", "native-2"]);
+  });
+
+  it("resumes after a bounded mirror-only scan without misordering external rows", async () => {
+    const mirrors = Array.from({ length: 257 }, (_, i) => official(`mirror-${i}`, 500 - i));
+    const source = officialSource([...mirrors, official("native", 2)]);
+    const input = {
+      records: [external("external", 1)],
+      officialImportTimes: new Map(mirrors.map((row) => [String(row.id), 500])),
+      runtimeFor: () => null,
+      requestOfficialPage: source.request,
+    };
+    const ids: unknown[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 4; i++) {
+      const page = await aggregateThreadList({ ...input, query: query({ limit: 1, cursor }) });
+      ids.push(...page.data.map((row) => row.id));
+      cursor = page.nextCursor;
+      if (cursor === null) break;
+    }
+    expect(cursor).toBeNull();
+    expect(ids).toEqual(["native", "external"]);
+  });
+
+  it("records failed official calls without logging their error payload or masking failures", async () => {
+    vi.stubEnv("CODEXHOST_TRACE_SESSION_LIST", "1");
+    let now = 0;
+    const timing = new ThreadListTiming(() => now);
+    const decoded = query({ limit: 200, archived: true });
+    const failure = new Error("private upstream details");
+    await expect(
+      aggregateThreadList({
+        query: decoded,
+        records: [],
+        runtimeFor: () => null,
+        timing,
+        requestOfficialPage: async () => {
+          now += 12;
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    const lines: string[] = [];
+    timing.report("failed-page", decoded, false, (line) => lines.push(line));
+    expect(JSON.parse(lines[0]?.slice("[thread/list] ".length) ?? "")).toMatchObject({
+      ok: false,
+      archived: true,
+      stages: { official_page: { ms: 12, calls: 1, maxMs: 12 } },
+      officialCalls: [{ kind: "page", ms: 12, rows: 0, ok: false }],
+    });
+    expect(lines[0]).not.toContain("private upstream details");
+    expect(() =>
+      timing.report("failed-page", decoded, false, () => {
+        throw new Error("log unavailable");
+      }),
+    ).not.toThrow();
   });
 
   it("terminates after an empty final official page", async () => {
@@ -164,29 +258,302 @@ describe("aggregated Thread list", () => {
     expect(source.calls).toHaveLength(1);
   });
 
-  it("re-requests a partially consumed official batch for an exact cursor", async () => {
+  it("avoids cursor_repair on partially consumed official batches and reuses cached remainders", async () => {
+    vi.stubEnv("CODEXHOST_TRACE_SESSION_LIST", "1");
     const source = officialSource([official("official-5", 5), official("official-3", 3)]);
+    const cache = new OfficialThreadListRemainderCache();
     const decoded = query({ limit: 2, sortKey: "created_at", sortDirection: "desc" });
+    let now = 0;
+    const timing = new ThreadListTiming(() => now);
     const page = await aggregateThreadList({
       query: decoded,
       records: [external("external-4", 4)],
+      officialRemainderCache: cache,
       runtimeFor: () => null,
-      requestOfficialPage: source.request,
+      timing,
+      requestOfficialPage: async (params) => {
+        now += 20;
+        return source.request(params);
+      },
     });
+    const lines: string[] = [];
+    timing.report("timed-page", decoded, true, (line) => lines.push(line));
+    const log = JSON.parse(lines[0]?.slice("[thread/list] ".length) ?? "");
+    expect(log).toMatchObject({
+      ok: true,
+      totalMs: 20,
+      hasCursor: false,
+      stages: {
+        external: { calls: 1 },
+        official_page: { ms: 20, calls: 1, maxMs: 20 },
+      },
+      officialCalls: [{ kind: "page", limit: 2, hasCursor: false, ms: 20, rows: 2, ok: true }],
+    });
+    expect(log.stages).not.toHaveProperty("official_cursor_repair");
+    expect(lines[0]).not.toMatch(/official-5|external-4|workspace/);
     expect(page.data.map((row) => row.id)).toEqual(["official-5", "external-4"]);
-    expect(source.calls).toEqual([
-      expect.objectContaining({ cursor: null, limit: 2 }),
-      expect.objectContaining({ cursor: null, limit: 1 }),
-    ]);
+    expect(source.calls).toEqual([expect.objectContaining({ cursor: null, limit: 2 })]);
     if (!page.nextCursor) throw new Error("Expected an aggregated next cursor");
     const cursor = decodeHostThreadListCursor(page.nextCursor, {
       queryFingerprint: decoded.queryFingerprint,
       sortDirection: "desc",
     });
     expect(cursor).toMatchObject({
-      officialCursor: "1",
+      officialCursor: null,
+      officialSkip: 1,
+      officialBatchToken: expect.any(String),
       externalAnchor: { threadId: "external-4" },
     });
+
+    const page2Timing = new ThreadListTiming(() => now);
+    const page2 = await aggregateThreadList({
+      query: query({
+        cursor: page.nextCursor,
+        limit: 2,
+        sortKey: "created_at",
+        sortDirection: "desc",
+      }),
+      records: [external("external-4", 4)],
+      officialRemainderCache: cache,
+      runtimeFor: () => null,
+      timing: page2Timing,
+      requestOfficialPage: source.request,
+    });
+    expect(page2.data.map((row) => row.id)).toEqual(["official-3"]);
+    expect(page2.nextCursor).toBeNull();
+    // Served completely from the remainder cache with 0 additional official RPCs.
+    expect(source.calls).toHaveLength(1);
+    expect(page2Timing.counts.officialCacheHits).toBe(1);
+  });
+
+  it("falls back cleanly via officialSkip when the remainder cache expires or is invalidated", async () => {
+    let clock = 1_000;
+    const cache = new OfficialThreadListRemainderCache({ ttlMs: 5_000, now: () => clock });
+    const rows = [
+      official("official-5", 5),
+      official("official-4", 4),
+      official("official-2", 2),
+      official("official-1", 1),
+    ];
+    const records = [external("external-6", 6), external("external-3", 3)];
+    const source = officialSource(rows);
+    const first = await aggregateThreadList({
+      query: query({ limit: 2, sortDirection: "desc" }),
+      records,
+      officialRemainderCache: cache,
+      runtimeFor: () => null,
+      requestOfficialPage: source.request,
+    });
+    expect(first.data.map((r) => r.id)).toEqual(["external-6", "official-5"]);
+    // Advance clock past TTL so Page 2 must fall back via officialSkip.
+    clock += 10_000;
+    const ids: unknown[] = [...first.data.map((r) => r.id)];
+    let cursor = first.nextCursor;
+    while (cursor) {
+      const next = await aggregateThreadList({
+        query: query({ cursor, limit: 2, sortDirection: "desc" }),
+        records,
+        officialRemainderCache: cache,
+        runtimeFor: () => null,
+        requestOfficialPage: source.request,
+      });
+      ids.push(...next.data.map((r) => r.id));
+      cursor = next.nextCursor;
+      cache.invalidate();
+    }
+    expect(ids).toEqual([
+      "external-6",
+      "official-5",
+      "official-4",
+      "external-3",
+      "official-2",
+      "official-1",
+    ]);
+    expect(source.calls.filter((params) => params.limit === 1)).toHaveLength(0);
+  });
+
+  it("supports backwards pagination from a mid-batch cursor with both warm cache and cold fallback", async () => {
+    const records = [external("external-6", 6), external("external-2", 2)];
+    const officialRows = [
+      official("official-1", 1),
+      official("official-3", 3),
+      official("official-5", 5),
+    ];
+    for (const warm of [true, false]) {
+      const calls: JsonObject[] = [];
+      const baseRequest = directionalOfficialSource(officialRows);
+      const requestOfficialPage = async (params: JsonObject) => {
+        calls.push(params);
+        return baseRequest(params);
+      };
+      const cache = new OfficialThreadListRemainderCache();
+      const first = await aggregateThreadList({
+        query: query({ limit: 2, sortDirection: "desc" }),
+        records,
+        officialRemainderCache: cache,
+        runtimeFor: () => null,
+        requestOfficialPage,
+      });
+      if (!warm) cache.invalidate();
+      const second = await aggregateThreadList({
+        query: query({ limit: 2, sortDirection: "desc", cursor: first.nextCursor }),
+        records,
+        officialRemainderCache: cache,
+        runtimeFor: () => null,
+        requestOfficialPage,
+      });
+      expect(second.data.map((row) => row.id)).toEqual(["official-3", "external-2"]);
+      if (!warm) cache.invalidate();
+      const callsBeforeBackwards = calls.length;
+      const backwards = await aggregateThreadList({
+        query: query({ limit: 2, sortDirection: "asc", cursor: second.backwardsCursor }),
+        records,
+        officialRemainderCache: cache,
+        runtimeFor: () => null,
+        requestOfficialPage,
+      });
+      expect(backwards.data.map((row) => row.id)).toEqual(["official-5", "external-6"]);
+      if (warm) {
+        // Warm cache supplies official-5 directly; only 1 RPC checks beyond asc:3.
+        expect(calls.length - callsBeforeBackwards).toBe(1);
+      }
+    }
+  });
+
+  it("enables auto useStateDbOnly only for eligible descending queries and preserves cursor mode", async () => {
+    const source = officialSource([
+      official("official-5", 5),
+      official("official-4", 4),
+      official("official-2", 2),
+    ]);
+    const records = [external("external-6", 6)];
+    // Eligible: archived=false, desc, no searchTerm, useStateDbOnly omitted.
+    const page1 = await aggregateThreadList({
+      query: query({ limit: 2, sortDirection: "desc" }),
+      records,
+      autoStateDbOnly: true,
+      runtimeFor: () => null,
+      requestOfficialPage: source.request,
+    });
+    expect(source.calls[0]).toMatchObject({ useStateDbOnly: true });
+    // Page 2 without cache keeps useStateDbOnly: true from cursor.
+    const page2 = await aggregateThreadList({
+      query: query({ cursor: page1.nextCursor, limit: 2, sortDirection: "desc" }),
+      records,
+      autoStateDbOnly: false,
+      runtimeFor: () => null,
+      requestOfficialPage: source.request,
+    });
+    expect(source.calls[1]).toMatchObject({ useStateDbOnly: true });
+    // Cold backwards traversal preserves the prefix's original useStateDbOnly mode.
+    await aggregateThreadList({
+      query: query({ cursor: page2.backwardsCursor, limit: 2, sortDirection: "asc" }),
+      records,
+      autoStateDbOnly: false,
+      runtimeFor: () => null,
+      requestOfficialPage: source.request,
+    });
+    expect(source.calls[2]).toMatchObject({ sortDirection: "desc", useStateDbOnly: true });
+
+    // Ineligible queries must never auto-inject useStateDbOnly.
+    for (const ineligible of [
+      { limit: 2, sortDirection: "asc" },
+      { limit: 2, archived: true, sortDirection: "desc" },
+      { limit: 2, searchTerm: "abc", sortDirection: "desc" },
+      { limit: 2, sortDirection: "desc", useStateDbOnly: false },
+    ] satisfies JsonObject[]) {
+      const s = officialSource([official("o-1", 1)]);
+      await aggregateThreadList({
+        query: query(ineligible),
+        records: [],
+        autoStateDbOnly: true,
+        runtimeFor: () => null,
+        requestOfficialPage: s.request,
+      });
+      expect(s.calls[0]?.useStateDbOnly).not.toBe(true);
+    }
+  });
+
+  it("falls back transparently when official rejects auto useStateDbOnly or state DB is empty with legacy rollouts", async () => {
+    // 1. Parameter rejection (-32602) retries once without useStateDbOnly.
+    const fallbackReasons: string[] = [];
+    const calls1: JsonObject[] = [];
+    const res1 = await aggregateThreadList({
+      query: query({ limit: 2, sortDirection: "desc" }),
+      records: [],
+      autoStateDbOnly: true,
+      onStateDbFallback: (reason) => fallbackReasons.push(reason),
+      runtimeFor: () => null,
+      requestOfficialPage: async (params) => {
+        calls1.push(params);
+        if (params.useStateDbOnly === true) {
+          throw new OfficialThreadListError({
+            code: -32602,
+            message: "unknown field useStateDbOnly",
+          });
+        }
+        return { data: [official("native-1", 10)], nextCursor: null, backwardsCursor: null };
+      },
+    });
+    expect(res1.data.map((r) => r.id)).toEqual(["native-1"]);
+    expect(calls1).toHaveLength(2);
+    expect(calls1[0]?.useStateDbOnly).toBe(true);
+    expect(calls1[1]).not.toHaveProperty("useStateDbOnly");
+    expect(fallbackReasons).toEqual(["unsupported"]);
+
+    // 2. Generic -32000 errors must NOT trigger a second retry.
+    const calls2: JsonObject[] = [];
+    await expect(
+      aggregateThreadList({
+        query: query({ limit: 2, sortDirection: "desc" }),
+        records: [],
+        autoStateDbOnly: true,
+        runtimeFor: () => null,
+        requestOfficialPage: async (params) => {
+          calls2.push(params);
+          throw new OfficialThreadListError({ code: -32000, message: "transient backend error" });
+        },
+      }),
+    ).rejects.toThrow("transient backend error");
+    expect(calls2).toHaveLength(1);
+
+    // 3. Empty first page with legacy rollouts retries once without useStateDbOnly.
+    const calls3: JsonObject[] = [];
+    const reasons3: string[] = [];
+    const res3 = await aggregateThreadList({
+      query: query({ limit: 2, sortDirection: "desc" }),
+      records: [],
+      autoStateDbOnly: true,
+      hasLegacyOfficialRollouts: async () => true,
+      onStateDbFallback: (reason) => reasons3.push(reason),
+      runtimeFor: () => null,
+      requestOfficialPage: async (params) => {
+        calls3.push(params);
+        if (params.useStateDbOnly === true) {
+          return { data: [], nextCursor: null, backwardsCursor: null };
+        }
+        return { data: [official("legacy-1", 5)], nextCursor: null, backwardsCursor: null };
+      },
+    });
+    expect(res3.data.map((r) => r.id)).toEqual(["legacy-1"]);
+    expect(calls3).toHaveLength(2);
+    expect(reasons3).toEqual(["empty_with_legacy_rollouts"]);
+
+    // 4. Empty first page WITHOUT legacy rollouts makes only 1 call.
+    const calls4: JsonObject[] = [];
+    const res4 = await aggregateThreadList({
+      query: query({ limit: 2, sortDirection: "desc" }),
+      records: [],
+      autoStateDbOnly: true,
+      hasLegacyOfficialRollouts: async () => false,
+      runtimeFor: () => null,
+      requestOfficialPage: async (params) => {
+        calls4.push(params);
+        return { data: [], nextCursor: null, backwardsCursor: null };
+      },
+    });
+    expect(res4.data).toEqual([]);
+    expect(calls4).toHaveLength(1);
   });
 
   it("paginates interleaved sources without duplicates or omissions", async () => {

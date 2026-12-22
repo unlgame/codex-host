@@ -190,8 +190,8 @@ describe("AppServerHost HarnessAdapter projection", () => {
     }
   });
 
-  it("refreshes native-derived Account selection before returning an Account list", async () => {
-    const stale: CodexAccountListResult = {
+  it("returns the cached Account list and refreshes native selection only on request", async () => {
+    const cached: CodexAccountListResult = {
       version: 2,
       currentAccountId: null,
       phase: "ready",
@@ -199,19 +199,30 @@ describe("AppServerHost HarnessAdapter projection", () => {
       accounts: [],
     };
     const fresh: CodexAccountListResult = {
-      ...stale,
+      ...cached,
       currentAccountId: "native",
       revision: 2,
       accounts: [{ accountId: "native", label: "Observed native Account" }],
     };
     const refresh = vi.fn(async () => fresh);
-    const accountControl = Object.assign(new SingleNativeCodexAccount(() => stale), { refresh });
+    const accountControl = Object.assign(new SingleNativeCodexAccount(() => cached), { refresh });
     const fixture = createFixture({ accountControl });
     try {
       await fixture.ready;
       writeRequest(fixture.desktopInput, { id: 908, method: "codexhost/account/list", params: {} });
-      await expect(fixture.collector.waitFor((message) => message.id === 908)).resolves.toEqual({
+      expect(await fixture.collector.waitFor((message) => message.id === 908)).toEqual({
         id: 908,
+        result: cached,
+      });
+      expect(refresh).not.toHaveBeenCalled();
+
+      writeRequest(fixture.desktopInput, {
+        id: 909,
+        method: "codexhost/account/refresh",
+        params: {},
+      });
+      expect(await fixture.collector.waitFor((message) => message.id === 909)).toEqual({
+        id: 909,
         result: fresh,
       });
       expect(refresh).toHaveBeenCalledOnce();
@@ -347,6 +358,113 @@ describe("AppServerHost HarnessAdapter projection", () => {
       ).toHaveLength(1);
     } finally {
       await stopFixture(fixture);
+    }
+  });
+
+  it("queries adapter.subagents.readStatus on cold thread/list so running native subagents report active", async () => {
+    const storeDirectory = mkdtempSync(path.join(tmpdir(), "codexhost-cold-subagent-status-"));
+    try {
+      let parentId: string;
+      let childId: string;
+      const firstFixture = createFixture({
+        mappingStoreDirectory: storeDirectory,
+        closeMappingStoreOnExit: true,
+      });
+      try {
+        parentId = await startPiThread(firstFixture);
+        const turnId = await startPiTurn(firstFixture, parentId);
+        await firstFixture.collector.waitFor((message) =>
+          turnEvent(message, "turn/started", turnId),
+        );
+        const session = firstFixture.adapter.sessions[0];
+        if (!session) throw new Error("Missing fixture Session");
+        const itemId = session.startSubagentDelegation({
+          subagentId: "call-cold-child",
+          nativeSubagentId: "native-cold-child",
+          description: "Cold background worker",
+          role: "explorer",
+          background: true,
+          status: "running",
+        });
+        const started = await firstFixture.collector.waitFor(
+          (message) =>
+            method(message, "thread/started") &&
+            (messageParams(message).thread as JsonObject | undefined)?.parentThreadId === parentId,
+        );
+        childId = (messageParams(started).thread as JsonObject).id as string;
+        session.completeItem(itemId, { status: "succeeded" });
+        session.succeedTurn();
+        await firstFixture.collector.waitFor((message) =>
+          turnEvent(message, "turn/completed", turnId),
+        );
+      } finally {
+        await closeFixture(firstFixture);
+      }
+
+      let liveStatus: "running" | "completed" = "running";
+      let shouldThrow = false;
+      const readStatus = vi.fn(async () => {
+        if (shouldThrow) throw new Error("transient sqlite error");
+        return liveStatus;
+      });
+      const coldAdapter = Object.assign(new FakeHarnessAdapter(harnessIdSchema.parse("pi")), {
+        subagents: {
+          readSnapshot: async () => ({ ok: true as const, value: { turns: [] } }),
+          readStatus,
+        },
+      });
+      const coldFixture = createFixture({
+        mappingStoreDirectory: storeDirectory,
+        externalAdapters: new Map([["pi", coldAdapter]]),
+      });
+      try {
+        await coldFixture.ready;
+        const listSubagents = async (id: number) => {
+          writeRequest(coldFixture.desktopInput, {
+            id,
+            method: "thread/list",
+            params: {
+              limit: 50,
+              parentThreadId: parentId,
+              sourceKinds: ["subAgentThreadSpawn"],
+            },
+          });
+          const official = await readJsonLine(coldFixture.official.stdin);
+          expect(official.method).toBe("thread/list");
+          writeRequest(coldFixture.official.stdout, {
+            id: requiredMessageId(official),
+            result: { data: [], nextCursor: null },
+          });
+          return coldFixture.collector.waitFor((message) => requestId(message, id));
+        };
+
+        // Failure in readStatus falls back quietly without failing thread/list.
+        shouldThrow = true;
+        expect(await listSubagents(201)).toMatchObject({
+          result: { data: [{ id: childId, status: { type: "notLoaded" } }] },
+        });
+
+        // When readStatus returns running, cold thread/list projects status as active.
+        shouldThrow = false;
+        expect(await listSubagents(202)).toMatchObject({
+          result: { data: [{ id: childId, status: { type: "active" } }] },
+        });
+        expect(readStatus).toHaveBeenCalledWith({
+          parent: expect.objectContaining({ harnessId: "pi" }),
+          nativeSubagentId: "native-cold-child",
+          cwd: "/synthetic",
+        });
+
+        // When the native subagent later finishes without a loaded parent, thread/list reflects idle.
+        liveStatus = "completed";
+        expect(await listSubagents(203)).toMatchObject({
+          result: { data: [{ id: childId, status: { type: "idle" } }] },
+        });
+      } finally {
+        await stopFixture(coldFixture);
+      }
+    } finally {
+      rmSync(storeDirectory, { recursive: true, force: true });
     }
   });
 
@@ -768,6 +886,104 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
+  it("emits related-threads-changed when snapshot alignment retroactively materializes a subagent", async () => {
+    const adapter = Object.assign(new FakeHarnessAdapter(harnessIdSchema.parse("pi")), {
+      subagents: { readSnapshot: async () => ({ ok: true as const, value: { turns: [] } }) },
+    });
+    const fixture = createFixture({
+      externalAdapters: new Map([["pi", adapter]]) as ReadonlyMap<
+        ExternalHarnessId,
+        FakeHarnessAdapter
+      >,
+    });
+    const relatedEvents: Array<{ parentId?: string; kind?: string; childId?: string }> = [];
+    const unsubscribe = fixture.host.clientEvents.subscribe((event) => {
+      if (event.type === "related-threads-changed") {
+        relatedEvents.push({
+          parentId: event.parentId,
+          kind: event.kind,
+          childId: event.childId,
+        });
+      }
+    });
+    try {
+      const threadId = await startPiThread(fixture);
+      const turnId = await startPiTurn(fixture, threadId);
+      const session = adapter.sessions[0];
+      if (!session) throw new Error("Fake Session was not opened");
+      await fixture.collector.waitFor((message) => turnEvent(message, "turn/started", turnId));
+      // Simulate a live spawn that omitted nativeSubagentId, followed by history replay that has it.
+      const nativeSessionId = session.initialState.nativeRef?.nativeSessionId;
+      if (!nativeSessionId) throw new Error("Missing native session ID");
+      vi.spyOn(session, "readSnapshot").mockResolvedValue({
+        ok: true,
+        value: {
+          turns: [
+            {
+              nativeTurnRef: {
+                harnessId: harnessIdSchema.parse("pi"),
+                nativeSessionId,
+                nativeTurnKey: "retro-turn-1",
+                formatVersion: 1,
+              },
+              input: [{ type: "text", text: "Run child" }],
+              items: [
+                {
+                  item: {
+                    type: "subagentDelegation",
+                    itemId: hostItemIdSchema.parse("retro-spawn"),
+                    operation: "spawn",
+                    subagents: [
+                      {
+                        subagentId: "native-retro-child",
+                        nativeSubagentId: "native-retro-child",
+                        description: "Retroactive Child",
+                        role: "research",
+                        background: true,
+                        status: "completed",
+                      },
+                    ],
+                  },
+                  outcome: { status: "succeeded" },
+                },
+              ],
+              outcome: { status: "succeeded" },
+            },
+          ],
+        },
+      });
+      session.succeedTurn();
+      await fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", turnId));
+
+      writeRequest(fixture.desktopInput, {
+        id: 201,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 201));
+
+      expect(relatedEvents).toEqual([
+        {
+          parentId: threadId,
+          kind: "subagent",
+          childId: expect.any(String),
+        },
+      ]);
+
+      // A second read of the same snapshot must not emit a duplicate notification.
+      writeRequest(fixture.desktopInput, {
+        id: 202,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 202));
+      expect(relatedEvents).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      await stopFixture(fixture);
+    }
+  });
+
   it("accepts confirmed graceful EOF shutdown without signaling the exited process", async () => {
     const fixture = createFixture();
     const exited = vi.fn();
@@ -986,6 +1202,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
       (error: unknown) => outcomes.push(error),
     );
     try {
+      await fixture.ready;
       await vi.waitFor(() => expect(stopProcess).toHaveBeenCalled());
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(outcomes).toEqual([]);
@@ -1180,7 +1397,8 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const fixture = createFixture();
 
     try {
-      await vi.waitFor(() => expect(fixture.spawnOfficial).toHaveBeenCalledOnce());
+      await fixture.ready;
+      expect(fixture.spawnOfficial).toHaveBeenCalledOnce();
       fixture.official.stdout.end();
 
       const outcome = await Promise.race([
@@ -1204,14 +1422,16 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const fixture = createFixture({ desktopOutput: new PassThrough({ highWaterMark: 1 }) });
 
     try {
-      await vi.waitFor(() => expect(fixture.spawnOfficial).toHaveBeenCalledOnce());
+      await fixture.ready;
+      expect(fixture.spawnOfficial).toHaveBeenCalledOnce();
       fixture.desktopOutput.pause();
       fixture.official.stdout.write(
         `${JSON.stringify({ method: "synthetic/event", params: { payload: "x".repeat(32_768) } })}\n`,
       );
-      await vi.waitFor(() =>
-        expect(fixture.desktopOutput.listenerCount("drain")).toBeGreaterThan(0),
-      );
+      await vi.waitFor(() => {
+        expect(fixture.desktopOutput.writableNeedDrain).toBe(true);
+        expect(fixture.desktopOutput.writableLength).toBeGreaterThan(0);
+      });
       fixture.official.stdout.end();
 
       const outcome = await Promise.race([
@@ -1236,7 +1456,8 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const fixture = createFixture();
 
     try {
-      await vi.waitFor(() => expect(fixture.spawnOfficial).toHaveBeenCalledOnce());
+      await fixture.ready;
+      expect(fixture.spawnOfficial).toHaveBeenCalledOnce();
       expect(
         fixture.official.stdin.write(Buffer.alloc(fixture.official.stdin.writableHighWaterMark)),
       ).toBe(false);
@@ -1270,7 +1491,8 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const fixture = createFixture();
 
     try {
-      await vi.waitFor(() => expect(fixture.spawnOfficial).toHaveBeenCalledOnce());
+      await fixture.ready;
+      expect(fixture.spawnOfficial).toHaveBeenCalledOnce();
       fixture.desktopInput.end();
 
       await expect(fixture.running).resolves.toBe(0);
@@ -1469,6 +1691,50 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await expect(
       remote.collector.waitFor((message) => requestId(message, 29)),
     ).resolves.toMatchObject({ error: { code: -32090 } });
+    await stopFixture(remote);
+  });
+
+  it("opens Web locally and rejects remote requests, invalid params and launch failures", async () => {
+    const webOpener = {
+      open: vi
+        .fn()
+        .mockResolvedValueOnce({})
+        .mockRejectedValueOnce(new Error("Web startup failed")),
+    };
+    const local = createFixture({ webOpener });
+    const officialWrite = vi.fn();
+    local.official.stdin.on("data", officialWrite);
+    writeRequest(local.desktopInput, { id: 30, method: "codexhost/web/open", params: {} });
+    await expect(local.collector.waitFor((message) => requestId(message, 30))).resolves.toEqual({
+      id: 30,
+      result: {},
+    });
+    writeRequest(local.desktopInput, {
+      id: 31,
+      method: "codexhost/web/open",
+      params: { url: "https://example.com" },
+    });
+    await expect(
+      local.collector.waitFor((message) => requestId(message, 31)),
+    ).resolves.toMatchObject({ error: { code: -32602 } });
+    expect(webOpener.open).toHaveBeenCalledOnce();
+    writeRequest(local.desktopInput, { id: 32, method: "codexhost/web/open", params: {} });
+    await expect(
+      local.collector.waitFor((message) => requestId(message, 32)),
+    ).resolves.toMatchObject({ error: { code: -32092, message: "Web startup failed" } });
+    expect(officialWrite).not.toHaveBeenCalled();
+    await stopFixture(local);
+
+    const remote = createFixture();
+    const remoteWrite = vi.fn();
+    remote.official.stdin.on("data", remoteWrite);
+    writeRequest(remote.desktopInput, { id: 33, method: "codexhost/web/open", params: {} });
+    await expect(
+      remote.collector.waitFor((message) => requestId(message, 33)),
+    ).resolves.toMatchObject({
+      error: { code: -32090, message: "Web can be opened on the local Host only" },
+    });
+    expect(remoteWrite).not.toHaveBeenCalled();
     await stopFixture(remote);
   });
 

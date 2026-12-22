@@ -1,0 +1,955 @@
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { harnessInspectionSchema, type HarnessInspection } from "@codexhost/shared-contracts";
+import { ChHarnessCatalog } from "../src/ch-harness-catalog.ts";
+import { groupOf, type Inspection } from "../src/harnesses.ts";
+import { remoteModelCatalog, type RemoteControlsEntry } from "../src/remote-session-controls.ts";
+import { EventHub, RpcError } from "../src/transport.ts";
+import { FakeChChannel } from "./support/ch-channel.ts";
+import { nativeCodex } from "./support/native-codex.ts";
+
+const failed: HarnessInspection = {
+  status: "unavailable",
+  error: { code: "authenticationRequired", message: "Please log in", retryable: true },
+};
+function fixture() {
+  const host = new FakeChChannel();
+  const events = new EventHub("/unused");
+  const emitted: string[] = [];
+  events.emit = (event) => {
+    emitted.push(event);
+  };
+  const catalog = new ChHarnessCatalog(host, events);
+  emitted.length = 0; // Initial hello.
+  const invalidate = (harnessId = "fake", directoryChanged?: boolean) => {
+    for (const listener of host.listeners)
+      listener({
+        type: "harness-inspection-changed",
+        harnessId,
+        ...(directoryChanged === undefined ? {} : { directoryChanged }),
+        cursor: { epoch: host.epoch, sequence: ++host.sequence },
+      });
+  };
+  const requests = () => host.requests.filter((r) => r.method === "codexhost/harness/inspect");
+  return { host, catalog, emitted, invalidate, requests };
+}
+
+it("caches failures until Host invalidation, then rereads all cwd entries only for that Harness", async (t) => {
+  const { host, catalog, emitted, invalidate, requests } = fixture();
+  t.after(() => catalog.close());
+  const request = host.request.bind(host);
+  let result: HarnessInspection = failed;
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    const value = await request<T>(method, params);
+    return method === "codexhost/harness/inspect" ? (result as T) : value;
+  };
+  for (const cwd of [undefined, "/a", "/b"]) {
+    assert.equal((await catalog.inspect("fake", cwd)).status, "unavailable");
+    await catalog.inspect("fake", cwd);
+  }
+  await catalog.inspect("other");
+  assert.equal(requests().length, 4);
+  result = harnessInspectionSchema.parse(host.inspection);
+  invalidate();
+  assert.deepEqual(emitted, ["codexhost/harness-inspection-changed"]);
+  for (const cwd of [undefined, "/a", "/b"])
+    assert.equal((await catalog.inspect("fake", cwd)).status, "ready");
+  assert.equal((await catalog.inspect("other")).status, "unavailable");
+  assert.equal(requests().length, 7);
+});
+
+it("shares in-flight inspections and retains ready results until invalidated", async (t) => {
+  const { host, catalog, invalidate, requests } = fixture();
+  t.after(() => catalog.close());
+  const pending = catalog.inspect("fake");
+  const concurrent = catalog.inspect("fake");
+  const first = await pending;
+  assert.deepEqual(await concurrent, first);
+  assert.equal(requests().length, 1);
+  host.inspection.catalog.models.push({ ref: { id: "new" }, label: "New model" });
+  assert.deepEqual(await catalog.inspect("fake"), first);
+  invalidate();
+  const next = await catalog.inspect("fake");
+  assert.equal(next.status === "ready" && next.catalog.models.length, 2);
+  assert.equal(requests().length, 2);
+});
+
+it("shares explicit refresh probes without serving invalidated batch results to ordinary readers", async (t) => {
+  const { host, catalog, invalidate, requests } = fixture();
+  t.after(() => catalog.close());
+  const codexStarted = Promise.withResolvers<undefined>();
+  const codexResult = Promise.withResolvers<undefined>();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    const result = await request<T>(method, params);
+    if (method === "codexhost/harness/inspect" && params.harnessId === "codex" && params.refresh) {
+      codexStarted.resolve(undefined);
+      await codexResult.promise;
+    }
+    return result;
+  };
+  const refresh = catalog.models(true);
+  const concurrentRefresh = catalog.models(true);
+  await codexStarted.promise;
+  host.inspection.catalog.models.push({ ref: { id: "new" }, label: "New model" });
+  invalidate();
+  const latest = catalog.models();
+  codexResult.resolve(undefined);
+  assert.deepEqual(await refresh, await concurrentRefresh);
+  assert.equal((await latest).groups[0]?.models.at(-1)?.id, "new");
+  assert.deepEqual(
+    requests()
+      .filter(({ params }) => params.refresh)
+      .map(({ params }) => params),
+    [
+      { harnessId: "fake", refresh: true },
+      { harnessId: "codex", refresh: true },
+    ],
+  );
+});
+
+it("reuses refreshed catalogs after Host echoes, but rereads after an external change", async (t) => {
+  const { host, catalog, emitted, invalidate, requests } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  const request = host.request.bind(host);
+  let followup: ReturnType<ChHarnessCatalog["models"]> | undefined;
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    const result = await request<T>(method, params);
+    if (method === "codexhost/harness/inspect" && params.refresh === true) {
+      invalidate(String(params.harnessId));
+      followup ??= catalog.models(false);
+    }
+    return result;
+  };
+  const refreshed = await catalog.models(true);
+  assert.deepEqual(await followup, refreshed);
+  assert.deepEqual(emitted, [
+    "codexhost/harness-inspection-changed",
+    "codexhost/harness-inspection-changed",
+  ]);
+  assert.deepEqual(
+    requests().map(({ params }) => params),
+    [
+      { harnessId: "fake", refresh: true },
+      { harnessId: "codex", refresh: true },
+    ],
+  );
+
+  host.inspection.catalog.models.push({ ref: { id: "new" }, label: "New model" });
+  invalidate();
+  const latest = await catalog.models(false);
+  assert.equal(latest.groups.find(({ id }) => id === "fake")?.models.at(-1)?.id, "new");
+  assert.deepEqual(
+    requests()
+      .slice(2)
+      .map(({ params }) => params),
+    [{ harnessId: "fake" }],
+  );
+});
+
+it("refreshes only the requested Harness and retains the other cached catalogs", async (t) => {
+  const { host, catalog, invalidate, requests } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  await catalog.models();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    const result = await request<T>(method, params);
+    if (method === "codexhost/harness/inspect" && params.refresh === true)
+      invalidate(String(params.harnessId));
+    return result;
+  };
+
+  host.inspection.catalog.models.push({ ref: { id: "new" }, label: "New model" });
+  const refreshed = await catalog.models(true, "fake");
+  assert.equal(refreshed.groups.find(({ id }) => id === "fake")?.models.at(-1)?.id, "new");
+  assert.equal(refreshed.groups.find(({ id }) => id === "codex")?.models[0]?.id, "gpt-5.4");
+  assert.deepEqual(await catalog.models(), refreshed);
+  assert.deepEqual(
+    requests()
+      .slice(2)
+      .map(({ params }) => params),
+    [{ harnessId: "fake", refresh: true, credentialAccess: "retry" }],
+  );
+});
+
+it("honors concurrent refreshes for different Harnesses and deduplicates the same target", async (t) => {
+  const { host, catalog, requests } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  await catalog.models();
+  const request = host.request.bind(host);
+  const started = Promise.withResolvers<undefined>();
+  const complete = Promise.withResolvers<undefined>();
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    const result = await request<T>(method, params);
+    if (
+      method === "codexhost/harness/inspect" &&
+      params.harnessId === "fake" &&
+      params.refresh === true
+    ) {
+      started.resolve(undefined);
+      await complete.promise;
+    }
+    return result;
+  };
+  const first = catalog.models(true, "fake");
+  await started.promise;
+  const same = catalog.models(true, "fake");
+  const other = catalog.models(true, "codex");
+  complete.resolve(undefined);
+  await Promise.all([first, same, other]);
+  assert.deepEqual(
+    requests()
+      .slice(2)
+      .map(({ params }) => params),
+    [
+      { harnessId: "fake", refresh: true, credentialAccess: "retry" },
+      { harnessId: "codex", refresh: true },
+    ],
+  );
+});
+
+it("offers targeted authorization even when no Harness has a model yet", async (t) => {
+  const { host, catalog, requests } = fixture();
+  t.after(() => catalog.close());
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    const value = await request<T>(method, params);
+    if (method !== "codexhost/harness/inspect") return value;
+    if (params.harnessId === "fake" && params.credentialAccess === "retry") return value;
+    return {
+      status: "unavailable",
+      error: {
+        code: "credentialAccessRequired",
+        message: "Authorize in Connections",
+        retryable: false,
+      },
+    } as T;
+  };
+  const cold = await catalog.models();
+  assert.equal(cold.default, undefined);
+  assert.deepEqual(cold.routableProviders, []);
+  assert.equal(cold.failures.find(({ id }) => id === "fake")?.credentialAccessRequired, true);
+  assert.ok(requests().every(({ params }) => !params.credentialAccess));
+  assert.ok((await catalog.models(true, "fake")).routableProviders.includes("fake"));
+});
+
+it("does not let a bulk refresh consume a targeted re-detect", async (t) => {
+  const { host, catalog, requests } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  const started = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<undefined>();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    const result = await request<T>(method, params);
+    if (
+      method === "codexhost/harness/inspect" &&
+      params.harnessId === "fake" &&
+      !params.credentialAccess
+    ) {
+      started.resolve(undefined);
+      await release.promise;
+    }
+    return result;
+  };
+  const bulk = catalog.models(true);
+  await started.promise;
+  const targeted = catalog.models(true, "fake");
+  release.resolve(undefined);
+  await Promise.all([bulk, targeted]);
+  assert.deepEqual(
+    requests()
+      .filter(({ params }) => params.harnessId === "fake")
+      .map(({ params }) => params),
+    [
+      { harnessId: "fake", refresh: true },
+      { harnessId: "fake", refresh: true, credentialAccess: "retry" },
+    ],
+  );
+});
+
+it("falls back to a regular refresh only when an older Host rejects the re-detect flag", async (t) => {
+  const { host, catalog, requests } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    const value = await request<T>(method, params);
+    if (method === "codexhost/harness/inspect" && params.credentialAccess)
+      throw new RpcError("host/rejected", "Invalid Harness inspection params", {
+        hostCode: -32602,
+      });
+    return value;
+  };
+  assert.equal(
+    (await catalog.models(true, "fake")).groups.some(({ id }) => id === "fake"),
+    true,
+  );
+  assert.deepEqual(
+    requests()
+      .filter(({ params }) => params.harnessId === "fake")
+      .map(({ params }) => params),
+    [
+      { harnessId: "fake", refresh: true, credentialAccess: "retry" },
+      { harnessId: "fake", refresh: true },
+    ],
+  );
+});
+
+for (const completion of ["ready", "codex-failure", "throw"] as const)
+  it(`does not let a late ${completion} request overwrite or delete a newer request`, async (t) => {
+    const { host, catalog, invalidate } = fixture();
+    t.after(() => catalog.close());
+    const id = completion === "codex-failure" ? "codex" : "fake";
+    const old = Promise.withResolvers<HarnessInspection>();
+    const request = host.request.bind(host);
+    let calls = 0;
+    host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+      if (method === "codexhost/harness/inspect") {
+        if (++calls === 1) return old.promise as Promise<T>;
+        return host.inspection as T;
+      }
+      return request<T>(method, params);
+    };
+    const first = catalog.inspect(id);
+    const caught = first.catch(() => undefined);
+    invalidate(id);
+    const next = await catalog.inspect(id);
+    if (completion === "throw") old.reject(new Error("old request failed"));
+    else
+      old.resolve(
+        completion === "codex-failure"
+          ? failed
+          : harnessInspectionSchema.parse({
+              ...host.inspection,
+              catalog: { models: [], thinkingOptions: [] },
+            }),
+      );
+    await caught;
+    assert.deepEqual(await catalog.inspect(id), next);
+    assert.equal(calls, 2);
+  });
+
+it("clears inspections and plugin discovery on hello and unsubscribes on close", async () => {
+  const { host, catalog, emitted, requests } = fixture();
+  await catalog.list();
+  await catalog.inspect("fake");
+  host.connection(true);
+  await catalog.list();
+  await catalog.inspect("fake");
+  assert.equal(requests().length, 2);
+  assert.equal(
+    host.requests.filter((r) => r.method === "codexhost/harness/plugins/list").length,
+    2,
+  );
+  assert.deepEqual(emitted, ["codexhost/harness-inspection-changed"]);
+  assert.equal(host.listeners.size, 1);
+  catalog.close();
+  assert.equal(host.listeners.size, 0);
+});
+
+it("does not let a pre-hello plugin-list failure delete the new plugin-list cache", async (t) => {
+  const { host, catalog } = fixture();
+  t.after(() => catalog.close());
+  const old = Promise.withResolvers<unknown>();
+  const request = host.request.bind(host);
+  let calls = 0;
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/plugins/list" && ++calls === 1)
+      return old.promise as Promise<T>;
+    return request<T>(method, params);
+  };
+  const first = catalog.list().catch(() => undefined);
+  host.connection(true);
+  const next = await catalog.list();
+  old.reject(new Error("old Host disconnected"));
+  await first;
+  assert.deepEqual(await catalog.list(), next);
+  assert.equal(calls, 2);
+});
+
+it("keeps Codex non-ready results uncached", async (t) => {
+  const { host, catalog } = fixture();
+  t.after(() => catalog.close());
+  let calls = 0;
+  host.request = async <T>(): Promise<T> => {
+    calls++;
+    return failed as T;
+  };
+  await catalog.inspect("codex");
+  await catalog.inspect("codex");
+  assert.equal(calls, 2);
+});
+
+it("isolates a hanging Harness within the wait budget, fast-fails repeat reads, and recovers on late completion", async (t) => {
+  const host = new FakeChChannel();
+  nativeCodex(host);
+  const events = new EventHub("/unused");
+  const emitted: string[] = [];
+  events.emit = (event) => {
+    emitted.push(event);
+  };
+  const catalog = new ChHarnessCatalog(
+    host,
+    events,
+    async () => [],
+    undefined,
+    undefined,
+    undefined,
+    40,
+  );
+  t.after(() => catalog.close());
+  emitted.length = 0;
+
+  const slowFake = Promise.withResolvers<HarnessInspection>();
+  const request = host.request.bind(host);
+  let fakeCalls = 0;
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "fake") {
+      fakeCalls++;
+      return slowFake.promise as Promise<T>;
+    }
+    return request<T>(method, params);
+  };
+
+  const first = await catalog.models();
+  assert.deepEqual(first.routableProviders, ["codex"]);
+  assert.equal(first.failures.length, 1);
+  assert.equal(first.failures[0]?.id, "fake");
+  assert.match(first.failures[0]?.message ?? "", /timed out/u);
+  assert.equal(fakeCalls, 1);
+
+  const repeatStarted = Date.now();
+  const second = await catalog.models();
+  assert.ok(
+    Date.now() - repeatStarted < 35,
+    "repeat reads while still timed out must not wait another budget",
+  );
+  assert.deepEqual(second.routableProviders, ["codex"]);
+  assert.equal(fakeCalls, 1, "in-flight probe must stay deduplicated");
+  assert.deepEqual(emitted, []);
+
+  slowFake.resolve(harnessInspectionSchema.parse(host.inspection));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(emitted, ["codexhost/harness-inspection-changed"]);
+
+  const recovered = await catalog.models();
+  assert.deepEqual(recovered.routableProviders, ["codex", "fake"]);
+  assert.deepEqual(recovered.failures, []);
+  assert.equal(fakeCalls, 1);
+});
+
+it("emits harness-inspection-changed when a timed-out Codex inspection later settles non-ready", async (t) => {
+  const host = new FakeChChannel();
+  const events = new EventHub("/unused");
+  const emitted: string[] = [];
+  events.emit = (event) => {
+    emitted.push(event);
+  };
+  const catalog = new ChHarnessCatalog(
+    host,
+    events,
+    async () => [],
+    undefined,
+    undefined,
+    undefined,
+    30,
+  );
+  t.after(() => catalog.close());
+  emitted.length = 0;
+
+  const slowCodex = Promise.withResolvers<HarnessInspection>();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "codex") {
+      return slowCodex.promise as Promise<T>;
+    }
+    return request<T>(method, params);
+  };
+
+  const first = await catalog.models();
+  assert.deepEqual(first.routableProviders, ["fake"]);
+  assert.deepEqual(emitted, []);
+
+  slowCodex.resolve(failed);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(emitted, ["codexhost/harness-inspection-changed"]);
+});
+
+it("does not fail healthy Harnesses when one plugin inspection throws", async (t) => {
+  const { host, catalog } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "fake") {
+      throw new RpcError("host/rejected", "Simulated inspect failure");
+    }
+    return request<T>(method, params);
+  };
+  const models = await catalog.models();
+  assert.deepEqual(models.routableProviders, ["codex"]);
+  assert.deepEqual(models.failures, [
+    { id: "fake", name: "CH Harness", message: "Simulated inspect failure" },
+  ]);
+});
+
+it("propagates concrete defaultModel metadata in groupOf while excluding black-box defaults", () => {
+  const ready = (
+    models: Array<{ id: string; label: string }>,
+    defaultModelId?: string,
+  ): Extract<Inspection, { status: "ready" }> =>
+    harnessInspectionSchema.parse({
+      status: "ready",
+      catalog: {
+        models: models.map(({ id, label }) => ({ ref: { id }, label })),
+        ...(defaultModelId ? { defaultModel: { id: defaultModelId } } : {}),
+        thinkingOptions: [],
+      },
+      capabilities: {
+        configuration: {
+          selectModel: true,
+          selectThinkingOption: false,
+          selectPermissionMode: false,
+          permissionModeScope: "live",
+        },
+        history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+      },
+    }) as Extract<Inspection, { status: "ready" }>;
+
+  const codex = groupOf(
+    "codex",
+    "Codex",
+    ready(
+      [
+        { id: "gpt-5.4", label: "GPT-5.4" },
+        { id: "o3", label: "o3" },
+      ],
+      "o3",
+    ),
+  );
+  assert.equal(codex.defaultModelId, "o3");
+  assert.equal(codex.defaultModelLabel, "o3");
+
+  const pi = groupOf(
+    "pi",
+    "Pi",
+    ready(
+      [{ id: "anthropic/claude-sonnet-4-5", label: "Claude Sonnet 4.5" }],
+      "anthropic/claude-sonnet-4-5",
+    ),
+  );
+  assert.equal(pi.defaultModelId, "anthropic/claude-sonnet-4-5");
+  assert.equal(pi.defaultModelLabel, "Claude Sonnet 4.5");
+
+  const deepseek = groupOf(
+    "deepseek-harness",
+    "DeepSeek Harness",
+    ready([{ id: "deepseek-chat", label: "DeepSeek Chat" }], "deepseek-chat"),
+  );
+  assert.equal(deepseek.defaultModelId, "deepseek-chat");
+  assert.equal(deepseek.defaultModelLabel, "DeepSeek Chat");
+
+  const claude = groupOf(
+    "claude-code",
+    "Claude Code",
+    ready(
+      [
+        { id: "default", label: "Default (recommended)" },
+        { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+      ],
+      "default",
+    ),
+  );
+  assert.equal(claude.defaultModelId, undefined);
+  assert.equal(claude.defaultModelLabel, undefined);
+
+  const antigravity = groupOf(
+    "antigravity",
+    "Antigravity CLI",
+    ready([{ id: "gemini-3.1-pro", label: "Gemini 3.1 Pro" }], "gemini-3.1-pro"),
+  );
+  assert.equal(antigravity.defaultModelId, undefined);
+  assert.equal(antigravity.defaultModelLabel, undefined);
+});
+
+for (const phase of ["directory listing", "Codex inspection"] as const) {
+  it(`keeps a targeted credential retry across an invalidation during ${phase}`, async (t) => {
+    const { host, catalog, invalidate } = fixture();
+    t.after(() => catalog.close());
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let directoryChanged = false;
+    let recovered = false;
+    const request = host.request.bind(host);
+    host.request = async <T>(method: string, params: Record<string, unknown>) => {
+      if (method === "codexhost/harness/plugins/list") {
+        if (phase === "directory listing" && !directoryChanged) {
+          started.resolve();
+          await release.promise;
+          throw new Error("Directory changed before inspection");
+        }
+        return { plugins: [{ id: "pi", name: "Pi", version: "1" }] } as T;
+      }
+      if (method === "codexhost/harness/inspect") {
+        if (params.harnessId === "codex") {
+          if (phase === "Codex inspection" && !directoryChanged) {
+            started.resolve();
+            await release.promise;
+          }
+          return failed as T;
+        }
+        if (params.harnessId === "pi") {
+          if (params.credentialAccess === "retry") {
+            assert.equal(recovered, false, "one credential retry per request");
+            recovered = true;
+          }
+          return (recovered ? host.inspection : failed) as T;
+        }
+      }
+      return request<T>(method, params);
+    };
+
+    const reading = catalog.models(true, "pi");
+    await started.promise;
+    directoryChanged = true;
+    invalidate("grok", true);
+    release.resolve();
+    assert.equal((await reading).default?.provider, "pi");
+  });
+}
+
+it("bounds model directory retries while the Host keeps invalidating the directory", async (t) => {
+  const { host, catalog, invalidate } = fixture();
+  t.after(() => catalog.close());
+  const request = host.request.bind(host);
+  let changesRemaining = 5;
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    if (method === "codexhost/harness/plugins/list" && changesRemaining > 0) {
+      changesRemaining -= 1;
+      await Promise.resolve();
+      invalidate("grok", true);
+    }
+    return request<T>(method, params);
+  };
+  await assert.rejects(catalog.models(true, "fake"), /Harness directory kept changing/);
+  changesRemaining = 0;
+  assert.equal((await catalog.models(true, "fake")).default?.provider, "fake");
+});
+
+it("retries model assembly when the directory changes while Codex inspection is pending", async (t) => {
+  const { host, catalog, invalidate } = fixture();
+  t.after(() => catalog.close());
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let enabled = false;
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    if (method === "codexhost/harness/plugins/list")
+      return { plugins: enabled ? [{ id: "fake", name: "Fake", version: "1.0.0" }] : [] } as T;
+    if (method === "codexhost/harness/inspect" && params.harnessId === "codex") {
+      started.resolve();
+      await release.promise;
+      return failed as T;
+    }
+    return request<T>(method, params);
+  };
+
+  const reading = catalog.models();
+  await started.promise;
+  enabled = true;
+  invalidate("fake", true);
+  release.resolve();
+  assert.equal((await reading).default?.provider, "fake");
+
+  enabled = false;
+  invalidate("fake", true);
+  assert.equal(catalog.cachedList(), undefined);
+  await assert.rejects(catalog.models(), { code: "host/no-harness" });
+  assert.deepEqual(await catalog.list(), []);
+});
+
+it("overlays sessionModels without mutating global failures and works when no global Harness is ready", async (t) => {
+  const { host, catalog } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+  const request = host.request.bind(host);
+  let codexReady = true;
+  host.request = async <T>(method: string, params: Record<string, unknown>) => {
+    if (method === "codexhost/harness/inspect") {
+      if (params.harnessId === "fake") return failed as T;
+      if (params.harnessId === "codex" && !codexReady) return failed as T;
+    }
+    return request<T>(method, params);
+  };
+
+  const sessionCatalog = {
+    models: [
+      { ref: { id: "session-a" }, label: "Session A" },
+      { ref: { id: "session-b" }, label: "Session B" },
+    ],
+    defaultModel: { id: "session-a" },
+    thinkingOptions: [],
+  };
+  const merged = await catalog.sessionModels("fake", sessionCatalog, { id: "session-b" });
+  assert.deepEqual(
+    merged.groups.map((group) => group.id),
+    ["codex", "fake"],
+  );
+  assert.deepEqual(
+    merged.groups.find((group) => group.id === "fake")?.models.map((model) => model.id),
+    ["session-a", "session-b"],
+  );
+  assert.equal(
+    merged.failures.some((failure) => failure.id === "fake"),
+    false,
+  );
+
+  // Global models() cache stays untouched and still reports fake as failed.
+  const globalCatalog = await catalog.models();
+  assert.deepEqual(
+    globalCatalog.groups.map((group) => group.id),
+    ["codex"],
+  );
+  assert.deepEqual(
+    globalCatalog.failures.map((failure) => failure.id),
+    ["fake"],
+  );
+
+  // Even when NO global Harness is ready (host/no-harness), sessionModels still builds a valid catalog.
+  codexReady = false;
+  await assert.rejects(catalog.models(true), { code: "host/no-harness" });
+  const standalone = await catalog.sessionModels("fake", sessionCatalog, { id: "session-b" });
+  assert.deepEqual(standalone.default, { provider: "fake", model: "session-b" });
+  assert.deepEqual(
+    standalone.groups.map((group) => group.id),
+    ["fake"],
+  );
+  assert.deepEqual(standalone.failures, []);
+});
+
+it("falls back to remote Thread configuration.catalog when remote inspection is unavailable, and rejects when empty", () => {
+  const baseEntry = (catalog?: {
+    models: Array<{ ref: { id: string }; label: string }>;
+    defaultModel?: { id: string };
+    thinkingOptions: Array<{ id: string; label: string }>;
+  }): RemoteControlsEntry => ({
+    identity: { hostId: "remote-peer:p1" },
+    online: true,
+    row: { modelProvider: "codexhost", parentThreadId: null, canAcceptDirectInput: true },
+    controls: {
+      inspection: failed,
+      harness: { id: "antigravity", name: "Antigravity CLI" },
+      configuration: {
+        owner: "external",
+        locked: true,
+        harnessId: "antigravity",
+        effectiveModel: { id: "gemini-3.1-pro" },
+        ...(catalog ? { catalog } : {}),
+      },
+    },
+  });
+
+  const fallback = remoteModelCatalog(
+    baseEntry({
+      models: [
+        { ref: { id: "gemini-3.1-pro" }, label: "Gemini 3.1 Pro" },
+        { ref: { id: "claude-opus-4-6" }, label: "Claude Opus 4.6" },
+      ],
+      defaultModel: { id: "gemini-3.1-pro" },
+      thinkingOptions: [],
+    }),
+  );
+  assert.deepEqual(fallback.default, { provider: "antigravity", model: "gemini-3.1-pro" });
+  assert.deepEqual(
+    fallback.groups[0]?.models.map((model) => model.id),
+    ["gemini-3.1-pro", "claude-opus-4-6"],
+  );
+
+  assert.throws(() => remoteModelCatalog(baseEntry({ models: [], thinkingOptions: [] })), {
+    code: "remote/unsupported",
+  });
+  assert.throws(() => remoteModelCatalog(baseEntry(undefined)), { code: "remote/unsupported" });
+});
+
+it("prefers refreshed global inspection models over stale sessionCatalog in sessionModels while retaining session fallback on failure", async (t) => {
+  const { host, catalog } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+
+  let fakeModels = [
+    { ref: { id: "model-a" }, label: "Model A" },
+    { ref: { id: "model-b" }, label: "Model B" },
+  ];
+  const request = host.request.bind(host);
+  const refreshCalls: boolean[] = [];
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "fake") {
+      refreshCalls.push(params.refresh === true);
+      return {
+        status: "ready",
+        catalog: {
+          models: fakeModels,
+          defaultModel: { id: "model-a" },
+          thinkingOptions: [],
+        },
+        permissionModes: host.inspection.permissionModes,
+        capabilities: host.inspection.capabilities,
+      } as T;
+    }
+    return request<T>(method, params);
+  };
+
+  await catalog.models();
+  fakeModels = [
+    { ref: { id: "model-a" }, label: "Model A" },
+    { ref: { id: "model-b" }, label: "Model B" },
+    { ref: { id: "model-new" }, label: "Model New" },
+  ];
+  const staleSessionCatalog = {
+    models: [
+      { ref: { id: "model-a" }, label: "Model A" },
+      { ref: { id: "model-b" }, label: "Model B" },
+    ],
+    defaultModel: { id: "model-a" },
+    thinkingOptions: [],
+  };
+
+  const merged = await catalog.sessionModels(
+    "fake",
+    staleSessionCatalog,
+    { id: "model-a" },
+    true,
+    "fake",
+  );
+  assert.equal(refreshCalls.at(-1), true);
+  assert.deepEqual(
+    merged.groups.find((group) => group.id === "fake")?.models.map((model) => model.id),
+    ["model-a", "model-b", "model-new"],
+  );
+});
+
+it("gives explicit refresh a longer inspection timeout than normal reads", async (t) => {
+  const host = nativeCodex(new FakeChChannel());
+  const events = new EventHub("/unused");
+  const catalog = new ChHarnessCatalog(
+    host,
+    events,
+    async () => [],
+    undefined,
+    undefined,
+    undefined,
+    30,
+  );
+  t.after(() => catalog.close());
+
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "fake") {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    return request<T>(method, params);
+  };
+
+  const normal = await catalog.models();
+  assert.equal(
+    normal.groups.some((group) => group.id === "fake"),
+    false,
+  );
+  assert.match(normal.failures[0]?.message ?? "", /timed out/u);
+
+  const refreshed = await catalog.models(true, "fake");
+  assert.equal(
+    refreshed.groups.some((group) => group.id === "fake"),
+    true,
+  );
+  assert.deepEqual(refreshed.failures, []);
+});
+
+it("keeps full sessionCatalog on normal reads and preserves session-confirmed thinking capabilities on refresh", async (t) => {
+  const { host, catalog } = fixture();
+  t.after(() => catalog.close());
+  nativeCodex(host);
+
+  const request = host.request.bind(host);
+  let includeC = false;
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "fake") {
+      return {
+        status: "ready",
+        catalog: {
+          models: [
+            {
+              ref: { id: "model-a" },
+              label: "Model A",
+              supportedThinkingOptionIds: ["low"],
+            },
+            ...(includeC
+              ? [
+                  { ref: { id: "model-b" }, label: "Model B" },
+                  { ref: { id: "model-c" }, label: "Model C" },
+                ]
+              : []),
+          ],
+          defaultModel: { id: "model-a" },
+          thinkingOptions: [{ id: "low", label: "Low" }],
+          defaultThinkingOptionId: "low",
+          thinkingOptionsScope: "activeModel",
+        },
+        permissionModes: host.inspection.permissionModes,
+        capabilities: host.inspection.capabilities,
+      } as T;
+    }
+    return request<T>(method, params);
+  };
+
+  await catalog.models();
+  const sessionCatalog = {
+    models: [
+      { ref: { id: "model-a" }, label: "Model A" },
+      {
+        ref: { id: "model-b" },
+        label: "Model B",
+        supportedThinkingOptionIds: ["high"],
+      },
+    ],
+    defaultModel: { id: "model-b" },
+    thinkingOptions: [{ id: "high", label: "High" }],
+    defaultThinkingOptionId: "high",
+    thinkingOptionsScope: "activeModel" as const,
+  };
+
+  // Normal read must keep the full session list even when the cached global list only has model-a.
+  const normalRead = await catalog.sessionModels("fake", sessionCatalog, { id: "model-a" });
+  const normalFakeGroup = normalRead.groups.find((group) => group.id === "fake");
+  assert.deepEqual(
+    normalFakeGroup?.models.map((model) => model.id),
+    ["model-a", "model-b"],
+  );
+
+  // Explicit refresh adds model-c while keeping session-confirmed thinking on model-b and global-confirmed on model-a.
+  includeC = true;
+  const refreshed = await catalog.sessionModels(
+    "fake",
+    sessionCatalog,
+    { id: "model-b" },
+    true,
+    "fake",
+  );
+  const refreshedFakeGroup = refreshed.groups.find((group) => group.id === "fake");
+  assert.deepEqual(
+    refreshedFakeGroup?.models.map((model) => model.id),
+    ["model-a", "model-b", "model-c"],
+  );
+  assert.deepEqual(refreshedFakeGroup?.models.find((m) => m.id === "model-a")?.reasoning, {
+    efforts: [{ id: "low", name: "Low" }],
+    defaultEffort: "low",
+  });
+  assert.deepEqual(refreshedFakeGroup?.models.find((m) => m.id === "model-b")?.reasoning, {
+    efforts: [{ id: "high", name: "High" }],
+    defaultEffort: "high",
+  });
+});

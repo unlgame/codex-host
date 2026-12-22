@@ -7,7 +7,19 @@ import { StringDecoder } from "node:string_decoder";
 
 import WebSocket from "ws";
 
-import { deepSeekProcessInvocation, killDeepSeekProcessTree } from "../executable.js";
+import {
+  deepSeekEnvironment,
+  deepSeekProcessInvocation,
+  killDeepSeekProcessTree,
+} from "../executable.js";
+
+import {
+  createDelegationBridge,
+  delegationEnvironment,
+  DELEGATION_BRIDGE_TOKEN,
+  DELEGATION_ENDPOINT,
+  type DelegationBridge,
+} from "./delegation-bridge.js";
 
 import {
   MODERN_REMOTE_MUX_PATH,
@@ -55,6 +67,8 @@ export interface ModernRemoteConnectionOptions {
   /** Raw arguments placed before the exact managed Web invocation, such as the npx prefix. */
   readonly commandArguments?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
+  /** Enable the Host-owned per-Session shellEnv plugin on verified DSH releases. */
+  readonly delegationBridge?: boolean;
   readonly startupTimeoutMs?: number;
   readonly unaryTimeoutMs?: number;
   readonly streamOpenTimeoutMs?: number;
@@ -117,7 +131,9 @@ export interface ModernRemoteConnectionDependencies {
   ) => void;
 }
 
-const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
+// `dsh web` takes about 17 s to print its address when idle and over 50 s on a cold start after a
+// plugin upgrade; while Codex Desktop and other Harnesses start together it often passed 20 s.
+const DEFAULT_STARTUP_TIMEOUT_MS = 90_000;
 const DEFAULT_UNARY_TIMEOUT_MS = 10_000;
 const DEFAULT_STREAM_OPEN_TIMEOUT_MS = 10_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 3_000;
@@ -234,6 +250,7 @@ export class ModernRemoteConnection {
   readonly #maxReadinessBytes: number;
   readonly #faultListeners = new Set<(error: ModernRemoteConnectionError) => void>();
   #child: ChildProcess | undefined;
+  #delegationBridge: DelegationBridge | undefined;
   #closePromise: Promise<void> | undefined;
   #connectPromise: Promise<void> | undefined;
   #cookie: string | undefined;
@@ -247,6 +264,7 @@ export class ModernRemoteConnection {
   #closing = false;
   #stoppingChild = false;
   #stopPromise: Promise<void> | undefined;
+  #processStopped = false;
 
   constructor(
     options: ModernRemoteConnectionOptions,
@@ -297,6 +315,11 @@ export class ModernRemoteConnection {
     return this.#stderrTail;
   }
 
+  /** Managed process tree stop confirmation, independent of socket and file cleanup. */
+  get processStopped(): boolean {
+    return this.#processStopped;
+  }
+
   connect(): Promise<void> {
     if (this.#closing) {
       return Promise.reject(
@@ -343,6 +366,24 @@ export class ModernRemoteConnection {
     };
   }
 
+  async setSessionEnvironment(sessionId: string, environment?: NodeJS.ProcessEnv): Promise<void> {
+    if (!this.#options.delegationBridge) {
+      return;
+    }
+    const selected = delegationEnvironment(environment);
+    await this.connect();
+    if (!this.#delegationBridge) {
+      return;
+    }
+    const result = await this.call(DELEGATION_ENDPOINT, {
+      sessionId,
+      environment: selected ?? null,
+    });
+    if (!result.ok) {
+      throw new ModernRemoteConnectionError("protocolError", "DSH delegation binding failed");
+    }
+  }
+
   async call<T>(
     endpoint: string,
     args: Readonly<Record<string, unknown>>,
@@ -383,6 +424,9 @@ export class ModernRemoteConnection {
         headers: {
           "content-type": "application/json",
           cookie,
+          ...(endpoint === DELEGATION_ENDPOINT && this.#delegationBridge
+            ? { authorization: `Bearer ${this.#delegationBridge.token}` }
+            : {}),
         },
         body: JSON.stringify({
           type: "client-request",
@@ -565,6 +609,7 @@ export class ModernRemoteConnection {
     endpoint: string,
     args: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
+    onTerminated?: () => void,
   ): AsyncIterable<T> {
     if (signal?.aborted) {
       throw new ModernRemoteConnectionError(
@@ -573,7 +618,7 @@ export class ModernRemoteConnection {
       );
     }
     assertModernStreamEndpoint(endpoint);
-    return this.#stream<T>(endpoint, args, signal);
+    return this.#stream<T>(endpoint, args, signal, onTerminated);
   }
 
   close(): Promise<void> {
@@ -585,6 +630,7 @@ export class ModernRemoteConnection {
     endpoint: string,
     args: Readonly<Record<string, unknown>>,
     callerSignal?: AbortSignal,
+    onTerminated?: () => void,
   ): AsyncGenerator<T> {
     if (callerSignal?.aborted) {
       throw new ModernRemoteConnectionError(
@@ -770,6 +816,12 @@ export class ModernRemoteConnection {
         );
       }
     } finally {
+      // Notify before the bounded close handshake delays iterator completion.
+      try {
+        onTerminated?.();
+      } catch {
+        // An observer cannot prevent socket cleanup or replace the transport failure.
+      }
       streamSignal.removeEventListener("abort", abort);
       quiesce();
       if (openSent && !terminal && socket.readyState === OPEN) {
@@ -826,9 +878,23 @@ export class ModernRemoteConnection {
   }
 
   async #performConnect(): Promise<void> {
+    if (
+      this.#options.delegationBridge &&
+      this.#environment.CODEXHOST_RUNTIME_ENDPOINT &&
+      this.#environment.CODEXHOST_RUNTIME_TOKEN
+    ) {
+      this.#delegationBridge = await createDelegationBridge();
+    }
+    if (this.#closing) {
+      throw new ModernRemoteConnectionError(
+        "cancelled",
+        "DeepSeek Harness startup was cancelled before process creation",
+      );
+    }
     const rawArguments = [
       ...(this.#options.commandArguments ?? []),
       "web",
+      ...(this.#delegationBridge ? ["--patch", this.#delegationBridge.patchPath] : []),
       "--no-open",
       "--host",
       "127.0.0.1",
@@ -844,7 +910,12 @@ export class ModernRemoteConnection {
     let child: ChildProcess;
     try {
       child = this.#dependencies.spawn(invocation.command, invocation.arguments, {
-        env: this.#environment,
+        env: deepSeekEnvironment(this.#options.command, {
+          ...this.#environment,
+          ...(this.#delegationBridge
+            ? { [DELEGATION_BRIDGE_TOKEN]: this.#delegationBridge.token }
+            : {}),
+        }),
         stdio: "pipe",
         windowsHide: true,
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -1097,6 +1168,7 @@ export class ModernRemoteConnection {
       ...socketClosures,
       ...(connect ? [connect] : []),
     ]);
+    this.#processStopped = stopped?.status === "fulfilled";
     const socketResults = remaining.slice(0, socketClosures.length);
     this.#faultListeners.clear();
     if (child) {
@@ -1108,6 +1180,8 @@ export class ModernRemoteConnection {
     this.#launchUrl = undefined;
     this.#origin = undefined;
     this.#cookie = undefined;
+    await this.#delegationBridge?.dispose();
+    this.#delegationBridge = undefined;
     if (stopped?.status === "rejected") throw stopped.reason;
     const socketFailure = socketResults.find((result) => result.status === "rejected");
     if (socketFailure?.status === "rejected") throw socketFailure.reason;

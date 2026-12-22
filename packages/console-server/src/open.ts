@@ -8,6 +8,8 @@ import { CONSOLE_REQUEST_HEADER } from "./request-guard.js";
 import { CONSOLE_PORT_ENV, consolePort, dataDirectory } from "./paths.js";
 import { CONSOLE_SERVICE } from "./server.js";
 
+const OPEN_BROWSER_TIMEOUT_MS = 10_000;
+
 export type ConsoleProbe =
   | { kind: "console"; appDirectory: string; pid: number; buildId: string | null }
   | { kind: "free" }
@@ -70,6 +72,15 @@ async function requestShutdown(port: number): Promise<void> {
   if (!response.ok) throw new Error(`console shutdown failed: HTTP ${response.status}`);
 }
 
+export async function stopConsole(environment: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const port = consolePort(environment);
+  if ((await probeConsole(port)).kind !== "console") return false;
+  await requestShutdown(port);
+  const probe = await waitFor(port, (next) => next.kind !== "console", 5_000);
+  if (probe.kind === "console") throw new Error(`codexhost console did not stop on port ${port}`);
+  return true;
+}
+
 export interface OpenConsoleOptions {
   appDirectory: string;
   entryPath: string;
@@ -112,8 +123,18 @@ function openWithLauncher(launcherExecutable: string, url: string): Promise<bool
       stdio: ["pipe", "ignore", "ignore"],
       windowsHide: true,
     });
-    child.once("error", () => resolve(false));
-    child.once("exit", (code) => resolve(code === 0));
+    const finish = (opened: boolean): void => {
+      clearTimeout(deadline);
+      resolve(opened);
+    };
+    const stop = (): void => {
+      child.kill();
+      finish(false);
+    };
+    const deadline = setTimeout(stop, OPEN_BROWSER_TIMEOUT_MS);
+    child.once("error", () => finish(false));
+    child.once("exit", (code) => finish(code === 0));
+    child.stdin.once("error", stop);
     child.stdin.end(url);
   });
 }
@@ -163,7 +184,8 @@ export async function openConsole(options: OpenConsoleOptions): Promise<string> 
   const { port } = await ensureConsole(options);
   const url = consoleUrl(port);
   if (options.browser !== false && options.launcherExecutable) {
-    await openWithLauncher(options.launcherExecutable, url);
+    const opened = await openWithLauncher(options.launcherExecutable, url).catch(() => false);
+    if (!opened) throw new Error(`Could not open the default browser. Open ${url} manually.`);
   }
   return url;
 }

@@ -1,520 +1,977 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-
-import type { HostEvent } from "@codexhost/harness-adapter";
+import { DatabaseSync } from "node:sqlite";
+import type { HarnessSession, ResumeSessionInput } from "@codexhost/harness-adapter";
+import { harnessIdSchema, nativeSessionRefSchema } from "@codexhost/shared-contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  harnessIdSchema,
-  harnessModelRefSchema,
-  harnessThinkingOptionIdSchema,
-  hostTurnIdSchema,
-  nativeCheckpointRefSchema,
-  nativeSessionRefSchema,
-} from "@codexhost/shared-contracts";
-import { describe, expect, it } from "vitest";
+  forkAntigravitySession,
+  minimalTrajectoryMetadataBlob,
+  nativeBrainDirPath,
+  nativeConversationDbPath,
+} from "../src/fork.js";
+import { readNativeTurnCount } from "../src/native-turn-boundaries.js";
+import { readNativeHistory } from "../src/native-replay.js";
+import {
+  promptWindowsDirectory,
+  readPromptWindows,
+  savePromptWindows,
+} from "../src/prompt-windows.js";
+import { rollbackAntigravityLastTurn } from "../src/rollback.js";
+import {
+  answerStep,
+  planModeSwitch,
+  runField,
+  systemStep,
+  textField,
+  userStep,
+} from "../../../../tests/fixtures/antigravity/native-history-fixture.js";
+import {
+  bytes,
+  integer,
+  nanoseconds,
+  varint,
+} from "../../../../tests/fixtures/antigravity/native-timing-fixture.js";
 
-import { AntigravityAdapter } from "../src/index.js";
-import { copyNativeConversationDbIfExists, nativeConversationDbPath } from "../src/fork.js";
-import { AntigravityHistory } from "../src/history.js";
-
-const antigravityHarnessId = harnessIdSchema.parse("antigravity");
-
-async function fakeStreamingAgy(streamLines: readonly string[]): Promise<{
-  command: string;
-  cwd: string;
-  cleanup(): Promise<void>;
-}> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-test-"));
-  const cwd = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-cwd-"));
-  const cleanup = async (): Promise<void> => {
-    for (const target of [directory, cwd]) {
-      await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+const metadataRows = {
+  gen_metadata: [[2], [5], [6, 8]].map((steps) => bytes(2, Buffer.concat(steps.map(varint)))),
+  executor_metadata: [2, 5, 8].map((step) => integer(3, step)),
+  parent_references: [2, 5, 8].map((step) =>
+    Buffer.concat([textField(1, `ancestor-${step}`), integer(2, step)]),
+  ),
+  battle_mode_infos: (
+    [
+      [0, 2],
+      [3, 5],
+      [5, 8],
+    ] as const
+  ).map(([start, end]) => Buffer.concat([integer(3, start), integer(4, end), integer(9, 1)])),
+};
+const homes: string[] = [];
+/** Every completed tool-free planner reply is followed by a reply boundary. */
+const boundary = { type: "history.reply-boundary" };
+afterEach(async () => {
+  await Promise.all(homes.splice(0).map((home) => rm(home, { recursive: true, force: true })));
+});
+async function fixture() {
+  const home = await mkdtemp(path.join(os.tmpdir(), "agy-fork-"));
+  homes.push(home);
+  const sourceRef = nativeSessionRefSchema.parse({
+    harnessId: "antigravity",
+    nativeSessionId: randomUUID(),
+    formatVersion: 1,
+    locator: { executionPolicy: "unattended-full-access" },
+  });
+  const file = nativeConversationDbPath(sourceRef.nativeSessionId, home);
+  await mkdir(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec(
+    "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER); CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT); CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB)",
+  );
+  db.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run(
+    randomUUID(),
+    sourceRef.nativeSessionId,
+  );
+  db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(
+    minimalTrajectoryMetadataBlob(sourceRef.nativeSessionId),
+  );
+  for (let turn = 0; turn < 3; turn++)
+    db.prepare("INSERT INTO steps VALUES (?,14), (?,15)").run(turn * 3, turn * 3 + 2);
+  for (const [table, rows] of Object.entries(metadataRows)) {
+    const insert = db.prepare(`INSERT INTO ${table} (idx, data) VALUES (?, ?)`);
+    rows.forEach((data, idx) => insert.run(idx, data));
+  }
+  db.exec("UPDATE gen_metadata SET size = length(data)");
+  db.close();
+  const brain = nativeBrainDirPath(sourceRef.nativeSessionId, home);
+  await mkdir(path.join(brain, ".system_generated"), { recursive: true });
+  await writeFile(path.join(brain, "artifact.md"), "artifact");
+  await writeFile(path.join(brain, ".system_generated", "stale"), "not copied");
+  const openSession = vi.fn(async (input: ResumeSessionInput) => ({
+    ok: true as const,
+    value: { initialState: { nativeRef: input.nativeRef } } as HarnessSession,
+  }));
+  const options = {
+    harnessId: harnessIdSchema.parse("antigravity"),
+    adapterEnvironment: { HOME: home, USERPROFILE: home },
+    openSession,
   };
-  const scriptContent = `
-const lines = ${JSON.stringify(streamLines)};
-if (process.argv.includes("models")) {
-  process.stdout.write("gemini-3.7-flash\\tGemini 3.7 Flash\\n");
-  process.exit(0);
+  return { home, sourceRef, file, options, openSession };
 }
-for (const line of lines) {
-  process.stdout.write(line + "\\n");
-}
-setTimeout(() => { process.exit(0); }, 50);
-`;
-  const jsPath = path.join(directory, "agy.cjs");
-  await writeFile(jsPath, scriptContent);
-  if (process.platform === "win32") {
-    const command = path.join(directory, "agy.cmd");
-    await writeFile(command, `@node "${jsPath}" %*\r\n`);
-    return { command, cwd, cleanup };
-  }
-  const command = path.join(directory, "agy");
-  await writeFile(command, `#!/usr/bin/env node\n${scriptContent}`);
-  await chmod(command, 0o755);
-  return { command, cwd, cleanup };
-}
-
-async function fakeMultiTurnAgy(turnStreamLines: readonly (readonly string[])[]): Promise<{
-  command: string;
-  cwd: string;
-  cleanup(): Promise<void>;
-}> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-test-"));
-  const cwd = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-cwd-"));
-  const runsDir = path.join(directory, "runs");
-  const cleanup = async (): Promise<void> => {
-    for (const target of [directory, cwd]) {
-      await rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
-  };
-  const scriptContent = `
-const fs = require("node:fs");
-const path = require("node:path");
-
-if (process.argv.includes("models") || process.argv.some((arg) => arg.includes("/usage"))) {
-  if (process.argv.includes("models")) {
-    process.stdout.write("gemini-3.7-flash\\tGemini 3.7 Flash\\n");
-  }
-  process.exit(0);
-}
-
-const runsDir = ${JSON.stringify(runsDir)};
-fs.mkdirSync(runsDir, { recursive: true });
-const count = fs.readdirSync(runsDir).length;
-fs.writeFileSync(path.join(runsDir, "run-" + count + ".txt"), JSON.stringify(process.argv) + "\\n");
-
-const turnStreamLines = ${JSON.stringify(turnStreamLines)};
-const lines = turnStreamLines[Math.min(count, turnStreamLines.length - 1)] || [];
-for (const line of lines) {
-  process.stdout.write(line + "\\n");
-}
-setTimeout(() => { process.exit(0); }, 50);
-`;
-  const jsPath = path.join(directory, "agy.cjs");
-  await writeFile(jsPath, scriptContent);
-  if (process.platform === "win32") {
-    const command = path.join(directory, "agy.cmd");
-    await writeFile(command, `@node "${jsPath}" %*\r\n`);
-    return { command, cwd, cleanup };
-  }
-  const command = path.join(directory, "agy");
-  await writeFile(command, `#!/usr/bin/env node\n${scriptContent}`);
-  await chmod(command, 0o755);
-  return { command, cwd, cleanup };
-}
-
-describe("Antigravity Fork Session Branching", () => {
-  it("advertises history.fork capability as true", async () => {
-    const { command, cwd, cleanup } = await fakeStreamingAgy([]);
-    const adapter = new AntigravityAdapter({ command });
+describe("native SQLite Fork", () => {
+  it.each([
+    [0, false],
+    [1, false],
+    [2, false],
+    [0, true],
+  ] as const)(
+    "retains only the prefix through turn-%i and supports another cwd (live: %s)",
+    async (index, live) => {
+      const f = await fixture();
+      const halfWritten = path.join(
+        nativeBrainDirPath(f.sourceRef.nativeSessionId, f.home),
+        "partial.json",
+      );
+      if (live) {
+        const db = new DatabaseSync(f.file);
+        db.exec("PRAGMA journal_mode=WAL");
+        db.close();
+        await writeFile(halfWritten, '{"state":');
+      }
+      const before = await readFile(f.file);
+      const result = await forkAntigravitySession({
+        ...f.options,
+        ...(live ? { sourceSession: { isActive: true, activeForkTurnIndex: () => 2 } } : {}),
+        input: {
+          kind: "fork",
+          sourceRef: f.sourceRef,
+          checkpoint: { ...f.sourceRef, checkpointId: `turn-${index}` },
+          cwd: "/another/workspace",
+          environment: { CODEXHOST_THREAD_ID: "derived" },
+        },
+      });
+      expect(result.ok).toBe(true);
+      const opened = f.openSession.mock.calls[0]?.[0];
+      assert(opened);
+      const id = opened.nativeRef.nativeSessionId;
+      expect(id).not.toBe(f.sourceRef.nativeSessionId);
+      expect(opened).toMatchObject({
+        kind: "resume",
+        cwd: "/another/workspace",
+        environment: { CODEXHOST_THREAD_ID: "derived" },
+        nativeRef: { locator: { executionPolicy: "unattended-full-access" } },
+      });
+      const derivedFile = nativeConversationDbPath(id, f.home);
+      expect(await readNativeTurnCount(derivedFile)).toBe(index + 1);
+      const derived = new DatabaseSync(derivedFile, { readOnly: true });
+      try {
+        for (const [table, rows] of Object.entries(metadataRows)) {
+          expect
+            .soft(derived.prepare(`SELECT idx, data FROM ${table} ORDER BY idx`).all(), table)
+            .toEqual(
+              rows.slice(0, index + 1).map((data, idx) => ({ idx, data: new Uint8Array(data) })),
+            );
+        }
+      } finally {
+        derived.close();
+      }
+      expect(await readFile(f.file)).toEqual(before);
+      if (live) {
+        await expect(access(nativeBrainDirPath(id, f.home))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        expect(await readFile(halfWritten, "utf8")).toBe('{"state":');
+      } else {
+        expect(
+          await readFile(path.join(nativeBrainDirPath(id, f.home), "artifact.md"), "utf8"),
+        ).toBe("artifact");
+        expect(await readdir(nativeBrainDirPath(id, f.home))).toEqual(["artifact.md"]);
+      }
+    },
+  );
+  it("forks on either side of a wake and rolls it back without losing the preceding user Turn", async () => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.file);
     try {
-      const opened = await adapter.open({ kind: "create", cwd });
-      expect(opened.ok).toBe(true);
-      if (!opened.ok) return;
-
-      expect(opened.value.capabilities.history.fork).toBe(true);
-      expect(opened.value.capabilities.history.forkAcrossCwd).toBe(true);
-      await opened.value.close();
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+      );
+      userStep(db, 0, "hello", "prompt");
+      planModeSwitch(db, 1, "prompt", "execute");
+      answerStep(db, 4, "hello there", "execute");
+      systemStep(db, 5, "wake", "task_notification");
+      answerStep(db, 6, "wake answer", "wake");
     } finally {
-      await adapter.close();
-      await cleanup();
+      db.close();
     }
+    const prefix = (id: string) => readNativeHistory(id, f.home).then(({ events }) => events);
+    const source = await prefix(f.sourceRef.nativeSessionId);
+    const userPrefix = source.slice(
+      0,
+      source.findIndex((event) => event.type === "history.autonomous"),
+    );
+    for (const checkpointId of ["turn-0", "wake-5"]) {
+      const result = await forkAntigravitySession({
+        ...f.options,
+        input: {
+          kind: "fork",
+          cwd: f.home,
+          sourceRef: f.sourceRef,
+          checkpoint: { ...f.sourceRef, checkpointId },
+        },
+      });
+      assert(result.ok && result.value.initialState.nativeRef);
+      const forked = await prefix(result.value.initialState.nativeRef.nativeSessionId);
+      expect(forked).toEqual(checkpointId === "turn-0" ? userPrefix : source);
+      expect(forked).toContainEqual({ type: "agent.text", text: "hello there" });
+    }
+    expect(
+      await forkAntigravitySession({
+        ...f.options,
+        input: {
+          kind: "fork",
+          cwd: f.home,
+          sourceRef: f.sourceRef,
+          checkpoint: { ...f.sourceRef, checkpointId: "wake-3" },
+        },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    const rolledBack = await rollbackAntigravityLastTurn({
+      ...f.options,
+      input: { kind: "rollbackLastTurn", cwd: f.home, sourceRef: f.sourceRef },
+    });
+    assert(rolledBack.ok && rolledBack.value.initialState.nativeRef);
+    expect(await prefix(rolledBack.value.initialState.nativeRef.nativeSessionId)).toEqual(
+      userPrefix,
+    );
+    expect(await prefix(f.sourceRef.nativeSessionId)).toEqual(source);
   });
 
-  it("forks active session at checkpoint and creates isolated derived session", async () => {
-    const turns = [
+  it("preserves in-prompt wake continuations on Fork and removes them cleanly on Rollback", async () => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "run background", "p1");
+      stamp(0, 1_000_050);
+      answerStep(db, 1, "WAITING_IN_BG", "p1");
+      stamp(1, 1_005_000);
+      systemStep(db, 2, "in-prompt-wake", "task_notification");
+      stamp(2, 1_015_000);
+      answerStep(db, 3, "WAKE_RESULT: AGY_WAKE_DONE", "in-prompt-wake");
+      stamp(3, 1_015_100);
+      userStep(db, 4, "follow up", "p2");
+      stamp(4, 2_000_050);
+      answerStep(db, 5, "done", "p2");
+      stamp(5, 2_001_000);
+    } finally {
+      db.close();
+    }
+    const turn0Window = { submittedAtMs: 1_000_000, returnedAtMs: 1_016_000 };
+    const turn1Window = { submittedAtMs: 2_000_000, returnedAtMs: 2_002_000 };
+    await savePromptWindows(
+      f.sourceRef.nativeSessionId,
+      [turn0Window, turn1Window],
+      f.options.adapterEnvironment,
+    );
+
+    const forked = await forkAntigravitySession({
+      ...f.options,
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "turn-0" },
+      },
+    });
+    assert(forked.ok && forked.value.initialState.nativeRef);
+    const forkedId = forked.value.initialState.nativeRef.nativeSessionId;
+    const forkedWindows = await readPromptWindows(forkedId, f.options.adapterEnvironment);
+    expect(forkedWindows).toEqual([turn0Window]);
+    const forkedHistory = await readNativeHistory(forkedId, f.home, {
+      promptWindows: forkedWindows,
+    });
+    expect(forkedHistory.events).toEqual([
+      { type: "user.text", text: "run background", nativeTurnIndex: 0 },
+      { type: "agent.text", text: "WAITING_IN_BG" },
+      boundary,
+      { type: "agent.text", text: "WAKE_RESULT: AGY_WAKE_DONE" },
+      boundary,
+    ]);
+
+    // Rolling back the single Turn (containing an in-prompt wake) removes all its steps cleanly.
+    const rolledBack = await rollbackAntigravityLastTurn({
+      ...f.options,
+      input: {
+        kind: "rollbackLastTurn",
+        cwd: f.home,
+        sourceRef: forked.value.initialState.nativeRef,
+      },
+    });
+    assert(rolledBack.ok && rolledBack.value.initialState.nativeRef);
+    const rolledBackId = rolledBack.value.initialState.nativeRef.nativeSessionId;
+    expect(await readNativeTurnCount(nativeConversationDbPath(rolledBackId, f.home))).toBe(0);
+    expect(await readPromptWindows(rolledBackId, f.options.adapterEnvironment)).toEqual([]);
+
+    // Failed derivation must clean up derived prompt-windows metadata without touching source.
+    const failed = await forkAntigravitySession({
+      ...f.options,
+      openSession: vi.fn(async () => ({
+        ok: false as const,
+        error: { code: "authenticationRequired" as const, message: "Login", retryable: false },
+      })),
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "turn-0" },
+      },
+    });
+    expect(failed.ok).toBe(false);
+    expect((await readdir(promptWindowsDirectory(f.options.adapterEnvironment))).sort()).toEqual(
+      [`${f.sourceRef.nativeSessionId}.jsonl`, `${forkedId}.jsonl`].sort(),
+    );
+
+    // Auxiliary prompt-window storage failures must degrade instead of blocking Fork, Rollback,
+    // or derived-file cleanup when openSession fails.
+    const blockedEnv = {
+      ...f.options.adapterEnvironment,
+      CODEXHOST_DATA_DIR: path.join(f.home, "blocked-data"),
+    };
+    await mkdir(blockedEnv.CODEXHOST_DATA_DIR, { recursive: true });
+    await writeFile(promptWindowsDirectory(blockedEnv), "not-a-directory");
+    const degradedFork = await forkAntigravitySession({
+      ...f.options,
+      adapterEnvironment: blockedEnv,
+      sourcePromptWindows: [turn0Window],
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "turn-0" },
+      },
+    });
+    assert(degradedFork.ok && degradedFork.value.initialState.nativeRef);
+    const degradedForkId = degradedFork.value.initialState.nativeRef.nativeSessionId;
+
+    const degradedRollback = await rollbackAntigravityLastTurn({
+      ...f.options,
+      adapterEnvironment: blockedEnv,
+      sourcePromptWindows: [turn0Window],
+      input: {
+        kind: "rollbackLastTurn",
+        cwd: f.home,
+        sourceRef: degradedFork.value.initialState.nativeRef,
+      },
+    });
+    assert(degradedRollback.ok && degradedRollback.value.initialState.nativeRef);
+    const degradedRollbackId = degradedRollback.value.initialState.nativeRef.nativeSessionId;
+    expect(await readNativeTurnCount(nativeConversationDbPath(degradedRollbackId, f.home))).toBe(0);
+
+    const blockedOpenFail = await forkAntigravitySession({
+      ...f.options,
+      adapterEnvironment: blockedEnv,
+      sourcePromptWindows: [turn0Window],
+      openSession: vi.fn(async () => ({
+        ok: false as const,
+        error: { code: "authenticationRequired" as const, message: "Login", retryable: false },
+      })),
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "turn-0" },
+      },
+    });
+    expect(blockedOpenFail).toEqual({
+      ok: false,
+      error: { code: "authenticationRequired", message: "Login", retryable: false },
+    });
+    expect(
+      (await readdir(path.dirname(f.file))).filter((name) => name.endsWith(".db")).sort(),
+    ).toEqual(
       [
-        JSON.stringify({
-          event: "init",
-          init: { permission_mode: "configured" },
-          conversation_id: "conv-parent-1",
-        }),
-        JSON.stringify({
-          event: "result",
-          result: {
-            conversation_id: "conv-parent-1",
-            status: "SUCCESS",
-            num_turns: 1,
-            response: "Turn 1 answer",
-          },
-        }),
-      ],
-      [
-        JSON.stringify({
-          event: "init",
-          init: { permission_mode: "configured" },
-          conversation_id: "conv-parent-1",
-        }),
-        JSON.stringify({
-          event: "result",
-          result: {
-            conversation_id: "conv-parent-1",
-            status: "SUCCESS",
-            num_turns: 2,
-            response: "Turn 2 answer",
-          },
-        }),
-      ],
-      [
-        JSON.stringify({
-          event: "init",
-          init: { permission_mode: "configured" },
-          conversation_id: "conv-forked",
-        }),
-        JSON.stringify({
-          event: "result",
-          result: {
-            conversation_id: "conv-forked",
-            status: "SUCCESS",
-            num_turns: 2,
-            response: "Turn in forked branch",
-          },
-        }),
-      ],
+        `${f.sourceRef.nativeSessionId}.db`,
+        `${forkedId}.db`,
+        `${rolledBackId}.db`,
+        `${degradedForkId}.db`,
+        `${degradedRollbackId}.db`,
+      ].sort(),
+    );
+  });
+
+  it("rejects an interleaved native cutoff instead of dropping a retained wake continuation", async () => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "first", "p0");
+      answerStep(db, 1, "first reply", "p0");
+      userStep(db, 2, "second", "p1");
+      systemStep(db, 3, "idle", "task_notification");
+      answerStep(db, 4, "IDLE_REPLY", "idle");
+      systemStep(db, 5, "in-prompt", "task_notification");
+      answerStep(db, 6, "WAKE_RESULT", "in-prompt");
+      stamp(3, 900);
+      stamp(5, 1_200);
+    } finally {
+      db.close();
+    }
+    const promptWindows = [
+      { submittedAtMs: 100, returnedAtMs: 500 },
+      { submittedAtMs: 1_000, returnedAtMs: 2_000 },
     ];
+    await savePromptWindows(
+      f.sourceRef.nativeSessionId,
+      promptWindows,
+      f.options.adapterEnvironment,
+    );
+    const before = await readFile(f.file);
 
-    const { command, cwd, cleanup } = await fakeMultiTurnAgy(turns);
-    const dataDir = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-data-"));
-    const adapter = new AntigravityAdapter({
-      command,
-      environment: { ...process.env, CODEXHOST_DATA_DIR: dataDir },
+    const input = {
+      kind: "fork" as const,
+      cwd: f.home,
+      sourceRef: f.sourceRef,
+      checkpoint: { ...f.sourceRef, checkpointId: "turn-1" },
+    };
+    expect.soft(await forkAntigravitySession({ ...f.options, input })).toMatchObject({
+      ok: false,
+      error: { code: "checkpointNotFound" },
     });
+    expect
+      .soft(
+        await rollbackAntigravityLastTurn({
+          ...f.options,
+          input: { kind: "rollbackLastTurn", cwd: f.home, sourceRef: f.sourceRef },
+        }),
+      )
+      .toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect(f.openSession).not.toHaveBeenCalled();
+    expect(await readdir(path.dirname(f.file))).toEqual([path.basename(f.file)]);
+    expect(await readFile(f.file)).toEqual(before);
 
-    try {
-      // 1. Open parent session and execute two turns
-      const openedParent = await adapter.open({
-        kind: "create",
-        cwd,
-        environment: { CODEXHOST_DATA_DIR: dataDir, CODEXHOST_THREAD_ID: "thread-parent" },
-      });
-      expect(openedParent.ok).toBe(true);
-      if (!openedParent.ok) return;
-      const parentSession = openedParent.value;
+    const forked = await forkAntigravitySession({
+      ...f.options,
+      input: { ...input, checkpoint: { ...f.sourceRef, checkpointId: "wake-3" } },
+    });
+    assert(forked.ok && forked.value.initialState.nativeRef);
+    const forkedId = forked.value.initialState.nativeRef.nativeSessionId;
+    const inheritedWindows = await readPromptWindows(forkedId, f.options.adapterEnvironment);
+    const history = await readNativeHistory(forkedId, f.home, { promptWindows: inheritedWindows });
+    expect(history.events).toEqual([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "agent.text", text: "first reply" },
+      boundary,
+      { type: "user.text", text: "second", nativeTurnIndex: 1 },
+      { type: "agent.text", text: "WAKE_RESULT" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 3, createdAtMs: 900 },
+      { type: "agent.text", text: "IDLE_REPLY" },
+      boundary,
+    ]);
+  });
 
-      const iterator = parentSession.outputs[Symbol.asyncIterator]();
-      async function drainTurn(): Promise<HostEvent[]> {
-        const events: HostEvent[] = [];
-        while (true) {
-          const res = await iterator.next();
-          if (res.done || res.value.kind !== "event") break;
-          events.push(res.value.event);
-          if (res.value.event.type === "turn.completed") break;
-        }
-        return events;
-      }
-
-      // Turn 1
-      const drain1 = drainTurn();
-      const turn1Result = await parentSession.execute({
-        type: "turn.start",
-        turnId: hostTurnIdSchema.parse("turn-p-1"),
-        input: [{ type: "text", text: "question 1" }],
-      });
-      expect(turn1Result.ok).toBe(true);
-      const events1 = await drain1;
-      const completed1 = events1.find((e) => e.type === "turn.completed");
-      expect(completed1).toBeDefined();
-
-      // Turn 2
-      const drain2 = drainTurn();
-      const turn2Result = await parentSession.execute({
-        type: "turn.start",
-        turnId: hostTurnIdSchema.parse("turn-p-2"),
-        input: [{ type: "text", text: "question 2" }],
-      });
-      expect(turn2Result.ok).toBe(true);
-      const events2 = await drain2;
-      const completed2 = events2.find((e) => e.type === "turn.completed");
-      expect(completed2).toBeDefined();
-
-      // Verify parent snapshot has 2 turns and checkpoint on turn 1
-      const parentSnapshot = await parentSession.readSnapshot();
-      expect(parentSnapshot.ok).toBe(true);
-      if (!parentSnapshot.ok) return;
-      expect(parentSnapshot.value.turns).toHaveLength(2);
-
-      const turn1Checkpoint = parentSnapshot.value.turns[0]?.checkpoint;
-      expect(turn1Checkpoint).toBeDefined();
-      if (!turn1Checkpoint) return;
-      expect(turn1Checkpoint.checkpointId).toBe("turn:1");
-
-      const parentRef = parentSnapshot.value.state?.nativeRef;
-      expect(parentRef).toBeDefined();
-      if (!parentRef) return;
-
-      // 2. Fork parent session at checkpoint turn:1
-      const forkedResult = await adapter.open({
-        kind: "fork",
-        cwd,
-        sourceRef: parentRef,
-        checkpoint: turn1Checkpoint,
-        environment: { CODEXHOST_DATA_DIR: dataDir, CODEXHOST_THREAD_ID: "thread-child" },
-      });
-
-      expect(forkedResult.ok).toBe(true);
-      if (!forkedResult.ok) return;
-      const forkedSession = forkedResult.value;
-
-      // Verify forked session has distinct native identity
-      const forkedRef = forkedSession.initialState.nativeRef;
-      expect(forkedRef).toBeDefined();
-      expect(forkedRef?.nativeSessionId).not.toBe(parentRef.nativeSessionId);
-
-      // Verify forked snapshot retains only turns up to checkpoint (1 turn)
-      const forkedSnapshot = await forkedSession.readSnapshot();
-      expect(forkedSnapshot.ok).toBe(true);
-      if (!forkedSnapshot.ok) return;
-      expect(forkedSnapshot.value.turns).toHaveLength(1);
-      expect(forkedSnapshot.value.turns[0]?.input).toEqual([{ type: "text", text: "question 1" }]);
-      expect(forkedSnapshot.value.turns[0]?.nativeTurnRef.nativeSessionId).toBe(
-        forkedRef?.nativeSessionId,
+  it("rejects Fork when an independent wake splits an in-prompt wake system step from its retained tool and answer", async () => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
       );
-
-      // Parent session turns remain unaffected (2 turns)
-      const parentSnapshotAfter = await parentSession.readSnapshot();
-      expect(parentSnapshotAfter.ok).toBe(true);
-      if (parentSnapshotAfter.ok) {
-        expect(parentSnapshotAfter.value.turns).toHaveLength(2);
-      }
-
-      await forkedSession.close();
-      await parentSession.close();
-    } finally {
-      await adapter.close();
-      await cleanup();
-      await rm(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  it("forks from sidecar history on disk when session is not in memory", async () => {
-    const { command, cwd, cleanup } = await fakeStreamingAgy([]);
-    const dataDir = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-disk-"));
-    const env = { CODEXHOST_DATA_DIR: dataDir, CODEXHOST_THREAD_ID: "thread-disk-src" };
-
+    };
+    const call = Buffer.concat([
+      textField(1, "c1"),
+      textField(2, "view_file"),
+      textField(3, JSON.stringify({ path: "notes.md" })),
+    ]);
     try {
-      // Create and persist source history sidecar on disk
-      const model = harnessModelRefSchema.parse({ id: "gemini-3.7-flash" });
-      const thinking = harnessThinkingOptionIdSchema.parse("high");
-      const history = await AntigravityHistory.open({
-        environment: env,
-        nativeSessionId: "conv-disk-source",
-      });
-      history.setSelection(model, thinking);
-
-      history.append({
-        nativeTurnRef: {
-          harnessId: antigravityHarnessId,
-          nativeSessionId: "conv-disk-source",
-          nativeTurnKey: "turn:1",
-          formatVersion: 1,
-        },
-        checkpoint: {
-          harnessId: antigravityHarnessId,
-          nativeSessionId: "conv-disk-source",
-          checkpointId: "turn:1",
-          formatVersion: 1,
-        },
-        turnInput: [{ type: "text", text: "step 1" }],
-        items: [],
-        outcome: { status: "succeeded" },
-        model,
-      });
-      history.append({
-        nativeTurnRef: {
-          harnessId: antigravityHarnessId,
-          nativeSessionId: "conv-disk-source",
-          nativeTurnKey: "turn:2",
-          formatVersion: 1,
-        },
-        checkpoint: {
-          harnessId: antigravityHarnessId,
-          nativeSessionId: "conv-disk-source",
-          checkpointId: "turn:2",
-          formatVersion: 1,
-        },
-        turnInput: [{ type: "text", text: "step 2" }],
-        items: [],
-        outcome: { status: "succeeded" },
-        model,
-      });
-      await history.flush();
-
-      // Fork using AntigravityAdapter without source session in memory
-      const adapter = new AntigravityAdapter({ command });
-      const forked = await adapter.open({
-        kind: "fork",
-        cwd,
-        sourceRef: {
-          harnessId: antigravityHarnessId,
-          nativeSessionId: "conv-disk-source",
-          formatVersion: 1,
-        },
-        checkpoint: {
-          harnessId: antigravityHarnessId,
-          nativeSessionId: "conv-disk-source",
-          checkpointId: "turn:1",
-          formatVersion: 1,
-        },
-        environment: { CODEXHOST_DATA_DIR: dataDir, CODEXHOST_THREAD_ID: "thread-disk-dst" },
-      });
-
-      expect(forked.ok).toBe(true);
-      if (forked.ok) {
-        const snap = await forked.value.readSnapshot();
-        expect(snap.ok).toBe(true);
-        if (snap.ok) {
-          expect(snap.value.turns).toHaveLength(1);
-          expect(snap.value.turns[0]?.input).toEqual([{ type: "text", text: "step 1" }]);
-        }
-        await forked.value.close();
-      }
-      await adapter.close();
-    } finally {
-      await cleanup();
-      await rm(dataDir, { recursive: true, force: true });
-    }
-  });
-
-  it("copies native conversation sqlite db file if present", async () => {
-    const fakeHome = await mkdtemp(path.join(os.tmpdir(), "codexhost-fakehome-"));
-    try {
-      const sourceDb = nativeConversationDbPath("source-conv-id", fakeHome);
-      await (await import("node:fs/promises")).mkdir(path.dirname(sourceDb), { recursive: true });
-      await writeFile(sourceDb, "SQLite format 3\0test-data");
-
-      const copied = await copyNativeConversationDbIfExists(
-        "source-conv-id",
-        "derived-conv-id",
-        fakeHome,
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
       );
-      expect(copied).toBe(true);
-
-      const derivedDb = nativeConversationDbPath("derived-conv-id", fakeHome);
-      const content = await import("node:fs/promises").then((fs) => fs.readFile(derivedDb, "utf8"));
-      expect(content).toBe("SQLite format 3\0test-data");
+      userStep(db, 0, "first", "p0");
+      systemStep(db, 1, "wake-a", "task_notification");
+      answerStep(db, 2, "WAKE_A", "wake-a");
+      systemStep(db, 3, "in-prompt", "task_notification");
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 15, 3, ?)",
+      ).run(Buffer.concat([runField("in-prompt"), bytes(20, bytes(7, call))]));
+      systemStep(db, 5, "wake-b", "task_notification");
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (6, 132, 3, ?)",
+      ).run(
+        Buffer.concat([
+          bytes(5, Buffer.concat([bytes(4, textField(1, "c1")), textField(12, "in-prompt")])),
+          bytes(140, bytes(2, textField(1, "tool output"))),
+        ]),
+      );
+      answerStep(db, 7, "IN_PROMPT_ANSWER", "in-prompt");
+      answerStep(db, 8, "WAKE_B", "wake-b");
+      stamp(1, 500);
+      stamp(3, 1_200);
+      stamp(5, 2_500);
     } finally {
-      await rm(fakeHome, { recursive: true, force: true });
+      db.close();
     }
+    await savePromptWindows(
+      f.sourceRef.nativeSessionId,
+      [{ submittedAtMs: 1_000, returnedAtMs: 2_000 }],
+      f.options.adapterEnvironment,
+    );
+    const before = await readFile(f.file);
+
+    const rejected = await forkAntigravitySession({
+      ...f.options,
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "wake-1" },
+      },
+    });
+    expect(rejected).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect(f.openSession).not.toHaveBeenCalled();
+    expect(await readdir(path.dirname(f.file))).toEqual([path.basename(f.file)]);
+    expect(await readFile(f.file)).toEqual(before);
+
+    const forked = await forkAntigravitySession({
+      ...f.options,
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "wake-5" },
+      },
+    });
+    assert(forked.ok && forked.value.initialState.nativeRef);
+    const forkedId = forked.value.initialState.nativeRef.nativeSessionId;
+    const inheritedWindows = await readPromptWindows(forkedId, f.options.adapterEnvironment);
+    const history = await readNativeHistory(forkedId, f.home, { promptWindows: inheritedWindows });
+    expect(history.events).toMatchObject([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "tool.call", toolCallId: "c1", name: "view_file" },
+      { type: "tool.update", toolCallId: "c1", status: "completed", rawOutput: "tool output" },
+      { type: "agent.text", text: "IN_PROMPT_ANSWER" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 1, createdAtMs: 500 },
+      { type: "agent.text", text: "WAKE_A" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 5, createdAtMs: 2_500 },
+      { type: "agent.text", text: "WAKE_B" },
+      boundary,
+    ]);
   });
 
-  describe("Boundary & Error Cases", () => {
-    it("rejects fork when checkpoint does not match source session", async () => {
-      const { command, cwd, cleanup } = await fakeStreamingAgy([]);
-      const adapter = new AntigravityAdapter({ command });
-      try {
-        const result = await adapter.open({
-          kind: "fork",
-          cwd,
-          sourceRef: {
-            harnessId: antigravityHarnessId,
-            nativeSessionId: "conv-a",
-            formatVersion: 1,
-          },
-          checkpoint: {
-            harnessId: antigravityHarnessId,
-            nativeSessionId: "conv-b", // Mismatched nativeSessionId
-            checkpointId: "turn:1",
-            formatVersion: 1,
-          },
-        });
+  it("rejects Fork to turn-0 and Rollback when an independent wake splits an in-prompt wake without a prior wake", async () => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "first", "p0");
+      systemStep(db, 1, "in-prompt", "task_notification");
+      systemStep(db, 2, "wake-b", "task_notification");
+      answerStep(db, 3, "IN_PROMPT_ANSWER", "in-prompt");
+      answerStep(db, 4, "WAKE_B", "wake-b");
+      stamp(1, 1_200);
+      stamp(2, 2_500);
+    } finally {
+      db.close();
+    }
+    await savePromptWindows(
+      f.sourceRef.nativeSessionId,
+      [{ submittedAtMs: 1_000, returnedAtMs: 2_000 }],
+      f.options.adapterEnvironment,
+    );
+    const before = await readFile(f.file);
 
-        expect(result.ok).toBe(false);
-        if (!result.ok) {
-          expect(result.error.code).toBe("checkpointNotFound");
-        }
-      } finally {
-        await adapter.close();
-        await cleanup();
-      }
+    expect
+      .soft(
+        await forkAntigravitySession({
+          ...f.options,
+          input: {
+            kind: "fork",
+            cwd: f.home,
+            sourceRef: f.sourceRef,
+            checkpoint: { ...f.sourceRef, checkpointId: "turn-0" },
+          },
+        }),
+      )
+      .toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect
+      .soft(
+        await rollbackAntigravityLastTurn({
+          ...f.options,
+          input: { kind: "rollbackLastTurn", cwd: f.home, sourceRef: f.sourceRef },
+        }),
+      )
+      .toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect(f.openSession).not.toHaveBeenCalled();
+    expect(await readdir(path.dirname(f.file))).toEqual([path.basename(f.file)]);
+    expect(await readFile(f.file)).toEqual(before);
+
+    const forked = await forkAntigravitySession({
+      ...f.options,
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "wake-2" },
+      },
     });
+    assert(forked.ok && forked.value.initialState.nativeRef);
+    const forkedId = forked.value.initialState.nativeRef.nativeSessionId;
+    const inheritedWindows = await readPromptWindows(forkedId, f.options.adapterEnvironment);
+    const history = await readNativeHistory(forkedId, f.home, { promptWindows: inheritedWindows });
+    expect(history.events).toEqual([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "agent.text", text: "IN_PROMPT_ANSWER" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 2, createdAtMs: 2_500 },
+      { type: "agent.text", text: "WAKE_B" },
+      boundary,
+    ]);
+  });
 
-    it("rejects fork when checkpoint is not found in history turns", async () => {
-      const { command, cwd, cleanup } = await fakeStreamingAgy([]);
-      const dataDir = await mkdtemp(path.join(os.tmpdir(), "codexhost-agy-fork-err-"));
-      const env = { CODEXHOST_DATA_DIR: dataDir, CODEXHOST_THREAD_ID: "thread-err" };
+  it("keeps in-prompt tool and answer steps in the user Turn and rejects unsafe cuts when an independent wake settles in between", async () => {
+    const f = await fixture();
+    const db = new DatabaseSync(f.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "first", "p0");
+      systemStep(db, 1, "in-prompt", "task_notification");
+      systemStep(db, 2, "wake-b", "task_notification");
+      answerStep(db, 3, "WAKE_B", "wake-b");
+      const call = Buffer.concat([
+        textField(1, "c-interleaved"),
+        textField(2, "view_file"),
+        textField(3, JSON.stringify({ path: "notes.md" })),
+      ]);
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 15, 3, ?)",
+      ).run(Buffer.concat([runField("in-prompt"), bytes(20, bytes(7, call))]));
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 132, 3, ?)",
+      ).run(
+        Buffer.concat([
+          bytes(
+            5,
+            Buffer.concat([bytes(4, textField(1, "c-interleaved")), textField(12, "in-prompt")]),
+          ),
+          bytes(140, bytes(2, textField(1, "tool output"))),
+        ]),
+      );
+      answerStep(db, 6, "IN_PROMPT_LATE_ANSWER", "in-prompt");
+      stamp(1, 1_200);
+      stamp(2, 2_500);
+    } finally {
+      db.close();
+    }
+    await savePromptWindows(
+      f.sourceRef.nativeSessionId,
+      [{ submittedAtMs: 1_000, returnedAtMs: 2_000 }],
+      f.options.adapterEnvironment,
+    );
+    const before = await readFile(f.file);
 
-      try {
-        const history = await AntigravityHistory.open({
-          environment: env,
-          nativeSessionId: "conv-err",
-        });
-        history.append({
-          nativeTurnRef: {
-            harnessId: antigravityHarnessId,
-            nativeSessionId: "conv-err",
-            nativeTurnKey: "turn:1",
-            formatVersion: 1,
+    expect
+      .soft(
+        await forkAntigravitySession({
+          ...f.options,
+          input: {
+            kind: "fork",
+            cwd: f.home,
+            sourceRef: f.sourceRef,
+            checkpoint: { ...f.sourceRef, checkpointId: "turn-0" },
           },
-          checkpoint: {
-            harnessId: antigravityHarnessId,
-            nativeSessionId: "conv-err",
-            checkpointId: "turn:1",
-            formatVersion: 1,
-          },
-          turnInput: [{ type: "text", text: "turn 1" }],
-          items: [],
-          outcome: { status: "succeeded" },
-        });
-        await history.flush();
+        }),
+      )
+      .toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect
+      .soft(
+        await rollbackAntigravityLastTurn({
+          ...f.options,
+          input: { kind: "rollbackLastTurn", cwd: f.home, sourceRef: f.sourceRef },
+        }),
+      )
+      .toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect(f.openSession).not.toHaveBeenCalled();
+    expect(await readFile(f.file)).toEqual(before);
 
-        const adapter = new AntigravityAdapter({ command });
-        const result = await adapter.open({
-          kind: "fork",
-          cwd,
-          sourceRef: {
-            harnessId: antigravityHarnessId,
-            nativeSessionId: "conv-err",
-            formatVersion: 1,
-          },
-          checkpoint: {
-            harnessId: antigravityHarnessId,
-            nativeSessionId: "conv-err",
-            checkpointId: "turn:99", // Non-existent checkpoint ID
-            formatVersion: 1,
-          },
-          environment: env,
-        });
-
-        expect(result.ok).toBe(false);
-        if (!result.ok) {
-          expect(result.error.code).toBe("checkpointNotFound");
-        }
-        await adapter.close();
-      } finally {
-        await cleanup();
-        await rm(dataDir, { recursive: true, force: true });
-      }
+    const forked = await forkAntigravitySession({
+      ...f.options,
+      input: {
+        kind: "fork",
+        cwd: f.home,
+        sourceRef: f.sourceRef,
+        checkpoint: { ...f.sourceRef, checkpointId: "wake-2" },
+      },
     });
+    assert(forked.ok && forked.value.initialState.nativeRef);
+    const forkedId = forked.value.initialState.nativeRef.nativeSessionId;
+    const inheritedWindows = await readPromptWindows(forkedId, f.options.adapterEnvironment);
+    const history = await readNativeHistory(forkedId, f.home, { promptWindows: inheritedWindows });
+    expect(history.events).toMatchObject([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "tool.call", toolCallId: "c-interleaved", name: "view_file" },
+      {
+        type: "tool.update",
+        toolCallId: "c-interleaved",
+        status: "completed",
+        rawOutput: "tool output",
+      },
+      { type: "agent.text", text: "IN_PROMPT_LATE_ANSWER" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 2, createdAtMs: 2_500 },
+      { type: "agent.text", text: "WAKE_B" },
+      boundary,
+    ]);
+  });
 
-    it("rejects fork for foreign harnessId", async () => {
-      const { command, cwd, cleanup } = await fakeStreamingAgy([]);
-      const adapter = new AntigravityAdapter({ command });
-      try {
-        const result = await adapter.open({
-          kind: "fork",
-          cwd,
-          sourceRef: nativeSessionRefSchema.parse({
-            harnessId: "claude-code" as "antigravity",
-            nativeSessionId: "conv-foreign",
-            formatVersion: 1,
-          }),
-          checkpoint: nativeCheckpointRefSchema.parse({
-            harnessId: "claude-code" as "antigravity",
-            nativeSessionId: "conv-foreign",
-            checkpointId: "turn:1",
-            formatVersion: 1,
-          }),
-        });
-
-        expect(result.ok).toBe(false);
-        if (!result.ok) {
-          expect(result.error.code).toBe("invalidRequest");
-        }
-      } finally {
-        await adapter.close();
-        await cleanup();
-      }
+  it("attributes id-only in-prompt tool results across intervening wakes and rejects unsafe cuts", async () => {
+    const r1 = await fixture();
+    const db = new DatabaseSync(r1.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "first", "p0");
+      systemStep(db, 1, "in-prompt", "task_notification");
+      const call = Buffer.concat([textField(1, "read"), textField(2, "view_file")]);
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 15, 3, ?)",
+      ).run(Buffer.concat([runField("in-prompt"), bytes(20, bytes(7, call))]));
+      systemStep(db, 3, "idle", "task_notification");
+      answerStep(db, 4, "IDLE", "idle");
+      // Id-only GENERIC_TOOL without execution_id (field 12 omitted).
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 132, 3, ?)",
+      ).run(
+        Buffer.concat([
+          bytes(5, bytes(4, textField(1, "read"))),
+          bytes(140, bytes(2, textField(1, "IMPORTANT_RESULT"))),
+        ]),
+      );
+      stamp(1, 1_200);
+      stamp(3, 900);
+    } finally {
+      db.close();
+    }
+    const windows = [{ submittedAtMs: 1_000, returnedAtMs: 2_000 }];
+    await savePromptWindows(r1.sourceRef.nativeSessionId, windows, r1.options.adapterEnvironment);
+    const history = await readNativeHistory(r1.sourceRef.nativeSessionId, r1.home, {
+      promptWindows: windows,
     });
+    expect(history.events).toMatchObject([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "tool.call", toolCallId: "read", name: "view_file" },
+      {
+        type: "tool.update",
+        toolCallId: "read",
+        status: "completed",
+        rawOutput: "IMPORTANT_RESULT",
+      },
+      { type: "history.autonomous", stepIndex: 3, createdAtMs: 900 },
+      { type: "agent.text", text: "IDLE" },
+      boundary,
+    ]);
+    expect(
+      await forkAntigravitySession({
+        ...r1.options,
+        input: {
+          kind: "fork",
+          cwd: r1.home,
+          sourceRef: r1.sourceRef,
+          checkpoint: { ...r1.sourceRef, checkpointId: "turn-0" },
+        },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+  });
+
+  it("attributes late foreground replies across intervening wakes and rejects unsafe cuts", async () => {
+    const r2 = await fixture();
+    const db = new DatabaseSync(r2.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "first", "p");
+      systemStep(db, 1, "in-prompt", "task_notification");
+      systemStep(db, 3, "idle", "task_notification");
+      answerStep(db, 4, "IDLE", "idle");
+      answerStep(db, 5, "FOREGROUND_RESULT", "p");
+      stamp(1, 1_200);
+      stamp(3, 900);
+    } finally {
+      db.close();
+    }
+    const windows = [{ submittedAtMs: 1_000, returnedAtMs: 2_000 }];
+    await savePromptWindows(r2.sourceRef.nativeSessionId, windows, r2.options.adapterEnvironment);
+    const history = await readNativeHistory(r2.sourceRef.nativeSessionId, r2.home, {
+      promptWindows: windows,
+    });
+    expect(history.events).toEqual([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "agent.text", text: "FOREGROUND_RESULT" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 3, createdAtMs: 900 },
+      { type: "agent.text", text: "IDLE" },
+      boundary,
+    ]);
+    expect(
+      await forkAntigravitySession({
+        ...r2.options,
+        input: {
+          kind: "fork",
+          cwd: r2.home,
+          sourceRef: r2.sourceRef,
+          checkpoint: { ...r2.sourceRef, checkpointId: "turn-0" },
+        },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+  });
+
+  it("attributes Plan handoffs across intervening wakes and rejects unsafe cuts", async () => {
+    const r3 = await fixture();
+    const db = new DatabaseSync(r3.file);
+    const stamp = (idx: number, ms: number) => {
+      db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+        bytes(1, nanoseconds(BigInt(ms) * 1_000_000n)),
+        idx,
+      );
+    };
+    try {
+      db.exec(
+        "PRAGMA user_version = 1; DROP TABLE steps; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, metadata BLOB)",
+      );
+      userStep(db, 0, "first", "p");
+      systemStep(db, 1, "w", "task_notification");
+      const exitCall = Buffer.concat([textField(1, "exit-call"), textField(2, "exit_plan_mode")]);
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 15, 3, ?)",
+      ).run(Buffer.concat([runField("w"), bytes(20, bytes(7, exitCall))]));
+      systemStep(db, 3, "idle-1", "task_notification");
+      answerStep(db, 4, "IDLE_1", "idle-1");
+      db.prepare(
+        "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 132, 3, ?)",
+      ).run(
+        Buffer.concat([
+          bytes(5, Buffer.concat([textField(12, "w"), bytes(4, exitCall)])),
+          bytes(140, Buffer.alloc(0)),
+        ]),
+      );
+      systemStep(db, 6, "idle-2", "task_notification");
+      answerStep(db, 7, "IDLE_2", "idle-2");
+      systemStep(db, 8, "w-plan", "plan_mode_handoff");
+      answerStep(db, 9, "USER_PLAN_RESULT", "w-plan");
+      stamp(1, 1_200);
+      stamp(3, 900);
+      stamp(6, 950);
+    } finally {
+      db.close();
+    }
+    const windows = [{ submittedAtMs: 1_000, returnedAtMs: 2_000 }];
+    await savePromptWindows(r3.sourceRef.nativeSessionId, windows, r3.options.adapterEnvironment);
+    const history = await readNativeHistory(r3.sourceRef.nativeSessionId, r3.home, {
+      promptWindows: windows,
+    });
+    expect(history.events).toMatchObject([
+      { type: "user.text", text: "first", nativeTurnIndex: 0 },
+      { type: "tool.call", toolCallId: "exit-call", name: "exit_plan_mode" },
+      { type: "tool.update", toolCallId: "exit-call", status: "completed" },
+      { type: "agent.text", text: "USER_PLAN_RESULT" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 3, createdAtMs: 900 },
+      { type: "agent.text", text: "IDLE_1" },
+      boundary,
+      { type: "history.autonomous", stepIndex: 6, createdAtMs: 950 },
+      { type: "agent.text", text: "IDLE_2" },
+      boundary,
+    ]);
+    // Forking to wake-3 (cutoff=6) would cut off USER_PLAN_RESULT (idx=9) and must be rejected.
+    expect(
+      await forkAntigravitySession({
+        ...r3.options,
+        input: {
+          kind: "fork",
+          cwd: r3.home,
+          sourceRef: r3.sourceRef,
+          checkpoint: { ...r3.sourceRef, checkpointId: "wake-3" },
+        },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    // Forking to wake-6 retains the entire prefix safely.
+    const safe = await forkAntigravitySession({
+      ...r3.options,
+      input: {
+        kind: "fork",
+        cwd: r3.home,
+        sourceRef: r3.sourceRef,
+        checkpoint: { ...r3.sourceRef, checkpointId: "wake-6" },
+      },
+    });
+    expect(safe.ok).toBe(true);
+  });
+
+  it("rejects another Harness, foreign checkpoint and active source", async () => {
+    const f = await fixture();
+    const input = {
+      kind: "fork" as const,
+      sourceRef: f.sourceRef,
+      checkpoint: { ...f.sourceRef, checkpointId: "turn-1" },
+      cwd: f.home,
+    };
+    expect(
+      await forkAntigravitySession({
+        ...f.options,
+        input: { ...input, sourceRef: { ...f.sourceRef, harnessId: harnessIdSchema.parse("pi") } },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+    expect(
+      await forkAntigravitySession({
+        ...f.options,
+        input: { ...input, checkpoint: { ...input.checkpoint, nativeSessionId: "other" } },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
+    expect(
+      await forkAntigravitySession({ ...f.options, input, sourceSession: { isActive: true } }),
+    ).toMatchObject({ ok: false, error: { code: "sessionBusy", retryable: true } });
+    expect(
+      await forkAntigravitySession({
+        ...f.options,
+        input,
+        sourceSession: { isActive: true, activeForkTurnIndex: () => 2 },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "sessionBusy", retryable: true, message: expect.stringContaining("WAL") },
+    });
+    expect(f.openSession).not.toHaveBeenCalled();
   });
 });

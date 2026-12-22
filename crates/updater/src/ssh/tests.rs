@@ -73,7 +73,11 @@ fn login_environment_finds_tools_despite_a_system_node_and_noisy_startup() {
     std::fs::create_dir_all(&system).unwrap();
     std::fs::create_dir_all(&selected).unwrap();
     executable(&system.join("node"), "#!/bin/sh\nexit 1\n");
-    for tool in ["node", "npm", "codex", "codexhost"] {
+    executable(
+        &selected.join("node"),
+        "#!/bin/sh\ncase \"$*\" in *process.platform*) echo linux-x64;; esac\n",
+    );
+    for tool in ["npm", "codex", "codexhost"] {
         executable(&selected.join(tool), "#!/bin/sh\nexit 0\n");
     }
     // A shell fixture loads a version manager only when both login and interactive flags
@@ -154,6 +158,390 @@ fn request() -> Request {
         version: None,
         uninstall_package: false,
     }
+}
+
+#[cfg(unix)]
+struct RestartFixture {
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    shell: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl RestartFixture {
+    fn new(manifest: bool, codexhost: bool) -> Self {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "codexhost-ssh-restart-{}-{unique}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["mkdir", "rmdir", "find", "tail", "tr", "cut"] {
+            let source = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|directory| std::path::Path::new(directory).join(tool))
+                .find(|file| file.is_file())
+                .unwrap();
+            std::os::unix::fs::symlink(source, bin.join(tool)).unwrap();
+        }
+        if manifest {
+            let path = home.join(".codexhost/remote/manifest.json");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        }
+        executable(&bin.join("node"), "#!/bin/sh\nexit 0\n");
+        for tool in ["npm", "codex"] {
+            executable(
+                &bin.join(tool),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\n",
+            );
+        }
+        if codexhost {
+            executable(
+                &bin.join("codexhost"),
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\nif [ \"$RESTART_FAIL\" = 1 ]; then printf '%s\\n' 'shell banner' 'codexhost remote: Shared Host belongs to another install' >&2; exit 1; fi\nprintf '%s\\n' '{\"state\":\"running\"}'\n",
+            );
+        }
+        let shell = root.join("version-manager login shell");
+        executable(
+            &shell,
+            r#"#!/bin/sh
+[ "$1" = "-l" ] && [ "$2" = "-i" ] && [ "$3" = "-c" ] || exit 99
+printf 'fresh login shell\n' >> "$HOME/login"
+PATH="$FIXTURE_BIN"; export PATH
+exec /bin/sh -c "$4"
+"#,
+        );
+        Self {
+            root,
+            home,
+            bin,
+            shell,
+        }
+    }
+
+    fn run(&self, request: &Request, fail_restart: bool) -> std::process::Output {
+        let script = script(request).unwrap();
+        Command::new("/bin/sh")
+            .args(["-c", &remote_command(request, &script)])
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("SHELL", &self.shell)
+            .env("FIXTURE_BIN", &self.bin)
+            .env("RESTART_FAIL", if fail_restart { "1" } else { "0" })
+            .output()
+            .unwrap()
+    }
+
+    fn remove(self) {
+        std::fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_uses_the_login_shell_and_only_runs_the_fixed_remote_action() {
+    let fixture = RestartFixture::new(true, true);
+    let mut r = request();
+    r.action = "restart".into();
+
+    let result = fixture.run(&r, false);
+
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(response_state(&result.stdout).unwrap(), "installed");
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("login")).unwrap(),
+        "fresh login shell\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("calls")).unwrap(),
+        "remote restart\n"
+    );
+    assert!(!fixture.home.join(".codexhost/ssh-setup.lock").exists());
+    fixture.remove();
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_requires_the_remote_install_and_respects_the_shared_setup_lock() {
+    let mut r = request();
+    r.action = "restart".into();
+
+    let missing_manifest = RestartFixture::new(false, true);
+    let result = missing_manifest.run(&r, false);
+    assert_eq!(result.status.code(), Some(52));
+    assert!(!missing_manifest.home.join("calls").exists());
+    assert!(
+        !missing_manifest
+            .home
+            .join(".codexhost/ssh-setup.lock")
+            .exists()
+    );
+    missing_manifest.remove();
+
+    let missing_cli = RestartFixture::new(true, false);
+    let result = missing_cli.run(&r, false);
+    assert_eq!(result.status.code(), Some(58));
+    assert!(!missing_cli.home.join("calls").exists());
+    missing_cli.remove();
+
+    let busy = RestartFixture::new(true, true);
+    let lock = busy.home.join(".codexhost/ssh-setup.lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    let result = busy.run(&r, false);
+    assert_eq!(result.status.code(), Some(49));
+    assert!(!busy.home.join("calls").exists());
+    assert!(lock.exists());
+    busy.remove();
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_preserves_bounded_remote_cli_failure_context_and_releases_the_lock() {
+    let fixture = RestartFixture::new(true, true);
+    let mut r = request();
+    r.action = "restart".into();
+
+    let result = fixture.run(&r, true);
+
+    assert_eq!(result.status.code(), Some(64));
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("__CODEXHOST_SSH_RESTART_ERROR__="));
+    assert!(output.contains("codexhost remote: Shared Host belongs to another install"));
+    assert_eq!(
+        super::restart_failure_message(&result.stdout),
+        "Remote service restart failed: codexhost remote: Shared Host belongs to another install"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.home.join("calls")).unwrap(),
+        "remote restart\n"
+    );
+    assert!(!fixture.home.join(".codexhost/ssh-setup.lock").exists());
+    fixture.remove();
+}
+
+#[test]
+fn restart_failure_message_removes_controls_and_bounds_cli_detail() {
+    let output = format!(
+        "{}ignored\n{}bad\u{1b}{}",
+        "noise",
+        super::RESTART_ERROR_MARKER,
+        "x".repeat(super::MAX_RESTART_ERROR_CHARS + 100)
+    );
+    let message = super::restart_failure_message(output.as_bytes());
+    assert!(!message.chars().any(char::is_control));
+    assert_eq!(
+        message.chars().count(),
+        "Remote service restart failed: ".chars().count() + super::MAX_RESTART_ERROR_CHARS
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_preserves_desktop_selection_before_uninstalling_and_keeps_legacy_arguments() {
+    let root = std::env::temp_dir().join(format!("ssh-repair-session-{}", std::process::id()));
+    let mocks = r#"
+codexhost(){
+  printf '%s\n' "$*" >> "$HOME/calls"
+  if [ "$2" = uninstall ]; then rm -f "$HOME/.codexhost/remote/manifest.json"; fi
+  return 0
+}
+"#;
+    for (name, session, expected_install, code) in [
+        ("legacy", None, "remote install", 0),
+        ("ssh", Some("ssh"), "remote install", 0),
+        (
+            "desktop",
+            Some("desktop"),
+            "remote install --session desktop",
+            0,
+        ),
+        ("invalid", Some("invalid"), "", 47),
+    ] {
+        let home = root.join(name);
+        let manifest = home.join(".codexhost/remote/manifest.json");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(
+                &serde_json::json!({ "executionSession": session.unwrap_or("ssh") }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        if session.is_none() {
+            std::fs::write(&manifest, "{}").unwrap();
+        }
+        let mut request = request();
+        request.action = "repair".into();
+        let result = Command::new("/bin/sh")
+            .args(["-c", &format!("{mocks}{}", script(&request).unwrap())])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if code == 0 {
+            assert_eq!(
+                std::fs::read_to_string(home.join("calls")).unwrap(),
+                format!(
+                    "remote stop\nremote uninstall\n{expected_install}\nremote stop\nremote start\n"
+                )
+            );
+            assert!(!manifest.exists());
+        } else {
+            assert!(!home.join("calls").exists());
+            assert!(manifest.exists());
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_preserves_shared_host_options_without_the_profile_environment() {
+    let root = std::env::temp_dir().join(format!("ssh-repair-shared-{}", std::process::id()));
+    let mocks = r#"
+codexhost(){
+  printf '%s\n' "$*" >> "$HOME/calls"
+  if [ "$2" = install ]; then printf '%s\n' "$#" >> "$HOME/argc"; fi
+  if [ "$2" = uninstall ]; then rm -f "$HOME/.codexhost/remote/manifest.json"; fi
+  return 0
+}
+"#;
+    for (name, manifest_value, expected_install, expected_argc, code) in [
+        (
+            "default",
+            serde_json::json!({ "sharedDataDirectory": "/home/user/.codexhost" }),
+            "remote install --shared-data /home/user/.codexhost",
+            "4",
+            0,
+        ),
+        (
+            "custom-with-space",
+            serde_json::json!({ "sharedDataDirectory": "/srv/codex host/shared" }),
+            "remote install --shared-data /srv/codex host/shared",
+            "4",
+            0,
+        ),
+        (
+            "desktop",
+            serde_json::json!({
+                "executionSession": "desktop",
+                "sharedDataDirectory": "/srv/shared",
+            }),
+            "remote install --session desktop --shared-data /srv/shared",
+            "6",
+            0,
+        ),
+        (
+            "shared-native",
+            serde_json::json!({ "nativeHost": "shared" }),
+            "remote install --native-host shared",
+            "4",
+            0,
+        ),
+        (
+            "shared-native-custom-directory",
+            serde_json::json!({
+                "executionSession": "desktop",
+                "sharedDataDirectory": "/srv/shared host",
+                "nativeHost": "shared",
+            }),
+            "remote install --session desktop --shared-data /srv/shared host --native-host shared",
+            "8",
+            0,
+        ),
+        (
+            "invalid-native",
+            serde_json::json!({ "nativeHost": "unknown" }),
+            "",
+            "",
+            47,
+        ),
+        (
+            "relative",
+            serde_json::json!({ "sharedDataDirectory": "relative/shared" }),
+            "",
+            "",
+            47,
+        ),
+        (
+            "not-a-string",
+            serde_json::json!({ "sharedDataDirectory": 7 }),
+            "",
+            "",
+            47,
+        ),
+        (
+            // Both opt-ins come from one read, so a valid session does not
+            // survive a malformed shared directory in the same manifest.
+            "session-with-invalid-shared",
+            serde_json::json!({
+                "executionSession": "desktop",
+                "sharedDataDirectory": "relative/shared",
+            }),
+            "",
+            "",
+            47,
+        ),
+    ] {
+        let home = root.join(name);
+        let manifest = home.join(".codexhost/remote/manifest.json");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, serde_json::to_vec(&manifest_value).unwrap()).unwrap();
+        let mut request = request();
+        request.action = "repair".into();
+        // The damaged profile no longer exports CODEXHOST_SHARED_DATA_DIR.
+        let result = Command::new("/bin/sh")
+            .args(["-c", &format!("{mocks}{}", script(&request).unwrap())])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if code == 0 {
+            assert_eq!(
+                std::fs::read_to_string(home.join("calls")).unwrap(),
+                format!(
+                    "remote stop\nremote uninstall\n{expected_install}\nremote stop\nremote start\n"
+                ),
+                "{name}"
+            );
+            // The directory is passed as one argument even when it contains spaces.
+            assert_eq!(
+                std::fs::read_to_string(home.join("argc")).unwrap(),
+                format!("{expected_argc}\n"),
+                "{name}"
+            );
+        } else {
+            assert!(!home.join("calls").exists(), "{name}");
+            assert!(manifest.exists(), "{name}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -308,11 +696,12 @@ fn maintenance_finds_tools_beside_the_recorded_node() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(root.join(".codexhost/remote")).unwrap();
     std::fs::write(root.join(".codexhost/remote/manifest.json"), "{}").unwrap();
-    for tool in ["node", "npm", "codexhost"] {
-        use std::os::unix::fs::PermissionsExt;
-        let path = bin.join(tool);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    executable(
+        &bin.join("node"),
+        "#!/bin/sh\ncase \"$*\" in *process.platform*) echo linux-x64;; esac\n",
+    );
+    for tool in ["npm", "codexhost"] {
+        executable(&bin.join(tool), "#!/bin/sh\nexit 0\n");
     }
     let mut r = request();
     for (action, version) in [("update", Some("1.2.3")), ("repair", None)] {
@@ -375,6 +764,172 @@ fn install_refuses_to_replace_existing_remote_services() {
 }
 #[cfg(unix)]
 #[test]
+fn install_and_update_prefetch_both_packages_and_classify_failures() {
+    let root = std::env::temp_dir().join(format!(
+        "codexhost-ssh-prefetch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mocks = r#"
+node(){ case "$*" in *process.platform*) printf '%s' "$TEST_PLATFORM_TARGET";; *) :;; esac; }
+codex(){ :; }
+npm(){
+  printf '%s\n' "$*" >> "$HOME/calls"
+  if [ "$1" = cache ] && [ "$3" = "$MISSING_PACKAGE" ]; then
+    printf '%s\n' "$NPM_ERR" >&2
+    return 1
+  fi
+}
+codexhost(){ printf '%s\n' "$*" >> "$HOME/calls"; }
+"#;
+    for (name, action, target, missing, npm_err, expected_code) in [
+        (
+            "update-platform-404",
+            "update",
+            "linux-x64",
+            "@codexhost/cli-linux-x64@1.2.4",
+            "npm error code E404",
+            62,
+        ),
+        (
+            "install-platform-404",
+            "install",
+            "linux-x64",
+            "@codexhost/cli-linux-x64@1.2.4",
+            "npm error code ETARGET",
+            62,
+        ),
+        (
+            "update-timeout",
+            "update",
+            "darwin-arm64",
+            "@codexhost/cli-darwin-arm64@1.2.4",
+            "npm error code ETIMEDOUT",
+            63,
+        ),
+        (
+            "update-registry-error",
+            "update",
+            "linux-x64",
+            "@codexhost/cli-linux-x64@1.2.4",
+            "npm error code ECONNREFUSED",
+            53,
+        ),
+        (
+            "update-unsupported-platform",
+            "update",
+            "freebsd-x64",
+            "",
+            "",
+            44,
+        ),
+    ] {
+        let home = root.join(name);
+        let manifest = home.join(".codexhost/remote/manifest.json");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        if action == "update" {
+            std::fs::write(&manifest, "{}").unwrap();
+        }
+        let mut r = request();
+        r.action = action.into();
+        r.version = Some("1.2.4".into());
+        let result = Command::new("/bin/sh")
+            .args(["-c", &format!("{mocks}{}", script(&r).unwrap())])
+            .env("HOME", &home)
+            .env("TEST_PLATFORM_TARGET", target)
+            .env("MISSING_PACKAGE", missing)
+            .env("NPM_ERR", npm_err)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_code),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let calls = std::fs::read_to_string(home.join("calls")).unwrap_or_default();
+        if expected_code == 44 {
+            assert!(calls.is_empty(), "{name}: {calls}");
+        } else {
+            assert_eq!(
+                calls,
+                format!(
+                    "cache add @codexhost/cli@1.2.4 --fetch-retries=0 --fetch-timeout=30000\ncache add {missing} --fetch-retries=0 --fetch-timeout=30000\n"
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(manifest.exists(), action == "update", "{name}");
+        assert!(!home.join(".codexhost/ssh-setup.lock").exists(), "{name}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_and_uninstall_report_missing_platform_package_separately_from_permissions() {
+    let root = std::env::temp_dir().join(format!(
+        "codexhost-ssh-repair-missing-pkg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mocks = r#"
+node(){
+  case "$*" in
+    *manifest.json*) printf '\n' ;;
+    *) return 0 ;;
+  esac
+}
+codexhost(){
+  printf '%s\n' "$*" >> "$HOME/calls"
+  if [ "$MODE" = missing-pkg ]; then
+    printf '%s\n' "codexhost: missing optional platform package '@codexhost/cli-linux-x64'. Reinstall @codexhost/cli without --omit=optional." >&2
+    return 1
+  fi
+  if [ "$MODE" = perm-error ] && [ "$2" = uninstall ]; then
+    printf '%s\n' "EACCES: permission denied" >&2
+    return 1
+  fi
+  return 0
+}
+"#;
+    for (name, action, mode, expected_code) in [
+        ("repair-missing-pkg", "repair", "missing-pkg", 61),
+        ("uninstall-missing-pkg", "uninstall", "missing-pkg", 61),
+        ("repair-perm-error", "repair", "perm-error", 51),
+    ] {
+        let home = root.join(name);
+        let manifest = home.join(".codexhost/remote/manifest.json");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(&manifest, "{}").unwrap();
+        let mut r = request();
+        r.action = action.into();
+        let result = Command::new("/bin/sh")
+            .args(["-c", &format!("{mocks}{}", script(&r).unwrap())])
+            .env("HOME", &home)
+            .env("MODE", mode)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_code),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(manifest.exists(), "{name}");
+        assert!(!home.join(".codexhost/ssh-setup.lock").exists(), "{name}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn executes_initial_setup_and_refuses_an_existing_installation() {
     let root = std::env::temp_dir().join(format!(
         "codexhost-ssh-{}-{}",
@@ -388,10 +943,11 @@ fn executes_initial_setup_and_refuses_an_existing_installation() {
     let mut r = request();
     r.action = "install".into();
     r.version = Some("1.2.3".into());
-    let mocks = r#"node(){ :; }; npm(){ printf '%s\n' "$*" >> "$HOME/calls"; }; codex(){ :; }; codexhost(){ printf '%s\n' "$*" >> "$HOME/calls"; }; "#;
+    let mocks = r#"node(){ case "$*" in *process.platform*) echo darwin-arm64;; *) :;; esac; }; npm(){ printf '%s\n' "$*" >> "$HOME/calls"; }; codex(){ :; }; codexhost(){ printf '%s\n' "$*" >> "$HOME/calls"; }; "#;
     let value = format!("{mocks}{}", script(&r).unwrap());
     let first = Command::new("sh")
         .args(["-c", &value])
+        .env_remove("CODEX_HOME")
         .env("HOME", &root)
         .output()
         .unwrap();
@@ -399,7 +955,20 @@ fn executes_initial_setup_and_refuses_an_existing_installation() {
     let calls = std::fs::read_to_string(root.join("calls")).unwrap();
     assert_eq!(
         calls,
-        "install -g @codexhost/cli@1.2.3\nremote install\nremote start\n"
+        "cache add @codexhost/cli@1.2.3 --fetch-retries=0 --fetch-timeout=30000\ncache add @codexhost/cli-darwin-arm64@1.2.3 --fetch-retries=0 --fetch-timeout=30000\ninstall -g --prefer-offline @codexhost/cli@1.2.3 @codexhost/cli-darwin-arm64@1.2.3\nremote install --native-host shared\nremote start\n"
+    );
+    let isolated = root.join("isolated");
+    let custom = Command::new("sh")
+        .args(["-c", &value])
+        .env("HOME", &isolated)
+        .env("CODEX_HOME", isolated.join("custom"))
+        .output()
+        .unwrap();
+    assert!(custom.status.success());
+    assert!(
+        std::fs::read_to_string(isolated.join("calls"))
+            .unwrap()
+            .ends_with("remote install\nremote start\n")
     );
     std::fs::create_dir_all(root.join(".codexhost/remote")).unwrap();
     std::fs::write(root.join(".codexhost/remote/manifest.json"), "{}").unwrap();
@@ -421,7 +990,7 @@ fn executes_initial_setup_and_refuses_an_existing_installation() {
         .unwrap();
     assert!(updated.status.success());
     let calls = format!(
-        "{calls}view @codexhost/cli@1.2.4 version --fetch-retries=0 --fetch-timeout=30000\nremote stop\ninstall -g @codexhost/cli@1.2.4\nremote install\nremote stop\nremote start\n"
+        "{calls}cache add @codexhost/cli@1.2.4 --fetch-retries=0 --fetch-timeout=30000\ncache add @codexhost/cli-darwin-arm64@1.2.4 --fetch-retries=0 --fetch-timeout=30000\nremote stop\ninstall -g --prefer-offline @codexhost/cli@1.2.4 @codexhost/cli-darwin-arm64@1.2.4\nremote install\nremote stop\nremote start\n",
     );
     assert_eq!(std::fs::read_to_string(root.join("calls")).unwrap(), calls);
     assert!(!root.join(".codexhost/ssh-setup.lock").exists());
@@ -440,5 +1009,77 @@ fn executes_initial_setup_and_refuses_an_existing_installation() {
             "{calls}remote stop\nremote uninstall\nremote install\nremote stop\nremote start\n"
         )
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn node_version_gate_follows_the_npm_engine_range() {
+    let real_node = Command::new("/bin/sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .unwrap();
+    assert!(
+        real_node.status.success(),
+        "the gate test runs the real Node.js"
+    );
+    let real_node = String::from_utf8(real_node.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let root = std::env::temp_dir().join(format!("codexhost-ssh-gate-{}", std::process::id()));
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["mkdir", "rmdir", "uname", "find", "dirname"] {
+        if let Some(source) = ["/bin", "/usr/bin"]
+            .iter()
+            .map(|directory| std::path::Path::new(directory).join(tool))
+            .find(|file| file.is_file())
+        {
+            std::os::unix::fs::symlink(source, bin.join(tool)).unwrap();
+        }
+    }
+    // The real Node.js evaluates the gate while reporting the version under test.
+    let shim = root.join("version.cjs");
+    std::fs::write(
+        &shim,
+        "Object.defineProperty(process, \"versions\", { value: { ...process.versions, node: process.env.GATE_NODE_VERSION } });\n",
+    )
+    .unwrap();
+    executable(
+        &bin.join("node"),
+        &format!(
+            "#!/bin/sh\nexec '{real_node}' --require '{}' \"$@\"\n",
+            shim.display()
+        ),
+    );
+    let mut r = request();
+    r.action = "install".into();
+    r.version = Some("1.2.3".into());
+    let script = script(&r).unwrap();
+    // Accepted versions pass the gate and stop at the missing npm (56); rejected ones exit 55.
+    for (version, expected) in [
+        ("22.18.9", 55),
+        ("22.19.0", 56),
+        ("22.22.1", 56),
+        ("23.0.0", 55),
+        ("23.11.1", 55),
+        ("24.0.0", 56),
+        ("25.1.0", 56),
+        ("26.0.0", 56),
+        ("20.19.0", 55),
+    ] {
+        let home = root.join(format!("home-{version}"));
+        std::fs::create_dir_all(&home).unwrap();
+        let result = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &bin)
+            .env("GATE_NODE_VERSION", version)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected), "Node.js {version}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }

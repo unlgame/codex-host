@@ -1,7 +1,8 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,11 +25,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, Owned};
 
-use super::process::desktop_root_process_ids;
-use super::{APPX_RESUME_ARGUMENT, PlatformError};
+use super::process::packaged_desktop_root_process_ids;
+use super::{APPX_RESUME_ARGUMENT, PlatformError, WindowsAppxActivationIdentity};
+
+pub mod taskbar_shortcut;
 
 fn windows_error(context: &str, error: windows::core::Error) -> PlatformError {
     PlatformError::Invalid(format!("{context}: {error}"))
+}
+
+fn activation_error(context: &str, error: windows::core::Error) -> PlatformError {
+    PlatformError::AppxActivation(format!("{context}: {error}"))
 }
 
 struct ComApartment {
@@ -81,7 +88,7 @@ impl PackageEnvironment {
         let settings: IPackageDebugSettings =
             unsafe { CoCreateInstance(&PackageDebugSettings, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|error| {
-                    windows_error("cannot initialize AppX package environment", error)
+                    activation_error("cannot initialize AppX package environment", error)
                 })?;
         let package_full_name = HSTRING::from(package_full_name);
         // Debug settings persist if a previous Launcher is force-terminated.
@@ -98,7 +105,9 @@ impl PackageEnvironment {
                 windows::core::PCWSTR(environment.as_ptr()),
             )
         }
-        .map_err(|error| windows_error("cannot install the temporary AppX environment", error))?;
+        .map_err(|error| {
+            activation_error("cannot install the temporary AppX environment", error)
+        })?;
         Ok(Self {
             settings,
             package_full_name,
@@ -106,13 +115,15 @@ impl PackageEnvironment {
         })
     }
 
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
     fn disable(&mut self) -> Result<(), PlatformError> {
-        if self.armed {
-            unsafe { self.settings.DisableDebugging(&self.package_full_name) }.map_err(
-                |error| windows_error("cannot remove the temporary AppX environment", error),
-            )?;
-            self.armed = false;
-        }
+        unsafe { self.settings.DisableDebugging(&self.package_full_name) }.map_err(|error| {
+            windows_error("cannot remove the temporary AppX environment", error)
+        })?;
+        self.disarm();
         Ok(())
     }
 }
@@ -120,9 +131,18 @@ impl PackageEnvironment {
 impl Drop for PackageEnvironment {
     fn drop(&mut self) {
         if self.armed {
-            let _ = unsafe { self.settings.DisableDebugging(&self.package_full_name) };
+            let _ = self.disable();
         }
     }
+}
+
+fn disable_package_environment(package_full_name: &str) -> Result<(), PlatformError> {
+    let _apartment = ComApartment::initialize()?;
+    let settings: IPackageDebugSettings =
+        unsafe { CoCreateInstance(&PackageDebugSettings, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| windows_error("cannot initialize AppX package environment", error))?;
+    unsafe { settings.DisableDebugging(&HSTRING::from(package_full_name)) }
+        .map_err(|error| windows_error("cannot remove the temporary AppX environment", error))
 }
 
 enum WindowsDesktopBacking {
@@ -134,6 +154,7 @@ pub struct WindowsDesktopProcess {
     process_id: u32,
     process: WindowsDesktopBacking,
     status: Option<ExitStatus>,
+    packaged_environment: Option<String>,
 }
 
 impl WindowsDesktopProcess {
@@ -142,7 +163,15 @@ impl WindowsDesktopProcess {
             process_id: child.id(),
             process: WindowsDesktopBacking::Child(child),
             status: None,
+            packaged_environment: None,
         }
+    }
+
+    pub fn finish_packaged_activation(&mut self) -> Result<(), PlatformError> {
+        let Some(package_full_name) = self.packaged_environment.take() else {
+            return Ok(());
+        };
+        disable_package_environment(&package_full_name)
     }
 
     #[must_use]
@@ -195,6 +224,7 @@ impl WindowsDesktopProcess {
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
+        let _ = self.finish_packaged_activation();
         if let WindowsDesktopBacking::Child(child) = &mut self.process {
             return child.kill();
         }
@@ -203,6 +233,12 @@ impl WindowsDesktopProcess {
         };
         unsafe { TerminateProcess(**process, 1) }
             .map_err(|error| io::Error::other(format!("cannot terminate Desktop: {error}")))
+    }
+}
+
+impl Drop for WindowsDesktopProcess {
+    fn drop(&mut self) {
+        let _ = self.finish_packaged_activation();
     }
 }
 
@@ -233,40 +269,9 @@ impl Drop for ActivatedProcessGuard {
     }
 }
 
-pub fn quote_windows_argument(argument: &OsStr) -> OsString {
-    let value = argument.to_string_lossy();
-    if !value.is_empty() && !value.contains([' ', '\t', '"']) {
-        return argument.to_owned();
-    }
-    let mut output = String::from("\"");
-    let mut backslashes = 0;
-    for character in value.chars() {
-        match character {
-            '\\' => backslashes += 1,
-            '"' => {
-                output.push_str(&"\\".repeat(backslashes * 2 + 1));
-                output.push('"');
-                backslashes = 0;
-            }
-            _ => {
-                output.push_str(&"\\".repeat(backslashes));
-                output.push(character);
-                backslashes = 0;
-            }
-        }
-    }
-    output.push_str(&"\\".repeat(backslashes * 2));
-    output.push('"');
-    OsString::from(output)
-}
-
-pub fn windows_command_line(arguments: &[OsString]) -> OsString {
-    arguments
-        .iter()
-        .map(|argument| quote_windows_argument(argument))
-        .collect::<Vec<_>>()
-        .join(OsStr::new(" "))
-}
+#[cfg(test)]
+use crate::windows_command_line::quote_windows_argument;
+use crate::windows_command_line::windows_command_line;
 
 pub fn windows_environment_block(
     environment: &[(OsString, OsString)],
@@ -359,11 +364,12 @@ pub fn resume_packaged_application(arguments: &[String]) -> Result<(), PlatformE
 
 fn wait_for_desktop_root(
     activation_process_id: u32,
+    desktop_executable: &Path,
     timeout: Duration,
 ) -> Result<(), PlatformError> {
     let started = Instant::now();
     loop {
-        match desktop_root_process_ids()?.as_slice() {
+        match packaged_desktop_root_process_ids(desktop_executable)?.as_slice() {
             [process_id] if *process_id == activation_process_id => {
                 return Ok(());
             }
@@ -389,14 +395,16 @@ fn wait_for_desktop_root(
 }
 
 pub fn activate_packaged_desktop(
-    package_full_name: &str,
-    app_user_model_id: &str,
+    activation: &WindowsAppxActivationIdentity,
+    desktop_executable: &Path,
+    owl: bool,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
 ) -> Result<WindowsDesktopProcess, PlatformError> {
     let _apartment = ComApartment::initialize()?;
     let environment = windows_environment_block(environment)?;
-    let mut package_environment = PackageEnvironment::enable(package_full_name, &environment)?;
+    let mut package_environment =
+        PackageEnvironment::enable(&activation.package_full_name, &environment)?;
     let manager: IApplicationActivationManager = unsafe {
         CoCreateInstance(
             &ApplicationActivationManager,
@@ -404,19 +412,34 @@ pub fn activate_packaged_desktop(
             CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
         )
     }
-    .map_err(|error| windows_error("cannot initialize AppX activation manager", error))?;
+    .map_err(|error| activation_error("cannot initialize AppX activation manager", error))?;
     let activation_process_id = unsafe {
         manager.ActivateApplication(
-            &HSTRING::from(app_user_model_id),
+            &HSTRING::from(&activation.app_user_model_id),
             &HSTRING::from(windows_command_line(arguments).to_string_lossy().as_ref()),
             ACTIVATEOPTIONS(0),
         )
     }
-    .map_err(|error| windows_error("cannot activate Codex Desktop AppX package", error))?;
+    .map_err(|error| activation_error("cannot activate Codex Desktop AppX package", error))?;
     let desktop = ActivatedProcessGuard::new(supervise_desktop(activation_process_id)?);
-    wait_for_desktop_root(activation_process_id, Duration::from_secs(5))?;
-    package_environment.disable()?;
-    Ok(desktop.disarm())
+    wait_for_desktop_root(
+        activation_process_id,
+        desktop_executable,
+        Duration::from_secs(15),
+    )?;
+    if owl {
+        // The root already inherited the managed environment. Keeping package
+        // debugging active while Owl starts its helpers can stall app.whenReady().
+        package_environment.disable()?;
+        return Ok(desktop.disarm());
+    }
+    let mut desktop = desktop.disarm();
+    // Keep the temporary AppX debugging environment active until the Launcher
+    // observes the Host chain (or drops this process) so early Electron/Store
+    // relaunches during cold boot do not lose CODEX_CLI_PATH.
+    package_environment.disarm();
+    desktop.packaged_environment = Some(activation.package_full_name.clone());
+    Ok(desktop)
 }
 
 pub fn supervise_desktop(process_id: u32) -> Result<WindowsDesktopProcess, PlatformError> {
@@ -432,12 +455,14 @@ pub fn supervise_desktop(process_id: u32) -> Result<WindowsDesktopProcess, Platf
         process_id,
         process: WindowsDesktopBacking::Activated(unsafe { Owned::new(process) }),
         status: None,
+        packaged_environment: None,
     })
 }
 
 pub fn activate_stock_desktop(
     package_full_name: &str,
     app_user_model_id: &str,
+    desktop_executable: &Path,
 ) -> Result<WindowsDesktopProcess, PlatformError> {
     let _apartment = ComApartment::initialize()?;
     // Recover from a Launcher that was terminated after enabling package
@@ -468,7 +493,11 @@ pub fn activate_stock_desktop(
     }
     .map_err(|error| windows_error("cannot activate stock Codex Desktop", error))?;
     let desktop = ActivatedProcessGuard::new(supervise_desktop(activation_process_id)?);
-    wait_for_desktop_root(activation_process_id, Duration::from_secs(5))?;
+    wait_for_desktop_root(
+        activation_process_id,
+        desktop_executable,
+        Duration::from_secs(5),
+    )?;
     Ok(desktop.disarm())
 }
 
@@ -492,9 +521,11 @@ mod tests {
         assert_eq!(
             windows_command_line(&[
                 OsString::from("--inspect=127.0.0.1:43123"),
-                OsString::from("two words"),
+                OsString::from(r"--user-data-dir=C:\synthetic profile"),
+                OsString::from("--proxy-server=http://127.0.0.1:8080"),
+                OsString::from("--proxy-bypass-list=intranet.example; *.lab.example"),
             ]),
-            "--inspect=127.0.0.1:43123 \"two words\""
+            r#"--inspect=127.0.0.1:43123 "--user-data-dir=C:\synthetic profile" --proxy-server=http://127.0.0.1:8080 "--proxy-bypass-list=intranet.example; *.lab.example""#
         );
     }
 

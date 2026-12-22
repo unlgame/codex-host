@@ -1,3 +1,9 @@
+import {
+  configureSubagentEvent,
+  configureSubagentSnapshot,
+  type SubagentConfiguration,
+} from "@codexhost/harness-adapter";
+import { subagentConfiguration } from "@codexhost/harness-adapter";
 import { createGrokUsageStatistics } from "./usage-statistics.js";
 import { randomUUID } from "node:crypto";
 import { readGrokCredentials } from "./grok-credential-export.js";
@@ -15,6 +21,7 @@ import {
   mergeLiveHarnessCommands,
   validateHostApprovalResponse,
   type HarnessAdapter,
+  type HarnessAuthCapability,
   type HarnessCommandAccepted,
   type HarnessCommandCapability,
   type HarnessCommandInvocation,
@@ -57,6 +64,7 @@ import {
   type TurnSteerAccepted,
   type TurnSteerCommand,
 } from "@codexhost/harness-adapter";
+import { LocalMediaMarkdownStream } from "@codexhost/harness-adapter/local-media-markdown";
 import {
   harnessCommandCatalogSchema,
   type HarnessCommandCatalog,
@@ -94,7 +102,7 @@ import {
   type GrokQuestionRequest,
   type GrokQuestionResponse,
 } from "./grok-questions.js";
-import { grokMediaResolveRoots, rewriteLocalMediaMarkdown } from "./local-media-markdown.js";
+import { grokMediaResolveRoots } from "./local-media-markdown.js";
 import { GrokSubagentLifecycle } from "./grok-subagent-lifecycle.js";
 import {
   grokNativeSubagentId,
@@ -127,12 +135,15 @@ import {
   type GrokProjectedToolItem,
 } from "./grok-tool-output.js";
 import {
+  normalizeStoredGrokModelRef,
   modelStateFromInitialize,
   modelStateFromSessionResponse,
   stateForGrokModel,
   type GrokModelState,
 } from "./grok-models.js";
 import { fetchGrokAccount, fetchGrokCredits, type GrokCreditsSnapshot } from "./grok-credits.js";
+import { GrokAuthCapability } from "./auth.js";
+import { resolveGrokExecutable } from "./command.js";
 import type { HarnessAccountSnapshot } from "@codexhost/shared-contracts";
 import {
   combineUsage,
@@ -155,6 +166,8 @@ export interface GrokAdapterOptions {
   commandTimeoutMs?: number;
   closeTimeoutMs?: number;
   toolOutputLimit?: number;
+  authSlotsDir?: string;
+  loginTimeoutMs?: number;
 }
 
 export interface GrokAdapterDependencies {
@@ -211,8 +224,7 @@ interface ActiveTurn {
   usage?: GrokTurnUsage;
   agent: HostAgentMessageItem | null;
   agentMessageId: string | null;
-  rawAgentText: string;
-  projectedAgentText: string;
+  agentMedia: LocalMediaMarkdownStream | null;
   reasoning: HostReasoningItem | null;
   reasoningMessageId: string | null;
   compactionItem: HostContextCompactionItem | null;
@@ -257,6 +269,7 @@ function capabilitiesForModels(modelState: GrokModelState): HarnessSessionCapabi
   };
 }
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
+const INSPECTION_CACHE_TTL_MS = 30_000;
 
 function invalidState(message: string): HarnessError {
   return { code: "invalidState", message, retryable: false };
@@ -437,7 +450,25 @@ class GrokHarnessSession implements HarnessSession {
     };
   }
 
+  #subagentConfiguration(): SubagentConfiguration {
+    const state = this.#state;
+    const model = state.effectiveModel ? state.effectiveModel.id : undefined;
+    return {
+      ...(model ? { model } : {}),
+      ...(state.effectiveThinkingOptionId
+        ? { reasoningEffort: state.effectiveThinkingOptionId }
+        : {}),
+    };
+  }
+
   async readSnapshot(): Promise<HarnessResult<HostThreadSnapshot>> {
+    const result = await this.#readSnapshot();
+    return result.ok
+      ? { ok: true, value: configureSubagentSnapshot(result.value, this.#subagentConfiguration()) }
+      : result;
+  }
+
+  async #readSnapshot(): Promise<HarnessResult<HostThreadSnapshot>> {
     if (this.#phase !== "open") {
       return { ok: false, error: invalidState("Grok Session is not open") };
     }
@@ -530,8 +561,7 @@ class GrokHarnessSession implements HarnessSession {
       usage: new GrokTurnUsage(this.#usage, this.#snapshot.turns.length === 0),
       agent: null,
       agentMessageId: null,
-      rawAgentText: "",
-      projectedAgentText: "",
+      agentMedia: null,
       reasoning: null,
       reasoningMessageId: null,
       compactionItem: null,
@@ -659,8 +689,7 @@ class GrokHarnessSession implements HarnessSession {
       ),
       agent: null,
       agentMessageId: null,
-      rawAgentText: "",
-      projectedAgentText: "",
+      agentMedia: null,
       reasoning: null,
       reasoningMessageId: null,
       compactionItem: null,
@@ -744,6 +773,10 @@ class GrokHarnessSession implements HarnessSession {
               retryable: true,
             },
           };
+  }
+
+  get hasActiveTurn(): boolean {
+    return this.#active !== null;
   }
 
   close(): Promise<void> {
@@ -1099,20 +1132,16 @@ class GrokHarnessSession implements HarnessSession {
         itemId: hostItemIdSchema.parse(this.#randomUUID()),
         text: "",
       };
-      active.rawAgentText = "";
-      active.projectedAgentText = "";
+      active.agentMedia = new LocalMediaMarkdownStream(this.#mediaRoots);
       this.#event({ type: "item.started", turnId: active.command.turnId, item: active.agent });
     }
-    active.rawAgentText += text;
-    const projected = rewriteLocalMediaMarkdown(active.rawAgentText, this.#mediaRoots, {
-      holdIncomplete: true,
-    });
-    const delta = projected.startsWith(active.projectedAgentText)
-      ? projected.slice(active.projectedAgentText.length)
-      : text;
-    if (delta.length === 0) return;
-    active.projectedAgentText += delta;
-    active.agent = { ...active.agent, text: active.projectedAgentText };
+    const delta = active.agentMedia?.append(text) ?? "";
+    this.#publishAgent(active, delta);
+  }
+
+  #publishAgent(active: ActiveTurn, delta: string): void {
+    if (!active.agent || !active.agentMedia || !delta) return;
+    active.agent = { ...active.agent, text: active.agentMedia.text };
     this.#event({
       type: "item.updated",
       turnId: active.command.turnId,
@@ -1167,6 +1196,7 @@ class GrokHarnessSession implements HarnessSession {
         ...(prompt ? { prompt } : {}),
         ...(role ? { role } : {}),
         ...(model ? { model } : {}),
+        ...subagentConfiguration(event.rawInput),
         background: grokSubagentBackground(event.rawInput),
         ...(nativeSubagentId ? { nativeSubagentId } : {}),
       });
@@ -1222,6 +1252,8 @@ class GrokHarnessSession implements HarnessSession {
       const role = grokSubagentRole(event.rawInput);
       const nativeSubagentId = grokNativeSubagentId(event.rawInput, event.rawOutput, event.content);
       active.subagents.update(active.command.turnId, event.callId, {
+        ...subagentConfiguration(event.rawInput),
+        ...subagentConfiguration(event.rawOutput),
         ...(event.title
           ? { description: grokSubagentDescription(event.rawInput, event.title) }
           : {}),
@@ -1380,25 +1412,11 @@ class GrokHarnessSession implements HarnessSession {
 
   #completeAgent(active: ActiveTurn, outcome: HostItemOutcome): void {
     const item = active.agent;
-    if (item && active.rawAgentText.length > 0) {
-      const flushed = rewriteLocalMediaMarkdown(active.rawAgentText, this.#mediaRoots);
-      const delta = flushed.startsWith(item.text) ? flushed.slice(item.text.length) : "";
-      if (delta.length > 0) {
-        active.projectedAgentText = flushed;
-        active.agent = { ...item, text: flushed };
-        this.#event({
-          type: "item.updated",
-          turnId: active.command.turnId,
-          itemId: item.itemId,
-          update: { type: "text.append", text: delta },
-        });
-      }
-    }
+    if (item && active.agentMedia) this.#publishAgent(active, active.agentMedia.flush());
     const completed = active.agent ?? item;
     active.agent = null;
     active.agentMessageId = null;
-    active.rawAgentText = "";
-    active.projectedAgentText = "";
+    active.agentMedia = null;
     if (completed) this.#completeItem(active, completed, outcome);
   }
 
@@ -1565,23 +1583,27 @@ class GrokHarnessSession implements HarnessSession {
   }
 
   #event(event: HostEvent): void {
+    event = configureSubagentEvent(event, this.#subagentConfiguration());
     this.#channel.emit({ kind: "event", event });
   }
 }
 
 export class GrokAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef = normalizeStoredGrokModelRef;
   readonly credentialExport = {
-    read: () =>
+    read: async () =>
       this.#closePromise
-        ? Promise.resolve([])
-        : readGrokCredentials(this.#environment ?? process.env),
+        ? []
+        : readGrokCredentials((await this.#effectiveEnvironment()) ?? process.env),
   };
   readonly commandCatalog = grokCommandCatalog;
   readonly liveCommandCatalog = true;
   readonly harnessId: HarnessId = grokHarnessId;
   readonly sessionImport: GrokSessionImport;
   readonly usageStatistics: ReturnType<typeof createGrokUsageStatistics>;
+  readonly auth: HarnessAuthCapability;
   readonly subagents: HarnessSubagentCapability = {
+    supportsAvailableOnly: true,
     readSnapshot: async (input) => {
       if (input.parent.harnessId !== this.harnessId || input.nativeSubagentId.trim().length === 0) {
         return {
@@ -1620,18 +1642,23 @@ export class GrokAdapter implements HarnessAdapter {
       }
     },
   };
+  readonly #authCapability: GrokAuthCapability;
   readonly #closeTimeoutMs: number;
   readonly #dependencies: GrokAdapterDependencies;
   readonly #environment: NodeJS.ProcessEnv | undefined;
   readonly #fetchCredits: (input: {
     environment?: NodeJS.ProcessEnv;
   }) => Promise<GrokCreditsSnapshot | null>;
-  readonly #inspectionCache = new Map<string, Extract<HarnessInspection, { status: "ready" }>>();
+  readonly #inspectionCache = new Map<
+    string,
+    { inspection: Extract<HarnessInspection, { status: "ready" }>; expiresAt: number }
+  >();
   readonly #sessions = new Set<GrokHarnessSession>();
   readonly #toolOutputLimit: number;
   #closePromise: Promise<void> | null = null;
   #credits: GrokCreditsSnapshot | null = null;
   #creditsRefresh: Promise<GrokCreditsSnapshot | null> | null = null;
+  #creditsGeneration = 0;
   readonly #accountAbort = new AbortController();
 
   constructor(options: GrokAdapterOptions = {}, dependencies?: GrokAdapterDependencies) {
@@ -1655,12 +1682,66 @@ export class GrokAdapter implements HarnessAdapter {
               ? { environment: this.#environment }
               : {},
         ));
+    this.#authCapability = new GrokAuthCapability({
+      environment: () => ({ ...process.env, ...this.#environment }),
+      ...(options.authSlotsDir ? { authSlotsDir: options.authSlotsDir } : {}),
+      ...(options.loginTimeoutMs ? { loginTimeoutMs: options.loginTimeoutMs } : {}),
+      resolveExecutable: (environment) =>
+        resolveGrokExecutable({
+          ...(options.command ? { command: options.command } : {}),
+          environment,
+        }),
+      prepareForAuthMutation: () => this.#prepareForAuthMutation(),
+      invalidateAfterAuthMutation: () => this.#invalidateAfterAuthMutation(),
+    });
+    this.auth = this.#authCapability;
+  }
+
+  async #effectiveEnvironment(
+    overrides?: NodeJS.ProcessEnv,
+  ): Promise<NodeJS.ProcessEnv | undefined> {
+    const overlay = await this.#authCapability.resolveRuntimeOverlay();
+    if (!overlay.apiKey && !overlay.suppressEnvApiKeys) {
+      return overrides ?? this.#environment;
+    }
+    const merged: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...this.#environment,
+      ...overrides,
+    };
+    if (overlay.apiKey) {
+      merged.XAI_API_KEY = overlay.apiKey;
+      merged.GROK_API_KEY = undefined;
+      merged.GROK_TOKEN = undefined;
+    } else if (overlay.suppressEnvApiKeys) {
+      merged.XAI_API_KEY = undefined;
+      merged.GROK_API_KEY = undefined;
+      merged.GROK_TOKEN = undefined;
+    }
+    return merged;
+  }
+
+  async #prepareForAuthMutation(): Promise<void> {
+    const idleSessions = [...this.#sessions].filter((session) => !session.hasActiveTurn);
+    for (const session of idleSessions) {
+      this.#sessions.delete(session);
+      await session.close().catch(() => undefined);
+    }
+  }
+
+  #invalidateAfterAuthMutation(): void {
+    this.#credits = null;
+    this.#creditsRefresh = null;
+    this.#creditsGeneration++;
+    this.#inspectionCache.clear();
+    this.#inspectionGeneration++;
   }
 
   async inspectAccount(): Promise<HarnessAccountSnapshot | null> {
     if (this.#closePromise) return null;
+    const effectiveEnv = await this.#effectiveEnvironment();
     const account = await (this.#dependencies.fetchAccount ?? fetchGrokAccount)({
-      ...(this.#environment ? { environment: this.#environment } : {}),
+      ...(effectiveEnv ? { environment: effectiveEnv } : {}),
       signal: this.#accountAbort.signal,
     });
     // The account overview reports the shared plan cap. Product breakdowns
@@ -1678,10 +1759,13 @@ export class GrokAdapter implements HarnessAdapter {
   refreshCredits(): Promise<GrokCreditsSnapshot | null> {
     if (this.#closePromise) return Promise.resolve(this.#credits);
     if (this.#creditsRefresh) return this.#creditsRefresh;
-    this.#creditsRefresh = this.#loadCredits().finally(() => {
-      this.#creditsRefresh = null;
+    const task = this.#loadCredits().finally(() => {
+      if (this.#creditsRefresh === task) {
+        this.#creditsRefresh = null;
+      }
     });
-    return this.#creditsRefresh;
+    this.#creditsRefresh = task;
+    return task;
   }
 
   #scheduleCreditsRefresh(): void {
@@ -1689,30 +1773,38 @@ export class GrokAdapter implements HarnessAdapter {
   }
 
   async #loadCredits(): Promise<GrokCreditsSnapshot | null> {
+    const generation = this.#creditsGeneration;
     try {
-      const snapshot = await this.#fetchCredits(
-        this.#environment ? { environment: this.#environment } : {},
-      );
-      if (snapshot) this.#credits = snapshot;
+      const effectiveEnv = await this.#effectiveEnvironment();
+      const snapshot = await this.#fetchCredits(effectiveEnv ? { environment: effectiveEnv } : {});
+      if (snapshot && generation === this.#creditsGeneration && !this.#closePromise) {
+        this.#credits = snapshot;
+      }
     } catch {
       // Credits are optional account telemetry; keep the last good snapshot.
     }
     return this.#credits;
   }
 
+  #inspectionGeneration = 0;
+
   async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
     if (this.#closePromise)
       return { status: "unavailable", error: invalidState("Grok Adapter is closed") };
     const cwd = path.resolve(input.cwd ?? process.cwd());
-    if (!input.refresh) {
-      const cached = this.#inspectionCache.get(cwd);
-      if (cached) return cached;
+    if (input.refresh) {
+      this.#inspectionCache.clear();
+      this.#inspectionGeneration++;
     }
+    const cached = this.#inspectionCache.get(cwd);
+    if (cached && Date.now() < cached.expiresAt) return cached.inspection;
+    const generation = this.#inspectionGeneration;
     let transport: GrokAcpTransportLike | null = null;
     const startedAt = Date.now();
     let stage = "spawn";
     try {
-      transport = this.#createTransport(cwd, () => undefined);
+      const effectiveEnv = await this.#effectiveEnvironment();
+      transport = this.#createTransport(cwd, () => undefined, effectiveEnv);
       stage = "startup";
       const initialize = await transport.inspect();
       stage = "model-catalog";
@@ -1726,7 +1818,12 @@ export class GrokAdapter implements HarnessAdapter {
         permissionModes: GROK_PERMISSION_MODE_CATALOG,
         capabilities: capabilitiesForModels(modelState),
       };
-      this.#inspectionCache.set(cwd, ready);
+      if (!this.#closePromise && generation === this.#inspectionGeneration) {
+        this.#inspectionCache.set(cwd, {
+          inspection: ready,
+          expiresAt: Date.now() + INSPECTION_CACHE_TTL_MS,
+        });
+      }
       this.#scheduleCreditsRefresh();
       return ready;
     } catch (error) {
@@ -1788,10 +1885,11 @@ export class GrokAdapter implements HarnessAdapter {
       };
     }
     let session: GrokHarnessSession | null = null;
+    const effectiveEnv = await this.#effectiveEnvironment(input.environment);
     const transport = this.#createTransport(
       cwd,
       (error) => session?.handleTransportFault(error),
-      input.environment,
+      effectiveEnv,
     );
     let sourceConfiguration:
       | {
@@ -1902,9 +2000,8 @@ export class GrokAdapter implements HarnessAdapter {
           },
         };
       }
-      const modelState =
-        modelStateFromSessionResponse(opened.session) ??
-        modelStateFromInitialize(opened.initialize);
+      const sessionModelState = modelStateFromSessionResponse(opened.session);
+      const modelState = sessionModelState ?? modelStateFromInitialize(opened.initialize);
       if (!modelState)
         throw new GrokTransportError("protocolError", "Grok returned an invalid Model catalog");
       const nativeModelId = modelState.currentModel.id;
@@ -1970,10 +2067,22 @@ export class GrokAdapter implements HarnessAdapter {
           else delete modelState.currentThinkingOptionId;
         }
       }
+      const savedModel =
+        input.kind === "resume" && !sessionModelState && input.model
+          ? modelState.catalog.models.find(({ ref }) => ref.id === input.model?.id)
+          : undefined;
+      if (savedModel) {
+        modelState.currentModel = savedModel.ref;
+        const thinking = modelState.currentThinkingOptionId;
+        if (thinking && !savedModel.supportedThinkingOptionIds?.includes(thinking)) {
+          delete modelState.currentThinkingOptionId;
+        }
+      }
       const contextWindow = modelState.defaultContextWindowTokensByModel.get(
         modelState.currentModel.id,
       );
       if (
+        savedModel ||
         modelState.currentModel.id !== nativeModelId ||
         modelState.currentThinkingOptionId !== nativeThinkingOptionId ||
         (contextWindow !== undefined &&
@@ -2038,8 +2147,13 @@ export class GrokAdapter implements HarnessAdapter {
   close(): Promise<void> {
     if (!this.#closePromise) {
       this.#accountAbort.abort();
+      this.#credits = null;
+      this.#creditsRefresh = null;
+      this.#creditsGeneration++;
       this.#inspectionCache.clear();
+      this.#inspectionGeneration++;
       this.#closePromise = Promise.all([
+        Promise.resolve(this.auth.dispose?.()),
         this.sessionImport.close(),
         ...[...this.#sessions].map((session) => session.close()),
       ]).then(() => undefined);

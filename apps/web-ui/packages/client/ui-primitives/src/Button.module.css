@@ -1,0 +1,126 @@
+/* Button sizes share the global control-radius scale. */
+.button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  padding: 0 14px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--dsw-duration-fast) var(--dsw-ease-snappy),
+    color var(--dsw-duration-fast) var(--dsw-ease-snappy),
+    box-shadow var(--dsw-duration-fast) var(--dsw-ease-snappy),
+    opacity var(--dsw-duration-fast) var(--dsw-ease-snappy),
+    transform var(--dsw-duration-instant) var(--dsw-ease-snappy);
+}
+
+.button:active:not(:disabled) {
+  transform: scale(var(--dsw-press-scale));
+}
+
+.button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.md {
+  height: 36px;
+}
+
+/* Compact controls retain their dimensions across filled and outlined variants. */
+.sm {
+  height: 28px;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0 10px;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.sm:active:not(:disabled) {
+  transform: scale(var(--dsw-press-scale-sm));
+}
+
+.primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+  box-shadow:
+    inset 0 0.5px 0 color-mix(in srgb, var(--dsw-alias-label-primary-foreground) 18%, transparent),
+    var(--dsw-control-shadow);
+}
+
+.primary:active:not(:disabled) {
+  opacity: 0.9;
+  box-shadow: var(--dsw-control-shadow-active);
+}
+
+.ghost:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+
+/* Outlined actions use the same neutral stroke as settings links.
+   Paint the hairline with an inset box-shadow so subpixel 0.5px borders do not
+   clip on iOS Safari while keeping the 0.5px transparent border box geometry. */
+.outline {
+  border: 0.5px solid transparent;
+  background: transparent;
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px)
+    var(--dsh-button-outline-color, var(--dsw-alias-border-l3));
+}
+
+.outline:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px)
+    var(--dsh-button-outline-color, var(--dsw-alias-border-l4));
+}
+
+.toolbar {
+  background: var(--dsw-alias-button-tool-bar-fill);
+}
+
+.toolbar:active:not(:disabled) {
+  opacity: 0.88;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .primary:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+
+  .ghost:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .outline:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px)
+      var(--dsh-button-outline-color, var(--dsw-alias-border-l4));
+  }
+
+  .toolbar:hover:not(:disabled) {
+    background: var(--dsw-alias-button-tool-bar-hover);
+  }
+}
+
+.icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button {
+    transition: none;
+  }
+}

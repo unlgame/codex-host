@@ -1,0 +1,573 @@
+/** React-commit-driven movement, entry/exit fades, and glide hover highlight for sidebar keyed rows. */
+import {
+  Component,
+  createRef,
+  type FocusEvent,
+  type PointerEvent,
+  type ReactNode,
+  type RefObject,
+  type UIEventHandler,
+} from "react";
+import css from "./AnimatedRows.module.css";
+import {
+  focusSidebarTabStop,
+  navigateSidebar,
+  scheduleSidebarTabStop,
+} from "./sidebar-keyboard.ts";
+
+const ROW_ENTER_MS = 190;
+const ROW_EXIT_MS = 135;
+const ROW_GLIDE_MS = 225;
+const ROW_ENTER_STAGGER_MS = 16;
+const MAX_ENTER_STAGGER_ITEMS = 5;
+const SPRING_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+const EXIT_EASING = "cubic-bezier(0.4, 0, 1, 1)";
+/** Skip full-list FLIP measurement when the list is large or a batch expansion changes many rows at once. */
+export const MAX_FLIP_ANIMATED_ROWS = 80;
+export const MAX_FLIP_DELTA_ROWS = 24;
+
+export function shouldAnimateFlip(previousCount: number, nextCount: number): boolean {
+  return (
+    Math.max(previousCount, nextCount) <= MAX_FLIP_ANIMATED_ROWS &&
+    Math.abs(nextCount - previousCount) <= MAX_FLIP_DELTA_ROWS
+  );
+}
+
+interface AnimatedRowsProps {
+  children: ReactNode;
+  className: string;
+  label: string;
+  /** Unique DOM-order keys matching the rendered data-row-key attributes. */
+  rowKeys: readonly string[];
+  ready: boolean;
+  /** Changes that replace the view or reveal hidden rows settle immediately. */
+  resetKey: string;
+  scrollRef?: RefObject<HTMLDivElement | null>;
+  onScroll?: UIEventHandler<HTMLDivElement>;
+}
+
+interface RowPosition {
+  element: HTMLElement;
+  rect: DOMRect;
+  opacity: number;
+}
+
+interface RowSnapshot {
+  positions: Map<string, RowPosition>;
+  removed: Map<string, RowPosition>;
+  /** Viewport-space top of the anchor row before the commit, used to cancel scroll drift. */
+  anchorViewportTop: number;
+  anchorKey: string | null;
+  /** False before the first interaction or under prefers-reduced-motion: scroll still compensates, motion does not run. */
+  animate: boolean;
+}
+
+function sameRows(previous: AnimatedRowsProps, next: AnimatedRowsProps): boolean {
+  return (
+    previous.rowKeys.length === next.rowKeys.length &&
+    previous.rowKeys.every((key, index) => key === next.rowKeys[index])
+  );
+}
+
+function intersects(row: DOMRect, viewport: DOMRect): boolean {
+  return (
+    row.bottom > viewport.top &&
+    row.top < viewport.bottom &&
+    row.right > viewport.left &&
+    row.left < viewport.right
+  );
+}
+
+function isHoverPointer(pointerType: string): boolean {
+  if (pointerType === "mouse") return true;
+  if (pointerType === "pen") {
+    return (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(hover: hover)").matches
+    );
+  }
+  return false;
+}
+
+/**
+ * Animates keyed sidebar rows only when their rendered membership or order changes.
+ * Motion starts after the first pointer or keyboard input inside the mounted list.
+ * The parent supplies a positioned container for the inert exit overlay.
+ */
+export class AnimatedRows extends Component<AnimatedRowsProps> {
+  private armed = false;
+  private readonly localList = createRef<HTMLDivElement>();
+  private readonly overlay = createRef<HTMLDivElement>();
+  private readonly glidePill = createRef<HTMLDivElement>();
+  private readonly movements = new Map<HTMLElement, Animation>();
+  private readonly exits = new Map<string, { element: HTMLElement; animation: Animation }>();
+  private hoveredRow: HTMLElement | null = null;
+  private glideTarget: HTMLElement | null = null;
+  private glideVisible = false;
+
+  private get list(): RefObject<HTMLDivElement | null> {
+    return this.props.scrollRef ?? this.localList;
+  }
+
+  override componentDidMount(): void {
+    scheduleSidebarTabStop(this.list.current);
+    window.addEventListener("blur", this.hideGlide);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+  }
+
+  override getSnapshotBeforeUpdate(previous: AnimatedRowsProps): RowSnapshot | null {
+    const list = this.list.current;
+    if (
+      sameRows(previous, this.props) ||
+      previous.resetKey !== this.props.resetKey ||
+      !previous.ready ||
+      !this.props.ready ||
+      list === null
+    )
+      return null;
+
+    // Scroll compensation is decoupled from the motion effects: it also runs
+    // before the first interaction, under prefers-reduced-motion, and above the
+    // FLIP size threshold, where a height change above the viewport would
+    // otherwise jump the list because native scroll anchoring is disabled for
+    // the browser's own drift.
+    const animate =
+      this.armed &&
+      typeof list.animate === "function" &&
+      shouldAnimateFlip(previous.rowKeys.length, this.props.rowKeys.length) &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const viewport = list.getBoundingClientRect();
+    const nextKeys = new Set(this.props.rowKeys);
+    if (!animate) {
+      const anchor = this.findViewportAnchor(list, viewport, nextKeys);
+      return {
+        positions: new Map(),
+        removed: new Map(),
+        anchorViewportTop: anchor?.viewportTop ?? 0,
+        anchorKey: anchor?.key ?? null,
+        animate: false,
+      };
+    }
+
+    const positions = this.readPositions();
+    const removed = new Map<string, RowPosition>();
+    for (const [key, row] of positions) {
+      if (nextKeys.has(key) || !intersects(row.rect, viewport)) continue;
+      const clone = row.element.cloneNode(true) as HTMLElement;
+      clone.removeAttribute("data-row-key");
+      clone.removeAttribute("data-hovered");
+      clone.inert = true;
+      clone.style.setProperty(
+        "--dsh-workspace-indent",
+        getComputedStyle(row.element).getPropertyValue("--dsh-workspace-indent"),
+      );
+      removed.set(key, { ...row, element: clone });
+    }
+    // Anchor on the first surviving row that intersects the viewport, so a row
+    // clipped at the top edge can still hold its place and the scroll offset
+    // can be restored before the movement animation reads the new positions.
+    // Rows carrying an in-flight glide are skipped: their rect includes the
+    // animation's transform offset, which would tilt the compensation. Without
+    // this, a height change above the viewport (for example the same thread
+    // expanding in another section) slides every row in view, and WebKit's own
+    // scroll anchoring only sometimes corrects it.
+    let anchorKey: string | null = null;
+    let anchorViewportTop = 0;
+    for (const [key, row] of positions) {
+      if (!nextKeys.has(key) || this.movements.has(row.element)) continue;
+      if (!intersects(row.rect, viewport)) continue;
+      anchorKey = key;
+      anchorViewportTop = row.rect.top - viewport.top;
+      break;
+    }
+    return { positions, removed, anchorViewportTop, anchorKey, animate };
+  }
+
+  override componentDidUpdate(
+    previous: AnimatedRowsProps,
+    _state: unknown,
+    snapshot: RowSnapshot | null,
+  ): void {
+    scheduleSidebarTabStop(this.list.current);
+    const listChanged =
+      !sameRows(previous, this.props) || previous.resetKey !== this.props.resetKey;
+    if (listChanged) this.hideGlide();
+    if (snapshot === null) {
+      if (
+        !sameRows(previous, this.props) ||
+        previous.resetKey !== this.props.resetKey ||
+        previous.ready !== this.props.ready
+      )
+        this.clear();
+      return;
+    }
+
+    this.cancelMovements();
+    const list = this.list.current;
+    const overlay = this.overlay.current;
+    if (list === null) return;
+    this.restoreScroll(snapshot, list);
+    // Without motion (first interaction pending or reduced motion) the scroll
+    // compensation above is the whole job: the rows settle where the commit
+    // and the restored offset put them.
+    if (!snapshot.animate || overlay === null) return;
+    const viewport = list.getBoundingClientRect();
+    const origin = overlay.getBoundingClientRect();
+    const positions = this.readPositions();
+
+    let enterIndex = 0;
+    for (const [key, row] of positions) {
+      this.removeExit(key);
+      const previousRow = snapshot.positions.get(key);
+      if (
+        !intersects(row.rect, viewport) &&
+        (previousRow === undefined || !intersects(previousRow.rect, viewport))
+      )
+        continue;
+      if (previousRow === undefined) {
+        const delay = Math.min(enterIndex, MAX_ENTER_STAGGER_ITEMS) * ROW_ENTER_STAGGER_MS;
+        enterIndex += 1;
+        this.move(
+          row.element,
+          [
+            { opacity: 0, transform: "translate3d(0, -6px, 0)" },
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ],
+          ROW_ENTER_MS,
+          delay,
+        );
+        continue;
+      }
+      const dx = Math.round(previousRow.rect.left - row.rect.left);
+      const dy = Math.round(previousRow.rect.top - row.rect.top);
+      if (dx === 0 && dy === 0 && previousRow.opacity === 1) continue;
+      this.move(
+        row.element,
+        [
+          {
+            transform: `translate3d(${String(dx)}px, ${String(dy)}px, 0)`,
+            opacity: previousRow.opacity,
+          },
+          { transform: "translate3d(0, 0, 0)", opacity: 1 },
+        ],
+        ROW_GLIDE_MS,
+      );
+    }
+
+    for (const [key, row] of snapshot.removed) {
+      const { element } = row;
+      this.removeExit(key);
+      Object.assign(element.style, {
+        position: "absolute",
+        margin: "0",
+        transform: "none",
+        boxSizing: "border-box",
+        left: `${String(Math.round(row.rect.left - origin.left))}px`,
+        top: `${String(Math.round(row.rect.top - origin.top))}px`,
+        width: `${String(Math.round(row.rect.width))}px`,
+        height: `${String(Math.round(row.rect.height))}px`,
+      });
+      overlay.append(element);
+      try {
+        const animation = element.animate(
+          [
+            { opacity: row.opacity, transform: "translate3d(0, 0, 0)" },
+            { opacity: 0, transform: "translate3d(0, -4px, 0)" },
+          ],
+          {
+            duration: ROW_EXIT_MS,
+            easing: EXIT_EASING,
+            fill: "forwards",
+          },
+        );
+        this.exits.set(key, { element, animation });
+        animation.onfinish = () => {
+          this.removeExit(key);
+        };
+      } catch {
+        element.remove();
+      }
+    }
+  }
+
+  override componentWillUnmount(): void {
+    window.removeEventListener("blur", this.hideGlide);
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    this.hideGlide();
+    this.clear();
+  }
+
+  /**
+   * Re-applies the scroll offset the commit displaced, before the movement
+   * animation reads the new positions. The compensation compares the anchor
+   * row's viewport-space tops on both sides of the commit: the browser may
+   * clamp scrollTop while committing (a collapse can shrink the content below
+   * the current offset), and that clamp already moved the anchor back —
+   * compensating from content coordinates would correct the clamp a second
+   * time and slide the anchor row out of view.
+   */
+  private restoreScroll(snapshot: RowSnapshot, list: HTMLDivElement): void {
+    if (snapshot.anchorKey === null) return;
+    const anchor = list.querySelector<HTMLElement>(
+      `[data-row-key="${CSS.escape(snapshot.anchorKey)}"]`,
+    );
+    if (anchor === null) return;
+    const delta =
+      anchor.getBoundingClientRect().top -
+      list.getBoundingClientRect().top -
+      snapshot.anchorViewportTop;
+    if (delta === 0) return;
+    const max = list.scrollHeight - list.clientHeight;
+    list.scrollTop = Math.min(Math.max(list.scrollTop + delta, 0), max);
+  }
+
+  /** Stop at the first surviving row intersecting the viewport instead of measuring every row in a large list. */
+  private findViewportAnchor(
+    list: HTMLDivElement,
+    viewport: DOMRect,
+    nextKeys: ReadonlySet<string>,
+  ): { key: string; viewportTop: number } | null {
+    const rows = list.querySelectorAll<HTMLElement>("[data-row-key]");
+    for (const element of rows) {
+      const key = element.dataset.rowKey;
+      if (key === undefined || !nextKeys.has(key) || this.movements.has(element)) continue;
+      const rect = element.getBoundingClientRect();
+      if (intersects(rect, viewport)) {
+        return { key, viewportTop: rect.top - viewport.top };
+      }
+    }
+    return null;
+  }
+
+  private readPositions(): Map<string, RowPosition> {
+    const list = this.list.current;
+    if (list === null) return new Map();
+    const rows = list.querySelectorAll<HTMLElement>("[data-row-key]");
+    return new Map(
+      Array.from(rows, (element) => {
+        const parsedOpacity = this.movements.has(element)
+          ? Number(getComputedStyle(element).opacity)
+          : 1;
+        return [
+          element.dataset.rowKey as string,
+          {
+            element,
+            rect: element.getBoundingClientRect(),
+            opacity: Number.isFinite(parsedOpacity) ? parsedOpacity : 1,
+          },
+        ];
+      }),
+    );
+  }
+
+  private move(element: HTMLElement, keyframes: Keyframe[], duration: number, delay = 0): void {
+    let animation: Animation;
+    try {
+      animation = element.animate(keyframes, {
+        duration,
+        delay,
+        easing: SPRING_EASING,
+        fill: delay > 0 ? "backwards" : "none",
+      });
+    } catch {
+      return;
+    }
+    this.movements.set(element, animation);
+    animation.onfinish = () => {
+      this.movements.delete(element);
+      animation.cancel();
+    };
+  }
+
+  private setHoveredRow(row: HTMLElement | null): void {
+    if (this.hoveredRow === row) return;
+    if (this.hoveredRow !== null) delete this.hoveredRow.dataset.hovered;
+    this.hoveredRow = row;
+    if (row !== null) row.dataset.hovered = "true";
+  }
+
+  private handleVisibilityChange = (): void => {
+    if (document.hidden) this.hideGlide();
+  };
+
+  private hideGlide = (): void => {
+    this.setHoveredRow(null);
+    this.glideTarget = null;
+    this.glideVisible = false;
+    const list = this.list.current;
+    const pill = this.glidePill.current;
+    if (list !== null) delete list.dataset.glideActive;
+    if (pill !== null) {
+      delete pill.dataset.visible;
+      delete pill.dataset.instant;
+    }
+  };
+
+  private positionGlide(row: HTMLElement | null): void {
+    const list = this.list.current;
+    const pill = this.glidePill.current;
+    if (list === null || pill === null || row === null || !list.contains(row)) {
+      this.hideGlide();
+      return;
+    }
+    const key = row.dataset.rowKey;
+    if (key === undefined || key === "empty" || key.startsWith("empty:")) {
+      this.hideGlide();
+      return;
+    }
+    if (this.movements.has(row)) return;
+    if (this.glideTarget === row && this.glideVisible) return;
+
+    const listRect = list.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    if (rowRect.width <= 0 || rowRect.height <= 0) {
+      this.hideGlide();
+      return;
+    }
+    const x = Math.round(rowRect.left - listRect.left + list.scrollLeft);
+    const y = Math.round(rowRect.top - listRect.top + list.scrollTop);
+    const w = Math.round(rowRect.width);
+    const h = Math.round(rowRect.height);
+    const radius = getComputedStyle(row).borderRadius;
+
+    const applyGeometry = (): void => {
+      pill.style.setProperty("--row-glide-x", `${x}px`);
+      pill.style.setProperty("--row-glide-y", `${y}px`);
+      pill.style.setProperty("--row-glide-w", `${w}px`);
+      pill.style.setProperty("--row-glide-h", `${h}px`);
+      if (radius !== "" && radius !== "0px") {
+        pill.style.setProperty("--row-glide-radius", radius);
+      } else {
+        pill.style.removeProperty("--row-glide-radius");
+      }
+    };
+
+    this.glideTarget = row;
+    if (!this.glideVisible) {
+      pill.dataset.instant = "true";
+      applyGeometry();
+      void pill.offsetWidth;
+      delete pill.dataset.instant;
+      this.glideVisible = true;
+    } else {
+      applyGeometry();
+    }
+    list.dataset.glideActive = "true";
+    pill.dataset.visible = "true";
+  }
+
+  private handlePointerMove = (event: PointerEvent<HTMLDivElement>): void => {
+    if (!isHoverPointer(event.pointerType) || event.buttons !== 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const row = target?.closest<HTMLElement>("[data-row-key]") ?? null;
+    const list = this.list.current;
+    if (row === null || list === null || !list.contains(row)) {
+      if (this.hoveredRow !== null || this.glideVisible) this.hideGlide();
+      return;
+    }
+    const key = row.dataset.rowKey;
+    if (key === undefined || key === "empty" || key.startsWith("empty:")) {
+      if (this.hoveredRow !== null || this.glideVisible) this.hideGlide();
+      return;
+    }
+    if (this.movements.has(row)) {
+      if (this.hoveredRow !== null || this.glideVisible) this.hideGlide();
+      return;
+    }
+    this.setHoveredRow(row);
+    if (row === this.glideTarget && this.glideVisible) return;
+    this.positionGlide(row);
+  };
+
+  private handleScroll: UIEventHandler<HTMLDivElement> = (event) => {
+    if (this.hoveredRow !== null || this.glideVisible) this.hideGlide();
+    this.props.onScroll?.(event);
+  };
+
+  private handlePointerDownCapture = (event: PointerEvent<HTMLDivElement>): void => {
+    this.armed = true;
+    if (!isHoverPointer(event.pointerType)) {
+      if (this.hoveredRow !== null || this.glideVisible) this.hideGlide();
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    const row = target?.closest<HTMLElement>("[data-row-key]") ?? null;
+    if (this.hoveredRow !== null && this.hoveredRow !== row) this.setHoveredRow(null);
+  };
+
+  private handleFocusCapture = (event: FocusEvent<HTMLDivElement>): void => {
+    focusSidebarTabStop(this.list.current, event.target);
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const row = target?.closest<HTMLElement>("[data-row-key]") ?? null;
+    if (row === null) return;
+    let focusVisible = false;
+    try {
+      focusVisible =
+        row.matches(":focus-visible") || (target !== null && target.matches(":focus-visible"));
+    } catch {
+      focusVisible = false;
+    }
+    if (focusVisible) {
+      this.setHoveredRow(null);
+      this.positionGlide(row);
+    }
+  };
+
+  private handleBlurCapture = (event: FocusEvent<HTMLDivElement>): void => {
+    const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (next !== null && this.list.current?.contains(next)) return;
+    this.hideGlide();
+  };
+
+  private cancelMovements(): void {
+    for (const animation of this.movements.values()) {
+      animation.onfinish = null;
+      animation.cancel();
+    }
+    this.movements.clear();
+  }
+
+  private removeExit(key: string): void {
+    const exit = this.exits.get(key);
+    if (exit === undefined) return;
+    exit.animation.onfinish = null;
+    exit.animation.cancel();
+    exit.element.remove();
+    this.exits.delete(key);
+  }
+
+  private clear(): void {
+    this.cancelMovements();
+    for (const key of this.exits.keys()) this.removeExit(key);
+  }
+
+  override render(): ReactNode {
+    return (
+      <>
+        <div
+          ref={this.list}
+          className={this.props.className}
+          role="tree"
+          aria-label={this.props.label}
+          onScroll={this.handleScroll}
+          onKeyDown={navigateSidebar}
+          onPointerMove={this.handlePointerMove}
+          onPointerLeave={this.hideGlide}
+          onDragStartCapture={this.hideGlide}
+          onFocusCapture={this.handleFocusCapture}
+          onBlurCapture={this.handleBlurCapture}
+          onPointerDownCapture={this.handlePointerDownCapture}
+          onKeyDownCapture={() => {
+            this.armed = true;
+          }}
+        >
+          <div ref={this.glidePill} className={css.glidePill} aria-hidden="true" />
+          {this.props.children}
+        </div>
+        <div ref={this.overlay} className={css.exits} aria-hidden="true" />
+      </>
+    );
+  }
+}

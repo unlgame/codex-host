@@ -9,6 +9,9 @@ use std::ptr::null;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
 type Handle = *mut c_void;
 
 const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
@@ -17,6 +20,9 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
 const PROCESS_TERMINATE: u32 = 0x0000_0001;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+// Explicit native service launches request CREATE_BREAKAWAY_FROM_JOB. Ordinary
+// children (including Node's detached subprocesses) remain supervised by default.
+const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
 const MOVE_FILE_REPLACE_EXISTING: u32 = 0x0000_0001;
 const MOVE_FILE_WRITE_THROUGH: u32 = 0x0000_0008;
 const ATOMIC_REPLACE_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -120,6 +126,22 @@ unsafe extern "system" {
 pub struct ProcessEntry {
     pub id: u32,
     pub parent_id: u32,
+    executable_name: [u16; 260],
+}
+
+impl ProcessEntry {
+    pub fn executable_name(&self) -> String {
+        let end = self
+            .executable_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(260);
+        String::from_utf16_lossy(&self.executable_name[..end])
+    }
+
+    pub fn has_executable_name(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.executable_name())
+    }
 }
 
 pub struct ChildJob(Handle);
@@ -181,18 +203,20 @@ pub fn process_entries() -> io::Result<Vec<ProcessEntry>> {
         let mut entry: NativeProcessEntry = zeroed();
         entry.size = size_of::<NativeProcessEntry>() as u32;
         let mut entries = Vec::new();
-        if Process32FirstW(snapshot, &mut entry) != 0 {
-            loop {
-                entries.push(ProcessEntry {
-                    id: entry.process_id,
-                    parent_id: entry.parent_process_id,
-                });
-                if Process32NextW(snapshot, &mut entry) == 0 {
-                    break;
-                }
-            }
+        let mut found = Process32FirstW(snapshot, &mut entry);
+        while found != 0 {
+            entries.push(ProcessEntry {
+                id: entry.process_id,
+                parent_id: entry.parent_process_id,
+                executable_name: entry.executable_name,
+            });
+            found = Process32NextW(snapshot, &mut entry);
         }
+        let error = io::Error::last_os_error();
         CloseHandle(snapshot);
+        if error.raw_os_error() != Some(windows::Win32::Foundation::ERROR_NO_MORE_FILES.0 as i32) {
+            return Err(error);
+        }
         Ok(entries)
     }
 }
@@ -206,9 +230,10 @@ pub fn process_image_path(process_id: u32) -> io::Result<PathBuf> {
         let mut buffer = vec![0_u16; 32_768];
         let mut length = buffer.len() as u32;
         let result = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length);
+        let error = (result == 0).then(io::Error::last_os_error);
         CloseHandle(process);
-        if result == 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(error) = error {
+            return Err(error);
         }
         buffer.truncate(length as usize);
         Ok(PathBuf::from(String::from_utf16_lossy(&buffer)))
@@ -254,49 +279,79 @@ pub fn terminate_process_instance(
     expected_started_at_micros: u64,
     exit_code: u32,
 ) -> io::Result<bool> {
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let inspect_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE.0;
+    let describe = |operation: &str, error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("{operation} PID {process_id}: {error}"),
+        )
+    };
     unsafe {
-        let process = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            0,
-            process_id,
-        );
+        let process = OpenProcess(inspect_access | PROCESS_TERMINATE, 0, process_id);
         if process.is_null() {
-            return Ok(false);
-        }
-        let current_started_at_micros = match process_started_at_micros_from_handle(process) {
-            Ok(value) => value,
-            Err(error) => {
-                CloseHandle(process);
-                return Err(error);
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(ERROR_INVALID_PARAMETER) if process_id != 0 => return Ok(false),
+                Some(5) => {
+                    let observer = OpenProcess(inspect_access, 0, process_id);
+                    if observer.is_null() {
+                        if io::Error::last_os_error().raw_os_error()
+                            == Some(ERROR_INVALID_PARAMETER)
+                        {
+                            return Ok(false);
+                        }
+                    } else {
+                        let exited = handle_has_exited(observer);
+                        let started = process_started_at_micros_from_handle(observer);
+                        CloseHandle(observer);
+                        if exited
+                            || started.is_ok_and(|started| started != expected_started_at_micros)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+                _ => {}
             }
-        };
-        if current_started_at_micros != expected_started_at_micros {
-            CloseHandle(process);
-            return Ok(false);
+            return Err(describe("OpenProcess", error));
         }
-        let result = TerminateProcess(process, exit_code);
-        let error = if result == 0 {
-            Some(io::Error::last_os_error())
-        } else {
-            None
-        };
+        let result = (|| {
+            match process_started_at_micros_from_handle(process) {
+                Ok(started) if started != expected_started_at_micros => return Ok(false),
+                Ok(_) => {}
+                Err(_) if handle_has_exited(process) => return Ok(false),
+                Err(error) => return Err(describe("GetProcessTimes", error)),
+            }
+            if TerminateProcess(process, exit_code) == 0 {
+                let error = io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(5 | ERROR_INVALID_PARAMETER))
+                    && WaitForSingleObject(HANDLE(process), 50) == WAIT_OBJECT_0
+                {
+                    return Ok(true);
+                }
+                return Err(describe("TerminateProcess", error));
+            }
+            Ok(true)
+        })();
         CloseHandle(process);
-        match error {
-            Some(error) => Err(error),
-            None => Ok(true),
-        }
+        result
     }
 }
 
 pub fn terminate_process(process_id: u32, exit_code: u32) -> io::Result<()> {
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE, 0, process_id);
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE.0, 0, process_id);
         if process.is_null() {
             return Err(io::Error::last_os_error());
         }
         let result = TerminateProcess(process, exit_code);
         let error = if result == 0 {
-            Some(io::Error::last_os_error())
+            let error = io::Error::last_os_error();
+            // Windows also reports access denied for an already terminated process.
+            let already_exited = error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32)
+                && handle_has_exited(process);
+            (!already_exited).then_some(error)
         } else {
             None
         };
@@ -306,6 +361,22 @@ pub fn terminate_process(process_id: u32, exit_code: u32) -> io::Result<()> {
             None => Ok(()),
         }
     }
+}
+
+pub fn process_has_exited(process_id: u32) -> bool {
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE.0, 0, process_id);
+        if process.is_null() {
+            return false;
+        }
+        let exited = handle_has_exited(process);
+        CloseHandle(process);
+        exited
+    }
+}
+
+fn handle_has_exited(process: Handle) -> bool {
+    unsafe { WaitForSingleObject(HANDLE(process), 0) == WAIT_OBJECT_0 }
 }
 
 pub fn atomic_replace_file(source: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
@@ -347,7 +418,8 @@ pub fn guard_child(child: &Child) -> io::Result<ChildJob> {
             return Err(io::Error::last_os_error());
         }
         let mut information: ExtendedLimitInformation = zeroed();
-        information.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        information.basic_limit_information.limit_flags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         let configured = SetInformationJobObject(
             job,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
@@ -375,10 +447,34 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use super::atomic_replace_file;
+    use super::{
+        atomic_replace_file, process_started_at_micros_from_handle, terminate_process,
+        terminate_process_instance,
+    };
+    use std::os::windows::io::AsRawHandle;
 
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+    #[test]
+    fn terminating_an_exited_process_succeeds_while_its_handle_is_open() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .expect("start an independent process");
+        assert!(
+            child
+                .wait()
+                .expect("wait for the process to exit")
+                .success()
+        );
+
+        let started = process_started_at_micros_from_handle(child.as_raw_handle()).unwrap();
+        terminate_process_instance(child.id(), started, 1)
+            .expect("the exact process already exited");
+        terminate_process(child.id(), 1).expect("the process already exited");
+        assert!(!crate::process_exists(child.id()));
+    }
 
     #[test]
     fn retries_atomic_replace_while_a_transient_reader_blocks_deletion() {

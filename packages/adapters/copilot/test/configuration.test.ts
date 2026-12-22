@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import type { CopilotClient, CopilotSession } from "@github/copilot-sdk";
+import type { CopilotClient, CopilotSession } from "@microsoft/copilot-sdk";
 import {
   confirmedConfiguration,
   modelCatalog,
   modelRef,
+  normalizeStoredCopilotModelRef,
   readModels,
   requireModel,
   selectThinking,
@@ -29,6 +30,11 @@ describe("Copilot native model choices", () => {
     expect(modelCatalog([first, second]).defaultModel).toEqual(modelRef("first"));
     expect(modelCatalog([first]).defaultModel).toEqual(modelRef("first"));
     expect(modelCatalog([]).defaultModel).toBeUndefined();
+    const id = "provider/模型 [1m]";
+    const catalog = modelCatalog([auto, { id, name: "Custom" }]);
+    const saved = modelRef(Buffer.from(id).toString("base64url"));
+    expect(catalog.models[1]?.ref).toEqual({ id });
+    expect(normalizeStoredCopilotModelRef(saved, catalog)).toEqual({ id });
   });
   it("does not present a stored but unadvertised Auto effort as effective Thinking", async () => {
     const session = {
@@ -44,6 +50,36 @@ describe("Copilot native model choices", () => {
     expect(state.resolvedModelLabel).toBe("Auto");
     expect(state.availableThinkingOptions).toEqual([]);
     expect(state.effectiveThinkingOptionId).toBeUndefined();
+
+    const capabilitySession = {
+      rpc: {
+        model: {
+          getCurrent: async () => ({ modelId: "v4-model", reasoningEffort: "medium" }),
+          list: async () => ({
+            list: [
+              {
+                id: "v4-model",
+                name: "V4 Model",
+                capabilities: { supports: { reasoning_effort: ["low", "medium", "high"] } },
+              },
+            ],
+            providers: [{ kind: "copilot" }],
+          }),
+        },
+        permissions: { getMode: async () => ({ mode: "manual" }) },
+      },
+    } as unknown as CopilotSession;
+    const capabilityState = await confirmedConfiguration(
+      capabilitySession,
+      client() as unknown as CopilotClient,
+    );
+    expect(capabilityState.effectiveModel).toEqual(modelRef("v4-model"));
+    expect(capabilityState.effectiveThinkingOptionId).toBe("medium");
+    expect(capabilityState.availableThinkingOptions).toEqual([
+      { id: "low", label: "low" },
+      { id: "medium", label: "medium" },
+      { id: "high", label: "high" },
+    ]);
   });
   it("includes the authenticated native Auto routing choice when concrete models are empty", async () => {
     const native = client();
@@ -60,14 +96,35 @@ describe("Copilot native model choices", () => {
     const list = vi.fn(async () => ({
       list: [
         { id: "native-model", name: "Native", supportedReasoningEfforts: ["low", "high"] },
+        {
+          id: "capability-model",
+          name: "Capability",
+          capabilities: { supports: { reasoning_effort: ["low", "medium", "high"] } },
+        },
+        {
+          id: "non-reasoning",
+          name: "NonReasoning",
+          capabilities: { supports: { reasoning_effort: false } },
+        },
         { id: "blocked", name: "Blocked", policy: { state: "disabled" } },
       ],
       providers: [{ kind: "copilot" }],
     }));
     const session = { rpc: { model: { list } } } as unknown as CopilotSession;
     const models = await readModels(native as unknown as CopilotClient, session);
-    expect(models.map(({ id }) => id)).toEqual(["auto", "native-model"]);
+    expect(models.map(({ id }) => id)).toEqual([
+      "auto",
+      "native-model",
+      "capability-model",
+      "non-reasoning",
+    ]);
     expect(requireModel(models, "native-model").supportedReasoningEfforts).toEqual(["low", "high"]);
+    expect(requireModel(models, "capability-model").supportedReasoningEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(requireModel(models, "non-reasoning").supportedReasoningEfforts).toBeUndefined();
     expect(() => requireModel(models, "blocked")).toThrow("does not offer");
     expect(list).toHaveBeenCalledWith({ skipCache: true });
     expect(native.rpc.models.list).not.toHaveBeenCalled();

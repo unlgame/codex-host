@@ -53,10 +53,17 @@ export async function buildDesktopControllerBundle({ repositoryRoot, outputPath 
     packages: "bundle",
     sourcemap: false,
     metafile: true,
-    minify: false,
+    // Renderer injection serializes helper functions with `.toString()` and relies on
+    // preserved module-level identifiers in default parameters; never rename identifiers.
+    minifyWhitespace: true,
+    minifySyntax: true,
+    minifyIdentifiers: false,
     treeShaking: true,
     charset: "utf8",
     legalComments: "none",
+    banner: {
+      js: 'import { createRequire as __codexhostCreateRequire } from "node:module"; const require = __codexhostCreateRequire(import.meta.url);',
+    },
     logLevel: "silent",
   });
   if (!result.metafile) throw new Error("Desktop Controller build did not return a metafile");

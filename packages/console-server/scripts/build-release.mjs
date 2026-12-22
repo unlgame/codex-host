@@ -52,11 +52,13 @@ export async function buildConsoleServerBundle({ repositoryRoot, outputPath }) {
     packages: "bundle",
     sourcemap: false,
     metafile: true,
-    // The page script is served from its own function source; keep it readable.
-    minify: false,
+    minify: true,
     treeShaking: true,
     charset: "utf8",
     legalComments: "none",
+    banner: {
+      js: 'import { createRequire as __codexhostCreateRequire } from "node:module"; const require = __codexhostCreateRequire(import.meta.url);',
+    },
     logLevel: "silent",
   });
   if (!result.metafile) throw new Error("Console Server build did not return a metafile");

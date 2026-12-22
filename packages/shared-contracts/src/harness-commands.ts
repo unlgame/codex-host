@@ -37,10 +37,13 @@ export type HarnessCommandDescriptor = z.infer<typeof harnessCommandDescriptorSc
 export const harnessCommandCatalogSchema = z
   .object({
     commands: z.array(harnessCommandDescriptorSchema),
+    /** Partial discovery failures; valid commands remain available. */
+    warnings: z.array(z.string().min(1)).optional(),
     /**
-     * `live` when the catalog includes what a native Session reports for its
-     * workspace (custom commands, skills); `static` for Adapter built-ins only.
-     * Omitted by Adapters; set by the Host on inspection results.
+     * `live` when a native Session has reported its live catalog for the
+     * workspace (even when filtering leaves only built-ins); `static` for
+     * Adapter built-ins only before live commands arrive. Adapters may set
+     * `live` once their Session's live catalog has loaded.
      */
     source: z.enum(["live", "static"]).optional(),
   })
@@ -93,7 +96,7 @@ export type ThreadCommandExecuteParams = z.infer<typeof threadCommandExecutePara
 export const threadCommandExecuteResultSchema = z
   .object({
     accepted: z.literal(true),
-    turnId: hostTurnIdSchema,
+    turnId: hostTurnIdSchema.optional(),
   })
   .strict();
 

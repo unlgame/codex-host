@@ -230,7 +230,7 @@ export class FakeHarnessSession implements HarnessSession {
         rollbackLastTurn: supportsRollbackLastTurn,
       },
       subagents: { observe: false, readTranscript: false },
-      ...(supportsSteer ? { steer: true } : {}),
+      ...(supportsSteer ? { steer: true, confirmedSteer: "text" as const } : {}),
     };
     this.cwd = cwd;
     this.#catalog = catalog;
@@ -1066,6 +1066,7 @@ export class FakeHarnessSession implements HarnessSession {
 }
 
 export class FakeHarnessAdapter implements HarnessAdapter {
+  readSnapshot?: NonNullable<HarnessAdapter["readSnapshot"]>;
   readonly harnessId: HarnessId;
   readonly catalog: HarnessModelCatalog;
   readonly permissionModes: HarnessPermissionModeCatalog | undefined;

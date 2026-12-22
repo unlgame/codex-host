@@ -15,8 +15,8 @@ import {
   releaseBuildCommands,
   validatePayload,
 } from "../../scripts/release/prepare-payload.mjs";
+import { linuxGlibcCargoArguments } from "../../scripts/release/linux-glibc.mjs";
 import { releaseTarget } from "../../scripts/release/targets.mjs";
-import { preinstalledHarnessPluginPaths } from "../../scripts/release/harness-plugins.mjs";
 
 async function temporaryDirectory() {
   return mkdtemp(path.join(os.tmpdir(), "codexhost-payload-"));
@@ -59,13 +59,24 @@ describe("release Payload", () => {
       "C:\\node\\node.exe",
       "C:\\node\\node.exe",
       "cargo",
+      "cargo",
     ]);
     expect(commands[0].args).toEqual(["C:\\node\\npm-cli.js", "run", "build:typescript"]);
-    expect(commands.at(-1).args).toContain("aarch64-pc-windows-msvc");
-    expect(commands.at(-1).args).toContain("codexhost-launcher");
-    expect(commands.at(-1).args).toContain("codexhost-shim");
-    expect(commands.at(-1).args).toContain("codexhost-updater");
+    expect(commands[2].args).toContain("aarch64-pc-windows-msvc");
+    expect(commands[2].args).toContain("codexhost-launcher");
+    expect(commands[2].args).toContain("codexhost-shim");
+    expect(commands[2].args).toContain("codexhost-updater");
+    expect(commands[2].args).toContain("codexhost-screenshot");
+    expect(commands[3].args).toContain("apps/desktop-shell/src-tauri/Cargo.toml");
+    expect(commands[3].args).toContain("--release");
+    expect(commands[3].args).toContain("--locked");
+    expect(commands[3].args).toContain("aarch64-pc-windows-msvc");
     expect(() => npmReleaseCommand(["--version"], "win32", {})).toThrow("npm_execpath");
+
+    const linux = releaseBuildCommands(releaseTarget("linux-x64"), "linux");
+    expect(linux.map((command) => command.command)).toEqual(["npm", "npm", "cargo"]);
+    expect(linux[2].args.slice(0, 5)).toEqual(linuxGlibcCargoArguments("x86_64-unknown-linux-gnu"));
+    expect(linux[2].args).not.toContain("codexhost-screenshot");
   });
 
   it.runIf(process.platform === "win32")("starts the current npm CLI without a batch file", () => {
@@ -85,6 +96,22 @@ describe("release Payload", () => {
     await expect(prepareReleasePayload({ target })).rejects.toThrow("requires host platform");
   });
 
+  it("rejects a Windows ARM64 payload missing its target Koffi binding", async () => {
+    const root = await temporaryDirectory();
+    const target = releaseTarget("windows-arm64");
+    const binding = "app/web-modules/node_modules/@koromix/koffi-win32-arm64/package.json";
+    try {
+      expect(expectedPayloadPaths(target)).toContain(binding);
+      await createPayload(root, target);
+      await rm(path.join(root, binding));
+      await expect(
+        validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+      ).rejects.toThrow(binding);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("validates the platform allowlists including preinstalled plugin resources", async () => {
     const root = await temporaryDirectory();
     const target = releaseTarget("macos-arm64");
@@ -92,28 +119,113 @@ describe("release Payload", () => {
       await createPayload(root, target);
       const paths = await validatePayload({ payloadRoot: root, target, root: "/repo/source" });
       expect(paths).toEqual(expectedPayloadPaths(target));
-      expect(paths).toHaveLength(31 + preinstalledHarnessPluginPaths().length);
-      expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toHaveLength(
-        33 + preinstalledHarnessPluginPaths().length,
-      );
       expect(paths).toContain("licenses/tailwindcss-LICENSE.txt");
       expect(paths).toContain("app/plugins/enabled.json");
       expect(paths).toContain("app/console-server.mjs");
       expect(paths).toContain("app/console-web.js");
+      expect(paths).toContain("app/desktop-mcp-client.mjs");
       expect(paths).toContain("app/plugins/claude-code/plugin.mjs");
       expect(paths).toContain("app/plugins/codex-usage/plugin.mjs");
       expect(paths).toContain("app/plugins/codex-usage/manifest.json");
       expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toContain(
         "libexec/codexhost-node-repl.exe",
       );
+      expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toContain(
+        "libexec/codexhost-screenshot.exe",
+      );
       expect(paths).not.toContain("libexec/codexhost-node-repl");
+      expect(paths).not.toContain("libexec/codexhost-screenshot");
       expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toContain(
         "bin/codexhost-start.exe",
       );
+      expect(paths).toContain("libexec/CodexHost.app/Contents/Info.plist");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/MacOS/CodexHost");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/Resources/AppIcon.icns");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/_CodeSignature/CodeResources");
+      expect(paths).not.toContain("libexec/codexhost-shell");
+      expect(expectedPayloadPaths(releaseTarget("windows-x64"))).toContain(
+        "libexec/codexhost-shell.exe",
+      );
+      const linuxPaths = expectedPayloadPaths(releaseTarget("linux-arm64"));
+      expect(linuxPaths).toContain("runtime/node");
+      expect(linuxPaths).toContain(
+        "app/web-modules/node_modules/node-pty/prebuilds/linux-arm64/pty.node",
+      );
+      expect(linuxPaths.filter((relative) => relative.includes("codexhost-shell"))).toEqual([]);
       expect(paths).toContain("libexec/codexhost-updater");
       expect(paths).toContain("app/codexhost-distribution.json");
       expect(paths).not.toContain("release-manifest.json");
       expect(paths).not.toContain("SHA256SUMS.txt");
+      expect(paths).toContain("app/web-server.mjs");
+      expect(paths).toContain("app/web-modules/office-engines.json");
+      const wrongPty = path.join(
+        root,
+        "app/web-modules/node_modules/node-pty/prebuilds/linux-x64/pty.node",
+      );
+      await mkdir(path.dirname(wrongPty), { recursive: true });
+      await writeFile(wrongPty, "wrong platform");
+      await expect(
+        validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+      ).rejects.toThrow("non-allowlist");
+      await rm(wrongPty);
+      const hostEntry = path.join(root, "app/host-runtime.mjs");
+      const hostChunk = "app/host-chunk-ABCD1234.mjs";
+      await writeFile(hostEntry, 'await import("./host-chunk-ABCD1234.mjs");');
+      await expect(
+        validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+      ).rejects.toThrow("Missing Host chunk");
+      await writeFile(path.join(root, hostChunk), "export {};");
+      expect(await validatePayload({ payloadRoot: root, target, root: "/repo/source" })).toContain(
+        hostChunk,
+      );
+      await writeFile(hostEntry, "export {};");
+      await expect(
+        validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+      ).rejects.toThrow("Unreferenced Host chunks");
+      await rm(path.join(root, hostChunk));
+      const claudeEntry = path.join(root, "app/plugins/claude-code/plugin.mjs");
+      const originalClaudeEntry = await readFile(claudeEntry, "utf8");
+      const sharedChunk = path.join(root, "app/plugins/_shared/chunk-ABCD1234.mjs");
+      const nestedChunk = path.join(root, "app/plugins/_shared/chunk-NESTED56.mjs");
+      await mkdir(path.dirname(sharedChunk), { recursive: true });
+      await writeFile(claudeEntry, 'import "../_shared/chunk-ABCD1234.mjs";\n');
+      await writeFile(sharedChunk, 'import "./chunk-NESTED56.mjs";\nexport const shared = 1;\n');
+      await writeFile(nestedChunk, "export const nested = 2;\n");
+      const validatedWithChunks = await validatePayload({
+        payloadRoot: root,
+        target,
+        root: "/repo/source",
+      });
+      expect(validatedWithChunks).toContain("app/plugins/_shared/chunk-ABCD1234.mjs");
+      expect(validatedWithChunks).toContain("app/plugins/_shared/chunk-NESTED56.mjs");
+      await rm(nestedChunk);
+      await expect(
+        validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+      ).rejects.toThrow(
+        "missing referenced shared plugin chunks: app/plugins/_shared/chunk-NESTED56.mjs",
+      );
+      await writeFile(nestedChunk, "export const nested = 2;\n");
+      const orphanChunk = path.join(root, "app/plugins/_shared/orphan-9999.mjs");
+      await writeFile(orphanChunk, "export const unused = 0;\n");
+      await expect(
+        validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+      ).rejects.toThrow("unreferenced shared plugin chunks: app/plugins/_shared/orphan-9999.mjs");
+      await rm(orphanChunk);
+      for (const disallowed of [
+        "app/plugins/_shared/chunk-ABCD1234.mjs.map",
+        "app/plugins/_shared/manifest.json",
+        "app/plugins/_shared/nested/chunk.mjs",
+      ]) {
+        const badPath = path.join(root, ...disallowed.split("/"));
+        await mkdir(path.dirname(badPath), { recursive: true });
+        await writeFile(badPath, "unexpected");
+        await expect(
+          validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
+        ).rejects.toThrow(`non-allowlist files: ${disallowed}`);
+        await rm(badPath);
+      }
+      await writeFile(claudeEntry, originalClaudeEntry);
+      await rm(path.join(root, "app/plugins/_shared"), { recursive: true });
       await writeFile(path.join(root, "app/host-runtime.js.map"), "unexpected");
       await expect(
         validatePayload({ payloadRoot: root, target, root: "/repo/source" }),
@@ -178,6 +290,17 @@ describe("release Payload", () => {
           "Qoder Product Service Terms",
         );
       }
+      for (const name of ["parse5", "entities"]) {
+        const licensePath = `licenses/${name}-LICENSE.txt`;
+        expect(notice).toContain(licensePath);
+        expect(await readFile(path.join(output, licensePath), "utf8")).toBe(
+          await readFile(path.join(root, "node_modules", name, "LICENSE"), "utf8"),
+        );
+      }
+      expect(notice).toContain("@microsoft/copilot-sdk");
+      expect(notice).toContain("licenses/Copilot-SDK-LICENSE.txt");
+      expect(notice).toContain("licenses/lossless-json-LICENSE.md");
+      expect(notice).toContain("licenses/VSCode-JSONRPC-LICENSE.txt");
       expect(notice).toContain("@qoder-ai/qoder-agent-sdk");
       expect(notice).toContain("@qodercn-ai/qodercn-agent-sdk");
       expect(notice).toContain("@opencode-ai/sdk");
@@ -187,6 +310,13 @@ describe("release Payload", () => {
       ).toContain("MIT License");
       expect(notice).toContain("licenses/OpenCode-SDK-LICENSE.txt");
       expect(license).toContain("Copyright (c) 2025 opencode");
+      expect(notice).toContain("licenses/DesktopScreenshot-NOTICES.txt");
+      const nativeNotices = await readFile(
+        path.join(output, "licenses/DesktopScreenshot-NOTICES.txt"),
+        "utf8",
+      );
+      expect(nativeNotices).toContain("xcap 0.9.8");
+      expect(nativeNotices).toContain("Apache License");
     } finally {
       await rm(output, { recursive: true, force: true });
     }

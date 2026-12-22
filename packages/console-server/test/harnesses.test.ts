@@ -8,7 +8,12 @@ import { createConsoleHarnesses, harnessPluginRoots } from "../src/harnesses.js"
 
 let root: string;
 
-async function plugin(pluginsRoot: string, id: string, launchCommand: boolean): Promise<void> {
+async function plugin(
+  pluginsRoot: string,
+  id: string,
+  launchCommand: boolean,
+  iconStyle?: Record<string, unknown>,
+): Promise<void> {
   await mkdir(path.join(pluginsRoot, id), { recursive: true });
   await writeFile(
     path.join(pluginsRoot, id, "manifest.json"),
@@ -18,6 +23,7 @@ async function plugin(pluginsRoot: string, id: string, launchCommand: boolean): 
       name: id.toUpperCase(),
       version: "1.0.0",
       ...(launchCommand ? { launchCommand: true } : {}),
+      ...(iconStyle ? { iconStyle } : {}),
       adapterApiVersion: 1,
       entry: "plugin.mjs",
     }),
@@ -51,7 +57,14 @@ describe("console Harnesses", () => {
 
   it("lists manifests without importing plugin code and writes shared launch settings", async () => {
     const pluginsRoot = path.join(root, "plugins");
-    await plugin(pluginsRoot, "pi", true);
+    const piIconStyle = {
+      vector: {
+        viewBox: "-0.75 -0.75 25.5 25.5",
+        color: "currentColor",
+        paths: [{ d: "M1 1h10v10H1z" }],
+      },
+    };
+    await plugin(pluginsRoot, "pi", true, piIconStyle);
     await plugin(pluginsRoot, "grok", false);
     await writeFile(
       path.join(pluginsRoot, "enabled.json"),
@@ -61,9 +74,16 @@ describe("console Harnesses", () => {
     const harnesses = createConsoleHarnesses([pluginsRoot], environment);
 
     const listed = await harnesses.list();
-    expect(listed.map((harness) => [harness.id, harness.enabled, harness.launchCommand])).toEqual([
-      ["pi", true, true],
-      ["grok", false, false],
+    expect(
+      listed.map((harness) => [
+        harness.id,
+        harness.enabled,
+        harness.launchCommand,
+        harness.iconStyle,
+      ]),
+    ).toEqual([
+      ["pi", true, true, piIconStyle],
+      ["grok", false, false, null],
     ]);
 
     const installation = path.join(root, "pi-install");
@@ -83,5 +103,31 @@ describe("console Harnesses", () => {
     await expect(harnesses.setLaunchPath("pi", path.join(root, "nope"))).rejects.toMatchObject({
       status: 400,
     });
+  });
+
+  it("reports unreadable launch settings and replaces them on reset", async () => {
+    const pluginsRoot = path.join(root, "plugins");
+    await plugin(pluginsRoot, "pi", true);
+    await writeFile(
+      path.join(pluginsRoot, "enabled.json"),
+      JSON.stringify({ version: 1, enabled: ["pi"] }),
+    );
+    const settings = path.join(root, "data", "harness-launch-settings", "pi.json");
+    await mkdir(path.dirname(settings), { recursive: true });
+    await writeFile(settings, "{not json\n");
+    const harnesses = createConsoleHarnesses([pluginsRoot], {
+      CODEXHOST_DATA_DIR: path.join(root, "data"),
+    });
+
+    const [listed] = await harnesses.list();
+    expect(listed).toMatchObject({ id: "pi", launchPath: null });
+    expect(listed?.launchPathError).toContain(settings);
+
+    await expect(harnesses.setLaunchPath("pi", null)).resolves.toMatchObject({
+      launchPath: null,
+      launchPathError: null,
+    });
+    await expect(readFile(settings, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await harnesses.list())[0]).toMatchObject({ launchPath: null, launchPathError: null });
   });
 });

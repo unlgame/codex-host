@@ -1,12 +1,16 @@
 import { composerIndicatorsSchema, type ThreadUsageSnapshot } from "@codexhost/shared-contracts";
 
 export interface HostUsage {
+  /** Adapter-only: cumulative tokens are authoritatively unknown; do not restore saved totals. */
+  tokenUsageUnknown?: true;
   composerIndicators?: ThreadUsageSnapshot["composerIndicators"];
   inputTokens?: number;
   cachedInputTokens?: number;
   cacheWriteInputTokens?: number;
   outputTokens?: number;
   outputTokensPerSecond?: number;
+  /** Host-derived: timed request output / generation time across the retained Session. */
+  sessionOutputTokensPerSecond?: number;
   /** Latest Turn output / native API duration, including first-output wait; not generation TPS. */
   apiOutputTokensPerSecond?: number;
   reasoningOutputTokens?: number;
@@ -32,6 +36,8 @@ export interface HostUsage {
   sessionCacheHitRatePercent?: number;
   /** Host-derived: latest Turn start to its first reasoning or text output, as observed by Host. */
   timeToFirstOutputMs?: number;
+  /** Host-derived: latest verified native request's time to first output. */
+  latestRequestTimeToFirstOutputMs?: number;
   /** How `totalCostUsd` was obtained; present only with `totalCostUsd`. */
   costSource?: HostUsageCostSource;
   /**
@@ -46,7 +52,9 @@ export type HostUsageCostSource = "publicPrice" | "native";
 /** Fields only Host metering may publish; Adapter snapshots carrying them are stripped by Host. */
 export const hostDerivedUsageFields = [
   "sessionCacheHitRatePercent",
+  "sessionOutputTokensPerSecond",
   "timeToFirstOutputMs",
+  "latestRequestTimeToFirstOutputMs",
   "costSource",
   "unpricedModels",
 ] as const satisfies ReadonlyArray<keyof HostUsage>;
@@ -66,6 +74,7 @@ const safeIntegerFields = [
   "planFiveHourResetsAtUnix",
   "planSevenDayResetsAtUnix",
   "timeToFirstOutputMs",
+  "latestRequestTimeToFirstOutputMs",
 ] as const satisfies ReadonlyArray<keyof HostUsage>;
 
 const percentFields = [
@@ -76,6 +85,7 @@ const percentFields = [
 ] as const satisfies ReadonlyArray<keyof HostUsage>;
 
 const usageFields = new Set<keyof HostUsage>([
+  "tokenUsageUnknown",
   ...tokenFields,
   ...safeIntegerFields,
   ...percentFields,
@@ -85,6 +95,7 @@ const usageFields = new Set<keyof HostUsage>([
   "totalCredits",
   "contextUsagePercent",
   "outputTokensPerSecond",
+  "sessionOutputTokensPerSecond",
   "apiOutputTokensPerSecond",
   "costSource",
   "unpricedModels",
@@ -98,6 +109,22 @@ export function parseHostUsage(value: unknown): HostUsage {
   if (!isRecord(value)) throw new Error("Harness Usage must be an object");
   const keys = Object.keys(value);
   if (keys.length === 0) throw new Error("Harness Usage must contain a reliable field");
+  if (value.tokenUsageUnknown !== undefined && value.tokenUsageUnknown !== true) {
+    throw new Error("Harness Usage 'tokenUsageUnknown' must be true when present");
+  }
+  if (
+    value.tokenUsageUnknown === true &&
+    [
+      "inputTokens",
+      "cachedInputTokens",
+      "cacheWriteInputTokens",
+      "outputTokens",
+      "reasoningOutputTokens",
+      "totalTokens",
+    ].some((field) => value[field] !== undefined)
+  ) {
+    throw new Error("Unknown cumulative token usage cannot contain token totals");
+  }
   for (const key of keys) {
     if (!usageFields.has(key as keyof HostUsage)) {
       throw new Error(`Harness Usage contains unknown field '${key}'`);
@@ -110,6 +137,7 @@ export function parseHostUsage(value: unknown): HostUsage {
   for (const field of [
     "totalCredits",
     "contextUsagePercent",
+    "sessionOutputTokensPerSecond",
     "apiOutputTokensPerSecond",
   ] as const) {
     const candidate = value[field];
@@ -227,6 +255,29 @@ export function parseHostUsage(value: unknown): HostUsage {
   return { ...value, ...indicators } as HostUsage;
 }
 
+/** A validated native fallback for publication, excluding Adapter-only and Host-derived facts. */
+export function nativeUsageForPublication(native: HostUsage | null): HostUsage | null {
+  if (native === null) {
+    return null;
+  }
+  const usage = Object.fromEntries(
+    Object.entries(native).filter(
+      ([field]) =>
+        field !== "tokenUsageUnknown" &&
+        field !== "sessionCacheUsage" &&
+        !(hostDerivedUsageFields as readonly string[]).includes(field),
+    ),
+  );
+  if (Object.keys(usage).length === 0) {
+    return null;
+  }
+  try {
+    return parseHostUsage(usage);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * One native model request in the unified convention: `inputTokens` includes uncached input,
  * cache reads and cache writes; `outputTokens` includes reasoning. A known-zero cache field is
@@ -251,10 +302,25 @@ export interface HostUsageRequest {
   cacheWrite1hInputTokens?: number;
   outputTokens: number;
   reasoningOutputTokens?: number;
+  /** Output Tokens generated within [startedAtMs, completedAtMs]; defaults to outputTokens. */
+  timedOutputTokens?: number;
   /** Unix ms of this request's first output token and of its completion; both or neither. */
   startedAtMs?: number;
   completedAtMs?: number;
 }
+
+type RequestOutputInterval = { startedAtMs: number; completedAtMs: number; outputTokens: number };
+
+/** Timing that can arrive independently of billable request usage. */
+export type HostUsageRequestTiming = { requestId: string } & (
+  | {
+      /** Native request start (Unix ms), used to order TTFT independent of delivery order. */
+      requestStartedAtMs: number;
+      timeToFirstOutputMs: number;
+      output?: RequestOutputInterval;
+    }
+  | { requestStartedAtMs?: never; timeToFirstOutputMs?: never; output: RequestOutputInterval }
+);
 
 const requestTokenFields = [
   "inputTokens",
@@ -263,6 +329,7 @@ const requestTokenFields = [
   "cacheWrite1hInputTokens",
   "outputTokens",
   "reasoningOutputTokens",
+  "timedOutputTokens",
   "startedAtMs",
   "completedAtMs",
 ] as const satisfies ReadonlyArray<keyof HostUsageRequest>;
@@ -326,6 +393,14 @@ export function parseHostUsageRequest(value: unknown): HostUsageRequest {
   }
   if ((request.startedAtMs === undefined) !== (request.completedAtMs === undefined)) {
     throw new Error("Harness Usage request timing fields must be provided together");
+  }
+  if (request.timedOutputTokens !== undefined) {
+    if (request.startedAtMs === undefined) {
+      throw new Error("Harness Usage request 'timedOutputTokens' requires timing fields");
+    }
+    if (request.timedOutputTokens > request.outputTokens) {
+      throw new Error("Harness Usage request 'timedOutputTokens' must not exceed 'outputTokens'");
+    }
   }
   if (
     request.startedAtMs !== undefined &&

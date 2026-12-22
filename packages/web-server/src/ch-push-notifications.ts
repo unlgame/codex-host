@@ -1,0 +1,213 @@
+import type { HostClientUpdate } from "@codexhost/desktop-control";
+import { TURN_NOTIFICATION_METHOD } from "@codexhost/shared-contracts";
+import type { ChHostClient } from "./ch-host-client.ts";
+import type { PushMessage, PushNotifier } from "./push.ts";
+import { threadListTitle } from "./ch-thread-title.ts";
+
+const INTERACTION_METHODS = new Set([
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
+  "codexhost/thread/questions/updated",
+]);
+
+export interface ChPushNotificationOptions {
+  /** Invoked for every deduplicated notification, e.g. to broadcast to online EventHub clients. */
+  onNotification?: (message: PushMessage) => void;
+  /** Returns true when online listeners want notifications even with zero Web Push subscriptions. */
+  hasListeners?: () => boolean;
+  /** Maps a Host threadId to the client-facing session/tag ID (e.g. remoteSessionId for Peers). */
+  sessionId?: (threadId: string) => string;
+  /** Maps a Host roomId to the client-facing room ID (e.g. remoteGroupRoomId for Peers). */
+  roomId?: (roomId: string) => string;
+}
+
+/** Push follows the shared Host, not browser history subscriptions. Only terminal
+ * and interaction invalidations read a bounded snapshot; token deltas do not. */
+export class ChPushNotifications {
+  private readonly unsubscribe: () => void;
+  private readonly onNotification: ((message: PushMessage) => void) | undefined;
+  private readonly hasOnlineListeners: () => boolean;
+  private readonly mapSessionId: (threadId: string) => string;
+  private readonly mapRoomId: (roomId: string) => string;
+  private readonly reads = new Map<string, Promise<void>>();
+  private readonly delivered = new Set<string>();
+  private epoch: string | undefined;
+  private sequence = 0;
+  private generation = 0;
+  private online = false;
+  private closed = false;
+
+  constructor(
+    private readonly host: NonNullable<ChHostClient["realtime"]>,
+    private readonly push: Pick<PushNotifier, "subscriptionCount" | "notify">,
+    options: ChPushNotificationOptions = {},
+  ) {
+    this.onNotification = options.onNotification;
+    this.hasOnlineListeners =
+      options.hasListeners ?? (options.onNotification ? () => true : () => false);
+    this.mapSessionId = options.sessionId ?? ((threadId) => threadId);
+    this.mapRoomId = options.roomId ?? ((roomId) => roomId);
+    this.unsubscribe = host.subscribe((event) => this.receive(event));
+  }
+
+  private shouldNotify(): boolean {
+    return this.push.subscriptionCount > 0 || this.hasOnlineListeners();
+  }
+
+  private receive(event: HostClientUpdate): void {
+    if (this.closed) return;
+    if (event.type === "connection") {
+      this.online = event.online;
+      if (!event.online) this.generation++;
+      return;
+    }
+    if (event.type === "hello") {
+      if (this.epoch !== event.cursor.epoch) {
+        this.epoch = event.cursor.epoch;
+        this.delivered.clear();
+        this.sequence = 0;
+        this.generation++;
+      }
+      // A full reset has no replay. Do not infer completions from old history.
+      if (event.reset) this.sequence = event.cursor.sequence;
+      return;
+    }
+    if (
+      (event.type !== "changed" && event.type !== "group-turn-notification") ||
+      event.cursor.epoch !== this.epoch ||
+      event.cursor.sequence <= this.sequence
+    )
+      return;
+    this.sequence = event.cursor.sequence;
+    if (!this.shouldNotify()) return;
+    if (event.type === "changed") {
+      if (event.method === "turn/completed") {
+        if (event.groupNotificationPending === true || event.groupNotificationSuppressed === true) {
+          return;
+        }
+      } else if (event.method === TURN_NOTIFICATION_METHOD) {
+        if (!event.completedTurn) return;
+      } else if (!INTERACTION_METHODS.has(event.method)) {
+        return;
+      }
+    } else if (event.silent) {
+      return;
+    }
+    const generation = this.generation;
+    const reading = (this.reads.get(event.threadId) ?? Promise.resolve())
+      .then(() => this.reconcile(event, generation))
+      .catch((error: unknown) => {
+        console.error("[push] Host notification failed", event.threadId, error);
+      })
+      .finally(() => {
+        if (this.reads.get(event.threadId) === reading) this.reads.delete(event.threadId);
+      });
+    this.reads.set(event.threadId, reading);
+  }
+
+  private current(generation: number): boolean {
+    return !this.closed && this.online && this.generation === generation;
+  }
+
+  private async reconcile(
+    event: Extract<HostClientUpdate, { type: "changed" | "group-turn-notification" }>,
+    generation: number,
+  ): Promise<void> {
+    if (!this.current(generation) || !this.shouldNotify()) return;
+    const snapshot = await this.host.snapshot(event.threadId, { truncateToolOutput: true });
+    if (!this.current(generation) || snapshot.cursor.epoch !== event.cursor.epoch) return;
+    const title = threadListTitle({ ...snapshot.thread, id: event.threadId });
+    const sessionId = this.mapSessionId(event.threadId);
+    const rawRoomId = event.type === "group-turn-notification" ? event.roomId : undefined;
+    const roomId = rawRoomId === undefined ? undefined : this.mapRoomId(rawRoomId);
+    const messages: Array<{ key: string; message: PushMessage; roomId?: string }> = [];
+    if (
+      event.type === "group-turn-notification" ||
+      event.method === TURN_NOTIFICATION_METHOD ||
+      (event.method === "turn/completed" && !event.delegationNotificationSuppressed)
+    ) {
+      // Older Hosts only invalidate the snapshot. Its Turn page is newest first.
+      const turn =
+        event.type === "group-turn-notification"
+          ? snapshot.turnsPage.data.find(
+              (value) => value.id === event.turnId && value.status !== "inProgress",
+            )
+          : (event.completedTurn ??
+            snapshot.turnsPage.data.find((value) => value.status !== "inProgress"));
+      const status =
+        turn !== undefined
+          ? turn.status
+          : event.type === "group-turn-notification" && event.failed !== undefined
+            ? event.failed
+              ? "failed"
+              : "completed"
+            : undefined;
+      if (status === "completed" || status === "failed") {
+        const turnId = event.type === "group-turn-notification" ? event.turnId : turn!.id;
+        messages.push({
+          key: JSON.stringify([event.cursor.epoch, event.threadId, "turn", turnId]),
+          ...(roomId !== undefined ? { roomId } : {}),
+          message: {
+            kind: status === "failed" ? "error" : "turn",
+            title,
+            body: status === "failed" ? "运行失败" : "已回复",
+          },
+        });
+      }
+    }
+    if (event.type === "changed" && event.method !== TURN_NOTIFICATION_METHOD) {
+      for (const pending of snapshot.interactions)
+        messages.push({
+          key: JSON.stringify([
+            event.cursor.epoch,
+            event.threadId,
+            "interaction",
+            pending.requestId,
+          ]),
+          message: {
+            kind: pending.kind,
+            title,
+            body: pending.kind === "approval" ? "待授权" : "待回答",
+          },
+        });
+    }
+    for (const { key, message, roomId: targetRoomId } of messages) {
+      if (!this.current(generation)) return;
+      if (this.delivered.has(key)) continue;
+      this.delivered.add(key);
+      if (this.delivered.size > 512) {
+        const oldest = this.delivered.values().next().value;
+        if (oldest !== undefined) this.delivered.delete(oldest);
+      }
+      const fullMessage: PushMessage = {
+        ...message,
+        tag: sessionId,
+        sessionId,
+        ...(targetRoomId !== undefined ? { roomId: targetRoomId } : {}),
+        url:
+          targetRoomId !== undefined
+            ? `./?room=${encodeURIComponent(targetRoomId)}`
+            : `./?session=${encodeURIComponent(sessionId)}`,
+      };
+      if (this.onNotification !== undefined) {
+        try {
+          this.onNotification(fullMessage);
+        } catch (error: unknown) {
+          console.error("[push] Online notification listener failed", sessionId, error);
+        }
+      }
+      if (this.push.subscriptionCount > 0) {
+        await this.push.notify(fullMessage);
+      }
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.unsubscribe();
+    this.reads.clear();
+    this.delivered.clear();
+  }
+}

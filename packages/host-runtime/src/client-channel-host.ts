@@ -1,0 +1,799 @@
+import type { HostApprovalInteraction, HostQuestionInteraction } from "@codexhost/harness-adapter";
+import type { StoredSectionPlacementV1, StoredThreadSummaryV1 } from "@codexhost/mapping-store";
+import {
+  decodeExternalTransportSelection,
+  decodeThreadInjectItemsRequest,
+  jsonRpcRequestSchema,
+  type JsonObject,
+  type JsonValue,
+} from "@codexhost/protocol-core";
+import {
+  CLIENT_CHANNEL_METHODS,
+  NATIVE_CODEX_GOAL_METHOD,
+  THREAD_ARCHIVE_CONFIRM_METHOD,
+  THREAD_TREE_DETACH_METHOD,
+  VOICE_CONFIG_GET_METHOD,
+  VOICE_CONFIG_SET_METHOD,
+  voiceConfigUpdateParamsSchema,
+  threadArchiveConfirmParamsSchema,
+  clientThreadSnapshotSchema,
+  threadTitleInputSchema,
+  clientProjectlessWorkspaceSchema,
+  clientWorkspaceReadCapabilitiesSchema,
+  harnessModelRefSchema,
+  sameHarnessModelRef,
+  harnessCommandReferences,
+  restoreHarnessCommandMentions,
+  harnessInstallationRequestTimeoutMs,
+  jsonValueSchema,
+  nativeCodexGoalInvocation,
+  type ClientChannelResponse,
+  type ClientInteraction,
+  type ClientSnapshotOptions,
+  type ClientThreadSnapshot,
+  type ThreadHandoffMetadata,
+  type ThreadRoleSnapshot,
+} from "@codexhost/shared-contracts";
+import { NativeThreadTitles, type NativeTitleDiagnostic } from "./native-thread-title.js";
+
+import type { ConsoleHostReply } from "./app-server-host.js";
+import {
+  VoiceConfigValidationError,
+  getVoiceConfig,
+  setVoiceConfig,
+  transcribeVoice,
+  voiceStatus,
+} from "./voice-transcription.js";
+import { ItemDeltaOffsetTracker, type ClientChannelEvents } from "./client-channel-events.js";
+import { ClientChannelRequestError } from "./client-channel-error.js";
+import { ClientCommandReceipts } from "./client-command-receipts.js";
+import { compactClientSnapshot, ExternalSnapshotPage } from "./client-snapshot-compaction.js";
+import { copyAsJson } from "./client-snapshot-copy.js";
+import { listExternalTurns } from "./external-thread-history.js";
+import type { ExternalThreadQueueSnapshot } from "./external-thread-queue.js";
+import type {
+  ExternalThread,
+  ExternalThreadColdRead,
+  ExternalThreadLocation,
+} from "./external-thread-runtime.js";
+import { ownTurns } from "./external-thread-side-chat.js";
+import { activePreviewFields } from "./external-turn-projection.js";
+import { threadSectionFields } from "./external-thread-repository.js";
+import { readExternalWorkspaceSnapshot } from "./native-workspace-snapshot.js";
+import { listNativeProjects } from "./native-project-list.js";
+import {
+  NativeClientChannel,
+  type NativeClientChannelDependencies,
+} from "./native-client-channel.js";
+import { classifyCreateRequestRoute } from "./route-observation.js";
+import { allocateProjectlessWorkspace } from "./projectless-workspace.js";
+import { officialCodexModelSelection } from "./official-codex-model-ref.js";
+import { nativeThreadSkillInput } from "./codex-runtime/native-thread-controls.js";
+import { isGroupMethod } from "./group-room-requests.js";
+
+const OFFICIAL_METHODS: Readonly<Record<string, "native" | "host">> = {
+  "codexhost/thread/collaboration-mode/select": "native",
+  "thread/read": "native",
+  [NATIVE_CODEX_GOAL_METHOD]: "native",
+  "thread/resume": "native",
+  "thread/fork": "native",
+  "thread/inject_items": "native",
+  "thread/revert": "native",
+  "codexhost/thread/rewind": "native",
+  "thread/turns/list": "native",
+  "thread/items/list": "native",
+  "thread/name/set": "native",
+  "thread/metadata/update": "native",
+  "thread/archive": "native",
+  "thread/unarchive": "native",
+  "thread/delete": "native",
+  "turn/start": "native",
+  "turn/steer": "native",
+  "turn/interrupt": "native",
+  "thread/queue/list": "native",
+  "thread/queue/add": "native",
+  "thread/queue/update": "native",
+  "thread/queue/delete": "native",
+  "thread/queue/reorder": "native",
+  "thread/queue/start": "native",
+  "codexhost/thread/queue/send-now": "native",
+  "codexhost/thread/model/select": "host",
+  "codexhost/thread/thinking/select": "host",
+  "codexhost/thread/permission-mode/select": "host",
+  "codexhost/thread/commands/inspect": "host",
+  "codexhost/thread/command/execute": "host",
+  "codexhost/thread/pins/set": "host",
+  "codexhost/thread/pins/reorder": "host",
+  [THREAD_TREE_DETACH_METHOD]: "host",
+  "codexhost/thread/usage/inspect": "host",
+  "codexhost/thread/inspect": "native",
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export async function prepareClientNativeThreadStart(
+  params: JsonObject,
+  environment: NodeJS.ProcessEnv,
+) {
+  const nativeParams = { ...params };
+  if (isRecord(params.model)) {
+    const model = harnessModelRefSchema.safeParse(params.model);
+    if (!model.success) return { error: { code: -32602, message: "Invalid official Model Ref" } };
+    Object.assign(nativeParams, officialCodexModelSelection(model.data));
+  }
+  if (params.projectlessWorkspace !== undefined) {
+    const choice = clientProjectlessWorkspaceSchema.safeParse(params.projectlessWorkspace);
+    if (!choice.success || params.cwd !== undefined || params.ephemeral === true)
+      return { error: { code: -32602, message: "Invalid projectless workspace choice" } };
+    nativeParams.cwd = (
+      await allocateProjectlessWorkspace(environment, choice.data.prompt ?? "")
+    ).cwd;
+    delete nativeParams.projectlessWorkspace;
+  }
+  return { params: nativeParams };
+}
+
+/** A Host approval or question request still awaiting its first accepted answer. */
+export interface PendingClientInteraction {
+  readonly thread: ExternalThread;
+  readonly interaction: HostApprovalInteraction | HostQuestionInteraction;
+  readonly projection: { readonly request: JsonObject; parseResponse(result: unknown): unknown };
+}
+
+/** Pending interactions keyed by Host request ID, answered through the Desktop response path. */
+export interface ClientInteractionSource {
+  readonly approvals: ReadonlyMap<number, PendingClientInteraction>;
+  questions(): ReadonlyMap<number, PendingClientInteraction>;
+  isApprovalRequestId(value: unknown): value is number;
+  isQuestionRequestId(value: unknown): value is number;
+  respondApproval(response: JsonValue): Promise<boolean>;
+  respondQuestion(response: JsonValue): Promise<boolean>;
+}
+
+export interface ClientChannelHostDependencies {
+  readonly events: ClientChannelEvents;
+  readonly interactions: ClientInteractionSource;
+  environment(): NodeJS.ProcessEnv;
+  waitForPlugins(): Promise<void>;
+  listRecords(): Promise<readonly StoredThreadSummaryV1[]>;
+  listSectionPlacements(): Promise<readonly StoredSectionPlacementV1[]>;
+  listProjectlessThreadIds?(): Promise<readonly string[]>;
+  locateExternalThread(threadId: string): Promise<ExternalThreadLocation>;
+  loadedThread(threadId: string): ExternalThread | undefined;
+  readColdExternalThread?(threadId: string): Promise<ExternalThreadColdRead>;
+  refreshExternalThread?(thread: ExternalThread): Promise<unknown>;
+  markExternalHistoryRead?(
+    threadId: string,
+    turns: readonly Readonly<Record<string, unknown>>[],
+    options?: { allowCold?: boolean },
+  ): void;
+  /** History served to clients, including the live snapshot of a non-ephemeral active Turn. */
+  clientHistoryTurns(thread: ExternalThread): JsonObject[];
+  queueSnapshot(threadId: string): ExternalThreadQueueSnapshot;
+  /** Reads persisted handoff provenance without waking a cold Thread. */
+  readThreadHandoff?(threadId: string): Promise<ThreadHandoffMetadata | null>;
+  /** Reads persisted official Codex Role identity without waking a cold Thread. */
+  readThreadRoleSnapshot?(threadId: string): Promise<ThreadRoleSnapshot | null>;
+  onNativeTurnStart?(): void;
+  onNativeDirectInput?(threadId: string): void;
+  onNativeThreadDeleted?(threadId: string): void | Promise<void>;
+  /** Native Codex calls use the shared service's already-attached official client. */
+  readonly native?: NativeClientChannelDependencies;
+  diagnoseNativeTitle?(event: NativeTitleDiagnostic): void;
+  /** Runs one client request through the shared Desktop request handling. */
+  submit(
+    method: string,
+    params: JsonObject,
+    timeoutMs: number | undefined,
+  ): Promise<ConsoleHostReply>;
+}
+
+/**
+ * Client channel adapter of the shared Host: restricted RPC, absolute Thread
+ * snapshots, interaction answers and invalidation of Threads clients may read.
+ */
+export class ClientChannelHost {
+  readonly clientEvents: ClientChannelEvents;
+  readonly #host: ClientChannelHostDependencies;
+  readonly #native: NativeClientChannel | undefined;
+  readonly #titles: NativeThreadTitles | undefined;
+  readonly #clientOwnedThreads = new Set<string>();
+  readonly #clientReceipts = new ClientCommandReceipts();
+  readonly #snapshotPages = new WeakMap<ExternalThread, ExternalSnapshotPage>();
+  readonly #deltaTracker = new ItemDeltaOffsetTracker();
+
+  constructor(host: ClientChannelHostDependencies) {
+    this.#host = host;
+    this.#native = host.native ? new NativeClientChannel(host.native) : undefined;
+    this.#titles = host.native
+      ? new NativeThreadTitles(host.native, undefined, host.diagnoseNativeTitle)
+      : undefined;
+    this.clientEvents = host.events;
+  }
+
+  /** A Thread located as external stays visible to client invalidations. */
+  noteExternalThread(threadId: string): void {
+    this.#clientOwnedThreads.add(threadId);
+  }
+
+  /** Desktop-bound notifications about a client-visible Thread invalidate that Thread. */
+  observeDesktopMessage(value: JsonValue): void {
+    if (isRecord(value) && typeof value.method === "string" && isRecord(value.params)) {
+      const params = value.params;
+      const thread = isRecord(params.thread) ? params.thread : undefined;
+      const id = typeof params.threadId === "string" ? params.threadId : thread?.id;
+      if (typeof id !== "string") return;
+      if (value.method === "thread/deleted") {
+        this.#clientOwnedThreads.delete(id);
+        this.#deltaTracker.clearThread(id);
+        this.clientEvents.changed(id, value.method);
+        return;
+      }
+      if (
+        this.#clientOwnedThreads.has(id) ||
+        thread?.modelProvider === "codexhost" ||
+        this.#host.loadedThread(id)
+      ) {
+        this.#clientOwnedThreads.add(id);
+        const turn =
+          value.method === "turn/completed" && isRecord(params.turn) ? params.turn : undefined;
+        if (typeof turn?.id === "string")
+          this.clientEvents.changed(id, value.method, turn.id, turn.status);
+        else this.clientEvents.changed(id, value.method);
+        this.#deltaTracker.observe(id, value.method, params as JsonObject, this.clientEvents);
+      }
+    }
+  }
+
+  /** Native app-server notifications are invalidations and server requests for
+   * the same Web snapshot/response boundary. */
+  observeNativeMessage(value: JsonValue): void {
+    if (this.#titles?.observe(value)) return;
+    if (isRecord(value) && value.method === "project/changed") this.clientEvents.projectsChanged();
+    this.#native?.observeMessage(value);
+  }
+
+  observeNativeThreadStarted(result: JsonObject): void {
+    this.#native?.observeStartedThread(result);
+  }
+
+  observeNativeThreadUnsubscribed(threadId: string): void {
+    this.#native?.observeThreadUnsubscribed(threadId);
+  }
+
+  resetNativeSession(): void {
+    this.#titles?.reset();
+    this.#native?.resetGeneration();
+  }
+
+  nativeQuestions(threadId: string) {
+    return (this.#native?.interactions(threadId) ?? []).flatMap((pending) => {
+      const params = pending.request.params;
+      return pending.kind === "question" &&
+        pending.request.method === "item/tool/requestUserInput" &&
+        typeof pending.requestId === "string" &&
+        isRecord(params) &&
+        typeof params.turnId === "string"
+        ? [{ requestId: pending.requestId, turnId: params.turnId, request: params as JsonObject }]
+        : [];
+    });
+  }
+
+  nativeInteractions(threadId: string): ClientInteraction[] {
+    return this.#native?.interactions(threadId) ?? [];
+  }
+
+  hasNativeInteractions(threadId: string): boolean {
+    return (this.#native?.interactions(threadId)?.length ?? 0) > 0;
+  }
+
+  pendingNativeInteractionThreadIds(): string[] {
+    return this.#native?.pendingInteractionThreadIds() ?? [];
+  }
+
+  nativeChannel(): NativeClientChannel {
+    if (!this.#native) throw new Error("Native client channel is unavailable");
+    return this.#native;
+  }
+
+  /** Route only to the confirmed external owner or this service's shared native client. */
+  async handleClientRequest(method: string, input: unknown): Promise<ConsoleHostReply> {
+    if (!(CLIENT_CHANNEL_METHODS as readonly string[]).includes(method))
+      return { error: { code: -32601, message: "Client method is not available" } };
+    const parsed = jsonRpcRequestSchema.safeParse({ id: "client", method, params: input ?? {} });
+    if (!parsed.success || !isRecord(parsed.data.params))
+      return { error: { code: -32602, message: "Invalid client parameters" } };
+    const params = parsed.data.params as JsonObject;
+    if (method === THREAD_ARCHIVE_CONFIRM_METHOD) {
+      const confirm = threadArchiveConfirmParamsSchema.safeParse(params);
+      if (!confirm.success)
+        return { error: { code: -32602, message: "Invalid archive confirmation params" } };
+      return this.#host.submit(method, confirm.data, undefined);
+    }
+    if (method === "codexhost/thread/title/generate") {
+      const title = threadTitleInputSchema.safeParse(params);
+      if (!title.success)
+        return { error: { code: -32602, message: "Invalid title generation input" } };
+      return { result: this.#titles ? await this.#titles.generate(title.data) : null };
+    }
+    if (method === "codexhost/voice/status")
+      return {
+        result: jsonValueSchema.parse(
+          await voiceStatus(this.#host.environment(), {
+            includeAudioFormat: params.includeAudioFormat === true,
+          }),
+        ),
+      };
+    if (method === VOICE_CONFIG_GET_METHOD)
+      return { result: jsonValueSchema.parse(await getVoiceConfig(this.#host.environment())) };
+    if (method === VOICE_CONFIG_SET_METHOD) {
+      const config = voiceConfigUpdateParamsSchema.safeParse(params);
+      if (!config.success)
+        return { error: { code: -32602, message: "Invalid voice configuration" } };
+      try {
+        return {
+          result: jsonValueSchema.parse(
+            await setVoiceConfig(config.data, this.#host.environment()),
+          ),
+        };
+      } catch (error) {
+        if (error instanceof VoiceConfigValidationError) {
+          return { error: { code: -32062, message: error.message } };
+        }
+        throw error;
+      }
+    }
+    if (method === "codexhost/voice/transcribe")
+      return {
+        result: jsonValueSchema.parse(await transcribeVoice(params, this.#host.environment())),
+      };
+    if (method === "codexhost/workspace/read") {
+      const capabilities = clientWorkspaceReadCapabilitiesSchema.safeParse(params);
+      if (!capabilities.success)
+        return { error: { code: -32602, message: "Invalid workspace read capabilities" } };
+      await this.#host.waitForPlugins();
+      const nativeThreadIds = Array.isArray(params.threadIds)
+        ? params.threadIds.filter((value): value is string => typeof value === "string")
+        : [];
+      const projects =
+        params.nativeProjects === true && this.#native
+          ? await listNativeProjects(this.#native)
+          : undefined;
+      return {
+        result: jsonValueSchema.parse(
+          await readExternalWorkspaceSnapshot(
+            this.#host.environment(),
+            await this.#host.listRecords(),
+            await this.#host.listSectionPlacements(),
+            nativeThreadIds,
+            projects,
+            (await this.#host.listProjectlessThreadIds?.()) ?? [],
+            capabilities.data.allowEmptyNativeFallback,
+          ),
+        ),
+      };
+    }
+    if (method === "experimentalFeature/list")
+      return this.#native
+        ? this.#native.request(method, params)
+        : { error: { code: -32078, message: "Native Codex is unavailable" } };
+    if (method === "collaborationMode/list")
+      return (
+        this.#native?.request(method, {}) ?? {
+          error: { code: -32601, message: "Native Codex is unavailable" },
+        }
+      );
+    let native = method.startsWith("project/");
+    if (method === "thread/inject_items") {
+      try {
+        if (!decodeThreadInjectItemsRequest(parsed.data)) {
+          return { error: { code: -32602, message: "Invalid thread/inject_items params" } };
+        }
+      } catch (error) {
+        return {
+          error: {
+            code: -32602,
+            message: error instanceof Error ? error.message : "Invalid thread/inject_items params",
+          },
+        };
+      }
+    }
+    if (method === "thread/start" && params.roleSlug === undefined) {
+      const route = classifyCreateRequestRoute(parsed.data);
+      native = !route || route.selectedHarness === "codex";
+      if (native && !this.#native)
+        return {
+          error: {
+            code: -32078,
+            message: "Only external Harness Threads are available to this client",
+          },
+        };
+    }
+    if (
+      typeof params.threadId === "string" &&
+      method !== "codexhost/thread/sections/move" &&
+      !isGroupMethod(method)
+    ) {
+      const location = await this.#host.locateExternalThread(params.threadId);
+      if (method === NATIVE_CODEX_GOAL_METHOD && location.kind !== "official")
+        return { error: { code: -32078, message: "Goals require a local native Codex Thread" } };
+      const official = location.kind === "official" ? OFFICIAL_METHODS[method] : undefined;
+      native = native || official === "native";
+      if (method === "codexhost/thread/collaboration-mode/select" && !native)
+        return { error: { code: -32602, message: "Plan mode requires a native Codex Thread" } };
+      if (location.kind !== "external" && !native && official !== "host")
+        return { error: { code: -32078, message: "Thread is not owned by this external Host" } };
+    } else if (
+      (method === NATIVE_CODEX_GOAL_METHOD ||
+        method.startsWith("thread/") ||
+        method.startsWith("turn/") ||
+        method === "codexhost/thread/collaboration-mode/select" ||
+        method === "codexhost/thread/rewind") &&
+      method !== "thread/list" &&
+      method !== "thread/start"
+    ) {
+      return { error: { code: -32602, message: "threadId is required" } };
+    }
+    const normalize = (reply: ConsoleHostReply): ConsoleHostReply => {
+      return "error" in reply && [-32090, -32093].includes(reply.error.code)
+        ? {
+            error: {
+              code: reply.error.code,
+              message:
+                "CH did not confirm an outcome; the operation may have executed. Do not retry automatically.",
+            },
+          }
+        : reply;
+    };
+    const submit = async (): Promise<ConsoleHostReply> =>
+      normalize(
+        await this.#host.submit(
+          method,
+          params,
+          harnessInstallationRequestTimeoutMs(method, params),
+        ),
+      );
+    const nativeChannel = this.#native;
+    const nativeSubmit = async (): Promise<ConsoleHostReply> => {
+      if (!nativeChannel)
+        return {
+          error: {
+            code: -32078,
+            message: "Only external Harness Threads are available to this client",
+          },
+        };
+      let nativeParams = params;
+      const skillNames = new Set<string>();
+      if (Array.isArray(params.input))
+        nativeParams = {
+          ...params,
+          input: params.input.map((part) => {
+            if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string")
+              return part;
+            for (const reference of harnessCommandReferences(part.text))
+              if (reference.invocation.startsWith("$"))
+                skillNames.add(reference.invocation.slice(1));
+            return { ...part, text: restoreHarnessCommandMentions(part.text) };
+          }),
+        };
+      if (
+        ["turn/start", "turn/steer", "thread/queue/add", "thread/queue/update"].includes(method) &&
+        typeof params.threadId === "string" &&
+        Array.isArray(nativeParams.input)
+      ) {
+        const input = nativeParams.input;
+        const missingSkills = [...skillNames].filter(
+          (name) =>
+            !input.some((part) => isRecord(part) && part.type === "skill" && part.name === name),
+        );
+        if (missingSkills.length) {
+          const read = await nativeChannel.request("thread/read", {
+            threadId: params.threadId,
+            includeTurns: false,
+          });
+          if ("error" in read) return normalize(read);
+          const thread =
+            isRecord(read.result) && isRecord(read.result.thread) ? read.result.thread : {};
+          if (typeof thread.cwd !== "string" || !thread.cwd)
+            return { error: { code: -32078, message: "Codex Thread has no Skill workspace" } };
+          const listed = await nativeChannel.request("skills/list", { cwds: [thread.cwd] });
+          if ("error" in listed) return normalize(listed);
+          const catalog = isRecord(listed.result) ? (listed.result as JsonObject) : {};
+          const skills: JsonObject[] = [];
+          for (const name of missingSkills) {
+            const skill = nativeThreadSkillInput(catalog, name);
+            if (!skill)
+              return { error: { code: -32078, message: `Codex Skill '${name}' is unavailable` } };
+            skills.push(skill);
+          }
+          nativeParams = { ...nativeParams, input: [...input, ...skills] };
+        }
+      }
+      if (
+        ["turn/start", "turn/steer", "thread/queue/add", "thread/queue/update"].includes(method) &&
+        Array.isArray(nativeParams.input)
+      ) {
+        const text = nativeParams.input
+          .filter((part) => isRecord(part) && part.type === "text")
+          .map((part) => (isRecord(part) ? part.text : ""))
+          .join("\n");
+        if (nativeCodexGoalInvocation.test(text.trim()))
+          return { error: { code: -32078, message: "Submit /goal as a native Codex command." } };
+        const command = /^\/(compact|review)(?:\s+([\s\S]*))?$/u.exec(text.trim());
+        if (command?.[1] && typeof params.threadId === "string") {
+          if (method !== "turn/start" || params.delivery === "queue")
+            return {
+              error: { code: -32078, message: "Codex compact/review cannot be queued or steered" },
+            };
+          if (!nativeParams.input.every((part) => isRecord(part) && part.type === "text"))
+            return {
+              error: { code: -32602, message: "Codex compact/review only accepts text arguments" },
+            };
+          return normalize(
+            await this.#host.submit(
+              "codexhost/thread/command/execute",
+              {
+                threadId: params.threadId,
+                commandId: command[1],
+                ...(command[2] ? { arguments: { text: command[2] } } : {}),
+              },
+              undefined,
+            ),
+          );
+        }
+      }
+      if (method === "thread/start") {
+        const prepared = await prepareClientNativeThreadStart(params, this.#host.environment());
+        if (prepared.error) return { error: prepared.error };
+        nativeParams = prepared.params;
+      }
+      if (method === "turn/start") this.#host.onNativeTurnStart?.();
+      if (
+        typeof params.threadId === "string" &&
+        (method === "turn/start" ||
+          method === "turn/steer" ||
+          method === "thread/queue/add" ||
+          method === "thread/queue/start" ||
+          method === "codexhost/thread/queue/send-now" ||
+          (method === NATIVE_CODEX_GOAL_METHOD &&
+            (params.action === "create" || params.action === "resume" || params.action === "edit")))
+      ) {
+        this.#host.onNativeDirectInput?.(params.threadId);
+      }
+      const reply = normalize(await nativeChannel.request(method, nativeParams));
+      if (method === "thread/delete" && !("error" in reply) && typeof params.threadId === "string")
+        await this.#host.onNativeThreadDeleted?.(params.threadId);
+      return reply;
+    };
+    const operation = native ? nativeSubmit : submit;
+    if (native && method === "codexhost/thread/queue/send-now")
+      return this.#clientReceipts.run(
+        JSON.stringify([method, params.threadId, params.itemId]),
+        params,
+        operation,
+      );
+    return method === "turn/start" && typeof params.clientUserMessageId === "string"
+      ? this.#clientReceipts.run(
+          JSON.stringify([params.threadId, params.clientUserMessageId]),
+          params,
+          operation,
+        )
+      : operation();
+  }
+
+  /** Absolute, bounded state; notifications invalidate fields rather than replaying text deltas. */
+  async clientSnapshot(
+    threadId: string,
+    options: ClientSnapshotOptions = {},
+  ): Promise<ClientThreadSnapshot> {
+    const location = await this.#host.locateExternalThread(threadId);
+    if (location.kind === "error")
+      throw new ClientChannelRequestError(location.error.code, location.error.message);
+    if (location.kind === "official") {
+      if (!this.#native) throw new Error("Thread is not owned by this local Host");
+      const handoff = this.#host.readThreadHandoff?.(threadId).then((value) => value ?? undefined);
+      const roleSnapshot = this.#host
+        .readThreadRoleSnapshot?.(threadId)
+        .then((value) => value ?? undefined);
+      // Absorb early rejections if `snapshot()` throws before awaiting these in `Promise.all`.
+      handoff?.catch(() => {});
+      roleSnapshot?.catch(() => {});
+      return this.#native.snapshot(threadId, options, {
+        includeQueue: true,
+        handoff,
+        roleSnapshot,
+        clientIdForTurn: (turnId) => this.#clientReceipts.clientIdForTurn(threadId, turnId),
+      });
+    }
+    let thread = this.#host.loadedThread(threadId);
+    if (!thread && this.#host.readColdExternalThread) {
+      const cold = await this.#host.readColdExternalThread(threadId);
+      if (cold.kind === "error") {
+        throw new ClientChannelRequestError(cold.error.code, cold.error.message);
+      }
+      if (cold.kind === "loaded") {
+        thread = cold.thread;
+      } else if (cold.kind === "cold") {
+        const handoff = (await this.#host.readThreadHandoff?.(threadId)) ?? undefined;
+        const snapshot = clientThreadSnapshotSchema.parse(
+          copyAsJson({
+            cursor: this.clientEvents.cursor,
+            activeTurnId: null,
+            thread: { ...cold.thread, turns: [] },
+            turnsPage: listExternalTurns(ownTurns(cold.record, cold.turns), {
+              limit: 5,
+              sortDirection: "desc",
+              itemsView: "full",
+            }),
+            configuration: cold.configuration,
+            queue: this.#host.queueSnapshot(threadId),
+            interactions: [],
+            ...(handoff ? { handoff } : {}),
+          }),
+        );
+        for (const turn of snapshot.turnsPage.data) {
+          if (typeof turn.id !== "string" || !Array.isArray(turn.items)) continue;
+          const clientId = this.#clientReceipts.clientIdForTurn(threadId, turn.id);
+          const user = turn.items.find(
+            (item: unknown) => isRecord(item) && item.type === "userMessage",
+          ) as Record<string, unknown> | undefined;
+          if (clientId && user && typeof user.clientId !== "string") user.clientId = clientId;
+        }
+        if (options.acknowledgeHistory) {
+          this.#host.markExternalHistoryRead?.(cold.record.hostThreadId, snapshot.turnsPage.data, {
+            allowCold: true,
+          });
+        }
+        return compactClientSnapshot(snapshot, options);
+      }
+    }
+    if (!thread) {
+      const prepared = await this.handleClientRequest(
+        options.acknowledgeHistory ? "thread/turns/list" : "thread/items/list",
+        options.acknowledgeHistory
+          ? {
+              threadId,
+              limit: 5,
+              sortDirection: "desc",
+              itemsView: "full",
+            }
+          : {
+              threadId,
+              limit: 1,
+              sortDirection: "desc",
+            },
+      );
+      if ("error" in prepared)
+        throw new ClientChannelRequestError(prepared.error.code, prepared.error.message);
+      thread = this.#host.loadedThread(threadId);
+    }
+    if (!thread) throw new Error("Thread is not owned by this local Host");
+    if (!thread.historyHydrated && !thread.running && !thread.admittingTurnId) {
+      await this.#host.refreshExternalThread?.(thread);
+    }
+    const handoff = (await this.#host.readThreadHandoff?.(threadId)) ?? undefined;
+    // Keep section changes that arrive during the placement read replayable.
+    const cursor = this.clientEvents.cursor;
+    let placements: readonly StoredSectionPlacementV1[] | undefined;
+    try {
+      placements = await this.#host.listSectionPlacements();
+    } catch {
+      // Unavailable placement data is not a confirmed removal.
+    }
+    const sectionFields = placements
+      ? threadSectionFields(placements.find((entry) => entry.hostThreadId === threadId))
+      : undefined;
+    const interactions = [
+      ...[...this.#host.interactions.approvals]
+        .filter(([, pending]) => pending.thread === thread)
+        .map(([requestId, pending]) => ({
+          requestId,
+          threadId,
+          kind: "approval",
+          interaction: pending.interaction,
+          request: pending.projection.request,
+        })),
+      ...[...this.#host.interactions.questions()]
+        .filter(([, pending]) => pending.thread === thread)
+        .map(([requestId, pending]) => ({
+          requestId,
+          threadId,
+          kind: "question",
+          interaction: pending.interaction,
+          request: pending.projection.request,
+        })),
+    ];
+    const state = thread.stateObserver.state;
+    const saved = decodeExternalTransportSelection(thread.harnessId, thread.transportModelId);
+    const effectiveModel = state.effectiveModel ?? thread.requestedModel ?? saved?.model;
+    const effectiveThinkingOptionId =
+      state.effectiveThinkingOptionId ??
+      (sameHarnessModelRef(effectiveModel, saved?.model) ? saved?.thinkingOptionId : undefined);
+    const effectivePermissionModeId = state.effectivePermissionModeId ?? saved?.permissionModeId;
+    const page = listExternalTurns(this.#host.clientHistoryTurns(thread), {
+      limit: 5,
+      sortDirection: "desc",
+      itemsView: "full",
+    });
+    const snapshot = clientThreadSnapshotSchema.parse(
+      copyAsJson({
+        cursor,
+        activeTurnId: thread.activeTurnId,
+        command: thread.clientCommand
+          ? {
+              ...thread.clientCommand,
+              turn:
+                thread.activeTurnId && thread.activeTurnId === thread.clientCommand.turn.id
+                  ? (thread.projectedTurns.get(thread.activeTurnId)?.projector.snapshotTurn() ??
+                    thread.clientCommand.turn)
+                  : thread.clientCommand.turn,
+            }
+          : undefined,
+        thread: {
+          ...thread.thread,
+          ...activePreviewFields(thread),
+          section: sectionFields?.section,
+          sectionEnteredAt: sectionFields?.sectionEnteredAt,
+          turns: [],
+        },
+        turnsPage: { nextCursor: page.nextCursor, data: [] },
+        configuration: {
+          effectiveModel,
+          effectiveThinkingOptionId,
+          effectivePermissionModeId,
+        },
+        queue: this.#host.queueSnapshot(threadId),
+        interactions,
+        ...(handoff ? { handoff } : {}),
+      }),
+    );
+    let cache = this.#snapshotPages.get(thread);
+    if (!cache) {
+      cache = new ExternalSnapshotPage();
+      this.#snapshotPages.set(thread, cache);
+    }
+    snapshot.turnsPage.data = cache.capture(page.data, snapshot, options, (id) =>
+      this.#clientReceipts.clientIdForTurn(threadId, id),
+    );
+    if (options.acknowledgeHistory) {
+      this.#host.markExternalHistoryRead?.(thread.id, snapshot.turnsPage.data);
+    }
+    return snapshot;
+  }
+
+  async respondClient(input: ClientChannelResponse): Promise<{ resolved: boolean }> {
+    if (input.epoch !== this.clientEvents.epoch)
+      throw new Error("Host generation changed; refresh the pending interaction");
+    const id = input.requestId;
+    const interactions = this.#host.interactions;
+    const approval = interactions.isApprovalRequestId(id)
+      ? interactions.approvals.get(id)
+      : undefined;
+    const question = interactions.isQuestionRequestId(id)
+      ? interactions.questions().get(id)
+      : undefined;
+    const pending = approval ?? question;
+    if (!pending) {
+      if (this.#native) {
+        const resolved = await this.#native.respond(
+          input.requestId,
+          input.threadId,
+          jsonValueSchema.parse(input.result),
+        );
+        if (resolved) return { resolved: true };
+        if (this.#native.isStaleRequestId(input.requestId))
+          throw new Error("Host generation changed; refresh the pending interaction");
+      }
+      return { resolved: true };
+    }
+    if (pending.thread.id !== input.threadId)
+      throw new Error("Interaction does not belong to this Thread");
+    pending.projection.parseResponse(input.result); // Reject malformed client responses before claiming.
+    const response = jsonValueSchema.parse({ id, result: input.result });
+    if (approval) await interactions.respondApproval(response);
+    else await interactions.respondQuestion(response);
+    return { resolved: true };
+  }
+}

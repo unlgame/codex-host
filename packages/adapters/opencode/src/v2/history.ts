@@ -17,7 +17,7 @@ import {
   nativeTurnRefSchema,
   nativeCheckpointRefSchema,
 } from "@codexhost/shared-contracts";
-import { encodeOpenCodeModelRef } from "../model-catalog.js";
+import { encodeOpenCodeModelRef, type OpenCodeModelIndex } from "../model-catalog.js";
 import { failure, harnessId } from "./state.js";
 
 export async function readMessages(
@@ -99,17 +99,29 @@ export function projectHistory(
   session: SessionInfo,
   messages: SessionMessageInfo[],
   limit: number,
+  index?: OpenCodeModelIndex,
 ): HostThreadSnapshot {
   if (session.revert)
     throw new Error("Clear the staged OpenCode v2 revert before using this Session in codexhost");
   const turns: HostTurnSnapshot[] = [];
   let turn: HostTurnSnapshot | undefined;
+  let openHostTurnId: string | undefined;
   for (const message of messages) {
-    if (message.type === "user" && turn) {
+    const messageHostTurnId =
+      message.type === "user" &&
+      typeof message.metadata?.["codexhost.turnId"] === "string" &&
+      message.metadata["codexhost.turnId"].length > 0
+        ? message.metadata["codexhost.turnId"]
+        : undefined;
+    if (
+      message.type === "user" &&
+      turn &&
+      (!messageHostTurnId || messageHostTurnId === openHostTurnId)
+    ) {
       turn.input.push({ type: "text", text: message.text });
     } else if (
       message.type === "user" ||
-      (message.type === "compaction" && message.reason === "manual" && !turn)
+      (message.type === "compaction" && message.reason === "manual")
     ) {
       turn = {
         nativeTurnRef: nativeTurnRefSchema.parse({
@@ -123,15 +135,19 @@ export function projectHistory(
         outcome: { status: "unknown", reason: "OpenCode execution has no durable terminal" },
         startedAtMs: message.time.created,
       };
+      openHostTurnId = messageHostTurnId;
       turns.push(turn);
     }
     if (!turn) continue;
     if (message.type === "assistant") {
       turn.items.push(...assistantItems(message, limit));
-      turn.model = encodeOpenCodeModelRef({
-        providerID: message.model.providerID,
-        modelID: message.model.id,
-      });
+      turn.model = encodeOpenCodeModelRef(
+        {
+          providerID: message.model.providerID,
+          modelID: message.model.id,
+        },
+        index,
+      );
     } else if (message.type === "compaction") {
       turn.items.push({
         item: { type: "contextCompaction", itemId: hostItemIdSchema.parse(message.id) },
@@ -182,6 +198,7 @@ export function projectHistory(
         formatVersion: 1,
       });
       turn = undefined;
+      openHostTurnId = undefined;
     }
   }
   return { turns };
@@ -219,11 +236,17 @@ export function fileChanges(
   };
 }
 
-export async function readHistory(client: OpenCodeClient, session: SessionInfo, limit: number) {
+export async function readHistory(
+  client: OpenCodeClient,
+  session: SessionInfo,
+  limit: number,
+  index: OpenCodeModelIndex,
+  skipDiffTurnKeys?: ReadonlySet<string>,
+) {
   const messages = await readMessages(client, session.id);
-  const snapshot = projectHistory(session, messages, limit);
+  const snapshot = projectHistory(session, messages, limit, index);
   for (const turn of snapshot.turns) {
-    if (!turn.checkpoint) continue;
+    if (!turn.checkpoint || skipDiffTurnKeys?.has(turn.nativeTurnRef.nativeTurnKey)) continue;
     const first = messages.findIndex((m) => m.id === turn.nativeTurnRef.nativeTurnKey);
     const last = messages.findIndex((m) => m.id === turn.checkpoint?.checkpointId);
     if (

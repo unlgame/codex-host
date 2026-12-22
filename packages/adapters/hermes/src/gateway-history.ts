@@ -5,6 +5,7 @@ import type {
   HostThreadSnapshot,
   HostTurnSnapshot,
 } from "@codexhost/harness-adapter";
+import { sessionImportTitle } from "@codexhost/harness-adapter/session-import";
 import {
   hostItemIdSchema,
   nativeCheckpointRefSchema,
@@ -58,6 +59,7 @@ export function projectGatewayHistory(
       if (typeof row.user_text !== "string") continue;
       tools.clear();
       const boundary = data.derivable ? data.boundaries[String(row.id)] : undefined;
+      const submissionId = record(parsed(row.display_metadata)).submission_id;
       turn = {
         nativeTurnRef: nativeTurnRefSchema.parse({
           harnessId: "hermes",
@@ -65,6 +67,7 @@ export function projectGatewayHistory(
           nativeTurnKey: id,
           formatVersion: 1,
         }),
+        ...(typeof submissionId === "string" && submissionId ? { submissionId } : {}),
         ...(boundary
           ? {
               checkpoint: nativeCheckpointRefSchema.parse({
@@ -182,8 +185,14 @@ export class HermesGatewayHistory {
     return data.physicalSessionId;
   }
 
+  async readTitle(): Promise<string | null> {
+    const data = await this.#run({ operation: "title" });
+    return sessionImportTitle(data.title);
+  }
+
   async ensureCreated(input: {
     cwd: string;
+    source?: string;
     model?: string;
     provider?: string;
     reasoningEffort?: string;

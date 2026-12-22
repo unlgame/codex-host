@@ -11,7 +11,7 @@ import {
 } from "../src/history.js";
 import { activeKimiWireRecords } from "../src/wire-history.js";
 import { appendKimiCommandHistory } from "../src/command-history.js";
-import { encodeKimiModelRef } from "../src/models.js";
+import { kimiModelRef as encodeKimiModelRef } from "../src/models.js";
 import {
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
@@ -154,6 +154,18 @@ describe("Kimi native rollback", () => {
       }),
     ).toMatchObject({ ok: false, error: { code: "invalidState" } });
     await save("source", records.slice(0, 1));
+    expect(
+      await adapter.open({
+        kind: "rollbackLastTurn",
+        sourceRef: createKimiNativeSessionRef("source", root),
+        cwd: root,
+      }),
+    ).toMatchObject({ ok: false, error: { code: "sessionBusy" } });
+    await save("source", [
+      ...records.slice(0, 2),
+      { ...records[2], trigger: "notify" },
+      { type: "turn.cancel", turnId: 1 },
+    ]);
     expect(
       await adapter.open({
         kind: "rollbackLastTurn",

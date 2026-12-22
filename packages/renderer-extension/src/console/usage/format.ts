@@ -24,6 +24,8 @@ export function emptyTotals(): Totals {
     cachedInputTokens: 0,
     cacheWriteInputTokens: 0,
     cacheKnownInputTokens: 0,
+    cacheHitCachedInputTokens: 0,
+    cacheHitInputTokens: 0,
     outputTokens: 0,
     reasoningOutputTokens: 0,
     costUsd: 0,
@@ -38,6 +40,8 @@ export function addTotals(target: Totals, source: Totals): Totals {
   target.cachedInputTokens += source.cachedInputTokens;
   target.cacheWriteInputTokens += source.cacheWriteInputTokens;
   target.cacheKnownInputTokens += source.cacheKnownInputTokens;
+  target.cacheHitCachedInputTokens += source.cacheHitCachedInputTokens;
+  target.cacheHitInputTokens += source.cacheHitInputTokens;
   target.outputTokens += source.outputTokens;
   target.reasoningOutputTokens += source.reasoningOutputTokens;
   target.costUsd += source.costUsd;
@@ -68,10 +72,25 @@ export function measured(totals: Totals, measure: Measure): number {
   return measure === "cost" ? totals.costUsd : tokensWithoutCache(totals);
 }
 
+const USD_THOUSANDS_FORMAT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const integerFormats = new Map<string, Intl.NumberFormat>();
+
+function integerFormat(locale: string): Intl.NumberFormat {
+  let formatter = integerFormats.get(locale);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+    integerFormats.set(locale, formatter);
+  }
+  return formatter;
+}
+
 /** USD with thousands separators once it reaches four digits. */
 export function money(value: number): string {
   return Math.abs(value) >= 1_000
-    ? `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+    ? `$${USD_THOUSANDS_FORMAT.format(value)}`
     : formatRendererCost(value);
 }
 
@@ -104,7 +123,7 @@ function isChinese(locale: string): boolean {
 export function count(value: number, locale = "en"): string {
   if (!isChinese(locale)) return formatRendererTokenCount(value);
   const absolute = Math.abs(value);
-  if (absolute < 10_000) return value.toLocaleString(locale, { maximumFractionDigits: 0 });
+  if (absolute < 10_000) return integerFormat(locale).format(value);
   // Promote a rounded 10,000 万 to 亿 rather than displaying the awkward boundary value.
   const hundredMillions =
     absolute >= 100_000_000 || Number((absolute / 10_000).toFixed(2)) >= 10_000;
@@ -122,15 +141,17 @@ export function tokenSummary(
 } {
   if (!isChinese(locale)) return { value: count(value), approximation: null };
   return {
-    value: value.toLocaleString(locale, { maximumFractionDigits: 0 }),
+    value: integerFormat(locale).format(value),
     approximation: Math.abs(value) >= 10_000 ? `≈ ${count(value, locale)}` : null,
   };
 }
 
-/** Cache reads over all input whose split is known, cache writes included. */
+/** Cache reads over all input whose cache read count is known. */
 export function cacheHitRate(totals: Totals): string {
-  return totals.cacheKnownInputTokens > 0
-    ? formatRendererCacheHitRate((totals.cachedInputTokens / totals.cacheKnownInputTokens) * 100)
+  return totals.cacheHitInputTokens > 0
+    ? formatRendererCacheHitRate(
+        (totals.cacheHitCachedInputTokens / totals.cacheHitInputTokens) * 100,
+      )
     : "—";
 }
 
@@ -176,7 +197,12 @@ export function projectNames(projects: Iterable<string>): Map<string, string> {
   const byBase = new Map<string, string[]>();
   for (const project of list) {
     const base = baseName(project);
-    byBase.set(base, [...(byBase.get(base) ?? []), project]);
+    let group = byBase.get(base);
+    if (!group) {
+      group = [];
+      byBase.set(base, group);
+    }
+    group.push(project);
   }
   const names = new Map<string, string>();
   for (const [base, group] of byBase) {

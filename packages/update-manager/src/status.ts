@@ -1,8 +1,40 @@
+import {
+  npmDownloadProgressSchema,
+  updateRollbackSchema,
+  updateServiceRecoverySchema,
+  type UpdateStatus,
+} from "@codexhost/shared-contracts";
+
+import type { NpmDownloadProgress } from "./npm-registry.js";
+
 export const STATUS_SCHEMA_VERSION = 1;
 export const SEMVER_PATTERN =
   /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+export const INTERRUPTED_UPDATE_PHASES: ReadonlySet<BackgroundUpdatePhase> = new Set([
+  "waiting-for-exit",
+  "installing",
+  "restarting",
+]);
+export const INTERRUPTED_UPDATE_ERROR_PREFIX = "Background Updater stopped unexpectedly during";
 
-export type BackgroundUpdateInstallation = "npm" | "windows-installer" | "macos-dmg";
+export function isInterruptedUpdatePhase(phase: BackgroundUpdatePhase): boolean {
+  return INTERRUPTED_UPDATE_PHASES.has(phase);
+}
+
+export function buildInterruptedUpdateStatus(
+  status: BackgroundUpdateStatus,
+  options: { updaterLogPath?: string } = {},
+): BackgroundUpdateStatus {
+  const logSuffix = options.updaterLogPath ? `; updater log: ${options.updaterLogPath}` : "";
+  return {
+    ...status,
+    phase: "failed",
+    error: `${INTERRUPTED_UPDATE_ERROR_PREFIX} ${status.phase}; retry the update${logSuffix}`,
+  };
+}
+
+export type BackgroundUpdateInstallation =
+  "npm" | "windows-installer" | "macos-dmg" | "linux-archive";
 export type BackgroundUpdatePhase =
   | "prepared"
   | "downloading"
@@ -12,7 +44,7 @@ export type BackgroundUpdatePhase =
   | "succeeded"
   | "failed";
 
-export interface BackgroundUpdateStatus {
+export interface BackgroundUpdateStatus extends Pick<UpdateStatus, "rollback" | "serviceRecovery"> {
   schemaVersion: 1;
   version: string;
   installation: BackgroundUpdateInstallation;
@@ -20,26 +52,14 @@ export interface BackgroundUpdateStatus {
   updatedAt: number;
   downloadedBytes?: number;
   totalBytes?: number;
+  npmDownload?: NpmDownloadProgress;
   error?: string;
+  serviceStopOutput?: string;
 }
 
 export function requireSemanticVersion(value: string): string {
   if (!SEMVER_PATTERN.test(value)) throw new Error("update version must be valid semantic version");
   return value;
-}
-
-export function preparedStatus(
-  version: string,
-  installation: BackgroundUpdateInstallation,
-  now: number,
-): BackgroundUpdateStatus {
-  return {
-    schemaVersion: STATUS_SCHEMA_VERSION,
-    version,
-    installation,
-    phase: "prepared",
-    updatedAt: Math.floor(now / 1000),
-  };
 }
 
 export function parseUpdateStatus(value: unknown): BackgroundUpdateStatus {
@@ -51,8 +71,12 @@ export function parseUpdateStatus(value: unknown): BackgroundUpdateStatus {
     "downloadedBytes",
     "error",
     "installation",
+    "npmDownload",
     "phase",
+    "rollback",
     "schemaVersion",
+    "serviceRecovery",
+    "serviceStopOutput",
     "totalBytes",
     "updatedAt",
     "version",
@@ -64,7 +88,9 @@ export function parseUpdateStatus(value: unknown): BackgroundUpdateStatus {
     status.schemaVersion !== STATUS_SCHEMA_VERSION ||
     typeof status.version !== "string" ||
     !SEMVER_PATTERN.test(status.version) ||
-    !["npm", "windows-installer", "macos-dmg"].includes(String(status.installation)) ||
+    !["npm", "windows-installer", "macos-dmg", "linux-archive"].includes(
+      String(status.installation),
+    ) ||
     ![
       "prepared",
       "downloading",
@@ -86,7 +112,13 @@ export function parseUpdateStatus(value: unknown): BackgroundUpdateStatus {
     (typeof status.downloadedBytes === "number" &&
       typeof status.totalBytes === "number" &&
       status.downloadedBytes > status.totalBytes) ||
-    (status.error !== undefined && typeof status.error !== "string")
+    (status.npmDownload !== undefined &&
+      !npmDownloadProgressSchema.safeParse(status.npmDownload).success) ||
+    (status.rollback !== undefined && !updateRollbackSchema.safeParse(status.rollback).success) ||
+    (status.serviceRecovery !== undefined &&
+      !updateServiceRecoverySchema.safeParse(status.serviceRecovery).success) ||
+    (status.error !== undefined && typeof status.error !== "string") ||
+    (status.serviceStopOutput !== undefined && typeof status.serviceStopOutput !== "string")
   ) {
     throw new Error("background update status is invalid");
   }

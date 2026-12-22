@@ -1,0 +1,173 @@
+/* Section headers share the pinned heading's typography, so the three
+   sidebar sections read as one list of peers. The family is inherited: the
+   sidebar shell owns the Codex text face. */
+.heading {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: var(--dsw-font-s-14-font-size);
+  font-weight: 500;
+  line-height: 20px;
+  letter-spacing: var(--dsw-tracking-ui, 0em);
+  transition:
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.heading[data-row-key] {
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  :global([role="tree"]:not([data-glide-active="true"]))
+    .heading[data-row-key][data-hovered="true"] {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.heading[data-project-drop-active] {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+
+.heading.dropTarget {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-label-primary);
+}
+
+.heading[data-row-key]:focus-visible,
+.action:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+.title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chevron,
+.collapsed {
+  flex-shrink: 0;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0.78;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.collapsed {
+  transform: rotate(-90deg);
+}
+
+.trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: auto;
+  min-width: 0;
+}
+
+.action {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-inline-start: auto;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color var(--dsw-duration-fast) ease,
+    color var(--dsw-duration-fast) ease,
+    opacity var(--dsw-duration-fast) ease,
+    transform var(--dsw-duration-instant) var(--dsw-ease-out);
+}
+
+.trailing .action {
+  margin-inline-start: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .heading .action {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .heading[data-row-key]:is(
+      [data-hovered="true"],
+      :focus-within,
+      :has(button[aria-expanded="true"])
+    )
+    .action,
+  .heading:not([data-row-key]):is(:hover, :focus-within, :has(button[aria-expanded="true"]))
+    .action {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+.actionAfterTrailing {
+  margin-inline-start: 0;
+}
+
+.action:hover,
+.action:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.action:active {
+  transform: scale(0.9);
+}
+
+@media (hover: none), (pointer: coarse) {
+  .heading {
+    min-height: 44px;
+  }
+
+  .action {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+:global([data-phone-drawer]) .heading {
+  min-height: 44px;
+}
+
+:global([data-phone-drawer]) .action {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .heading,
+  .chevron,
+  .collapsed,
+  .action {
+    transition: none;
+  }
+
+  .action:active {
+    transform: none;
+  }
+}

@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
@@ -7,6 +8,8 @@ import { FakeHarnessAdapter, FakeHarnessSession } from "@codexhost/harness-adapt
 import { decodeExternalTransportSelection, type JsonObject } from "@codexhost/protocol-core";
 import {
   encodeHarnessPluginRoute,
+  HARNESS_PREFERENCES_GET_METHOD,
+  HARNESS_PREFERENCES_PATCH_METHOD,
   harnessPluginRouteSchema,
   harnessIdSchema,
   harnessPermissionModeCatalogSchema,
@@ -31,7 +34,358 @@ import {
   stopFixture,
 } from "./app-server-host-fixture.js";
 
+it("persists migrated Model Refs and retries only Harnesses without a catalog", async () => {
+  const adapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+  const model = adapter.catalog.models[1]?.ref;
+  assert(model, "Expected a second Model in the fake catalog");
+  const unavailable = new FakeHarnessAdapter(harnessIdSchema.parse("opencode"));
+  const recoveredModel = unavailable.catalog.models[0]?.ref;
+  assert(recoveredModel, "Expected a Model in the OpenCode catalog");
+  const native = new FakeHarnessAdapter(harnessIdSchema.parse("antigravity"));
+  const nativeProbeStarted = Promise.withResolvers<undefined>();
+  const finishNativeProbe = Promise.withResolvers<undefined>();
+  const inspectNative = native.inspect.bind(native);
+  vi.spyOn(native, "inspect").mockImplementation(async (input) => {
+    nativeProbeStarted.resolve(undefined);
+    await finishNativeProbe.promise;
+    return inspectNative(input);
+  });
+  const inspect = vi.spyOn(adapter, "inspect");
+  const delayedInspect = vi.spyOn(unavailable, "inspect");
+  delayedInspect.mockRejectedValueOnce(new Error("Catalog unavailable"));
+  const fixture = createFixture({
+    externalAdapters: new Map([
+      ["antigravity", native],
+      [
+        "opencode",
+        Object.assign(unavailable, {
+          normalizeStoredModelRef: (ref: { id: string }) =>
+            ref.id === "offline-ref" ? recoveredModel : undefined,
+        }),
+      ],
+      [
+        "pi",
+        Object.assign(adapter, {
+          normalizeStoredModelRef: (ref: { id: string }) =>
+            ref.id === "legacy-model" ? model : undefined,
+        }),
+      ],
+    ]),
+  });
+  const file = path.join(fixture.mappingStoreDirectory, "harness-preferences-v1.json");
+  const antigravity = { model: { id: "native-model" } };
+  const before =
+    JSON.stringify({
+      version: 1,
+      revision: 7,
+      scopes: {
+        external: {
+          favorites: { pi: ["legacy-model", model.id, "retired"], opencode: ["offline-ref"] },
+          newThread: {
+            lastHarness: "pi",
+            byHarness: {
+              pi: { model: { id: "legacy-model" }, thinkingOptionId: "low" },
+              antigravity,
+            },
+          },
+          delegation: { byHarness: { pi: { model: { id: "legacy-model" } } } },
+        },
+      },
+    }) + "\n";
+  try {
+    await fixture.ready;
+    writeFileSync(file, before);
+    const get = (id: number) => {
+      writeRequest(fixture.desktopInput, {
+        id,
+        method: HARNESS_PREFERENCES_GET_METHOD,
+        params: {},
+      });
+      return fixture.collector.waitFor((message) => requestId(message, id));
+    };
+    const migrated = {
+      favorites: { pi: [model.id, "retired"], opencode: ["offline-ref"] },
+      newThread: {
+        lastHarness: "pi",
+        byHarness: { pi: { model, thinkingOptionId: "low" }, antigravity },
+      },
+      delegation: { byHarness: { pi: { model } } },
+    };
+    const first = await Promise.race([
+      get(81),
+      nativeProbeStarted.promise.then(() => {
+        throw new Error(
+          "Reading preferences started a catalog probe without a Model Ref migration",
+        );
+      }),
+    ]);
+    expect(first).toMatchObject({ result: { revision: 8, values: migrated } });
+    expect(JSON.parse(readFileSync(file, "utf8")).scopes.external).toEqual(migrated);
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(delayedInspect).toHaveBeenCalledTimes(1);
+
+    expect(await get(82)).toMatchObject({
+      result: { revision: 9, values: { favorites: { opencode: [recoveredModel.id] } } },
+    });
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(delayedInspect).toHaveBeenCalledTimes(2);
+
+    writeRequest(fixture.desktopInput, {
+      id: 83,
+      method: HARNESS_PREFERENCES_PATCH_METHOD,
+      params: {
+        expectedRevision: 9,
+        operations: [{ kind: "favorite", harnessId: "pi", modelId: model.id, enabled: false }],
+      },
+    });
+    expect(await fixture.collector.waitFor((message) => requestId(message, 83))).toMatchObject({
+      result: { revision: 10, values: { favorites: { pi: ["retired"] } } },
+    });
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(delayedInspect).toHaveBeenCalledTimes(2);
+  } finally {
+    finishNativeProbe.resolve(undefined);
+    await stopFixture(fixture);
+  }
+});
+
 describe("AppServerHost idle resource release", () => {
+  it("keeps an archived Session loaded when an interrupted Turn leaves queued input", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const turnId = await startPiTurn(fixture, threadId);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Missing source Session");
+      const execute = vi.spyOn(session, "execute");
+      const close = vi.spyOn(session, "close");
+      writeRequest(fixture.desktopInput, {
+        id: 950,
+        method: "thread/queue/add",
+        params: {
+          threadId,
+          input: [{ type: "text", text: "after stop" }],
+          clientUserMessageId: "message-1",
+        },
+      });
+      expect(
+        await fixture.collector.waitFor((message) => requestId(message, 950)),
+      ).not.toHaveProperty("error");
+      writeRequest(fixture.desktopInput, {
+        id: 951,
+        method: "turn/interrupt",
+        params: { threadId, turnId },
+      });
+      await vi.waitFor(() => expect(execute).toHaveBeenCalledWith({ type: "turn.cancel", turnId }));
+      session.completeCancellation();
+      await fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", turnId));
+      const queue = (await fixture.host.clientSnapshot(threadId)).queue;
+      expect(queue).toMatchObject({ pausedReason: "interrupted", items: [expect.anything()] });
+
+      writeRequest(fixture.desktopInput, {
+        id: 952,
+        method: "thread/archive",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 952)),
+      ).resolves.toEqual({
+        id: 952,
+        result: {},
+      });
+      await fixture.collector.waitFor((message) => method(message, "thread/archived"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      writeRequest(fixture.desktopInput, {
+        id: 953,
+        method: "codexhost/sessions/loaded/list",
+        params: {},
+      });
+      const loaded = await fixture.collector.waitFor((message) => requestId(message, 953));
+      expect(loaded.result).toEqual([expect.objectContaining({ threadId, state: "busy" })]);
+      expect(close).not.toHaveBeenCalled();
+      expect(
+        await fixture.mappingStore.getThread(hostThreadIdSchema.parse(threadId)),
+      ).toMatchObject({
+        archived: true,
+      });
+      expect((await fixture.host.clientSnapshot(threadId)).queue).toEqual(queue);
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("releases an idle Session after an archive response with automatic release off, then resumes it", async () => {
+    const fixture = createFixture();
+    const closeGate = Promise.withResolvers<undefined>();
+    try {
+      const threadId = await startPiThread(fixture);
+      const source = fixture.adapter.sessions[0];
+      if (!source) throw new Error("Missing source Session");
+      const snapshot = await source.readSnapshot();
+      if (!snapshot.ok) throw new Error(snapshot.error.message);
+      const nativeSessionRef = source.initialState.nativeRef;
+      const close = vi.spyOn(source, "close").mockImplementation(async () => {
+        await closeGate.promise;
+        await FakeHarnessSession.prototype.close.call(source);
+      });
+      const nativeOpen = fixture.adapter.open.bind(fixture.adapter);
+      let resumed: FakeHarnessSession | undefined;
+      const open = vi.spyOn(fixture.adapter, "open").mockImplementation(async (input) => {
+        if (input.kind !== "resume") return nativeOpen(input);
+        resumed = new FakeHarnessSession(
+          fixture.adapter.harnessId,
+          fixture.adapter.catalog,
+          undefined,
+          input.nativeRef,
+          snapshot.value,
+        );
+        return { ok: true, value: resumed };
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 930,
+        method: "codexhost/settings/idle-release/set",
+        params: { enabled: false, timeoutMinutes: 10 },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 930));
+
+      writeRequest(fixture.desktopInput, {
+        id: 931,
+        method: "thread/archive",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 931)),
+      ).resolves.toEqual({ id: 931, result: {} });
+      await fixture.collector.waitFor((message) => method(message, "thread/archived"));
+      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+      expect(
+        await fixture.mappingStore.getThread(hostThreadIdSchema.parse(threadId)),
+      ).toMatchObject({ archived: true, nativeSessionRef });
+
+      closeGate.resolve(undefined);
+      writeRequest(fixture.desktopInput, {
+        id: 932,
+        method: "thread/unarchive",
+        params: { threadId },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 932));
+      await fixture.collector.waitFor((message) => method(message, "thread/unarchived"));
+      writeRequest(fixture.desktopInput, {
+        id: 933,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 933)),
+      ).resolves.not.toHaveProperty("error");
+      expect(open).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "resume", nativeRef: nativeSessionRef }),
+      );
+      expect(resumed).toBeDefined();
+    } finally {
+      closeGate.resolve(undefined);
+      await stopFixture(fixture);
+    }
+  });
+
+  it("serializes client archive and unarchive persistence before releasing the Session", async () => {
+    const fixture = createFixture();
+    const archiveEntered = Promise.withResolvers<undefined>();
+    const archiveGate = Promise.withResolvers<undefined>();
+    const unarchiveEntered = Promise.withResolvers<undefined>();
+    const unarchiveGate = Promise.withResolvers<undefined>();
+    const writes: boolean[] = [];
+    const pending: Promise<unknown>[] = [];
+    const persist = fixture.mappingStore.setArchived.bind(fixture.mappingStore);
+    const setArchived = vi
+      .spyOn(fixture.mappingStore, "setArchived")
+      .mockImplementation(async (id, archived) => {
+        writes.push(archived);
+        if (archived) {
+          archiveEntered.resolve(undefined);
+          await archiveGate.promise;
+        } else {
+          unarchiveEntered.resolve(undefined);
+          await unarchiveGate.promise;
+        }
+        return persist(id, archived);
+      });
+    try {
+      const threadId = await startPiThread(fixture);
+      const source = fixture.adapter.sessions[0];
+      if (!source) throw new Error("Missing source Session");
+      const close = vi.spyOn(source, "close");
+      const archive = fixture.host.handleClientRequest("thread/archive", { threadId });
+      pending.push(archive);
+      await archiveEntered.promise;
+      const unarchive = fixture.host.handleClientRequest("thread/unarchive", { threadId });
+      pending.push(unarchive);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(writes).toEqual([true]);
+
+      archiveGate.resolve(undefined);
+      await expect(archive).resolves.toEqual({ result: {} });
+      await unarchiveEntered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(close).not.toHaveBeenCalled();
+      unarchiveGate.resolve(undefined);
+      await expect(unarchive).resolves.not.toHaveProperty("error");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(writes).toEqual([true, false]);
+      expect(close).not.toHaveBeenCalled();
+      expect(
+        await fixture.mappingStore.getThread(hostThreadIdSchema.parse(threadId)),
+      ).toMatchObject({
+        archived: false,
+      });
+    } finally {
+      archiveGate.resolve(undefined);
+      unarchiveGate.resolve(undefined);
+      await Promise.allSettled(pending);
+      setArchived.mockRestore();
+      await stopFixture(fixture);
+    }
+  });
+
+  it("cancels a pending archive release when unarchive follows immediately", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const source = fixture.adapter.sessions[0];
+      if (!source) throw new Error("Missing source Session");
+      const close = vi.spyOn(source, "close");
+
+      writeRequest(fixture.desktopInput, {
+        id: 940,
+        method: "thread/archive",
+        params: { threadId },
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 941,
+        method: "thread/unarchive",
+        params: { threadId },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 940));
+      await fixture.collector.waitFor((message) => requestId(message, 941));
+      await fixture.collector.waitFor((message) => method(message, "thread/unarchived"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(close).not.toHaveBeenCalled();
+      expect(
+        await fixture.mappingStore.getThread(hostThreadIdSchema.parse(threadId)),
+      ).toMatchObject({ archived: false, nativeSessionRef: source.initialState.nativeRef });
+      writeRequest(fixture.desktopInput, {
+        id: 942,
+        method: "codexhost/sessions/loaded/list",
+        params: {},
+      });
+      const loaded = await fixture.collector.waitFor((message) => requestId(message, 942));
+      expect(loaded.result).toEqual([expect.objectContaining({ threadId, state: "idle" })]);
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
   it.each(["auto", "default"] as const)(
     "resumes delegated Claude with its saved %s permission after idle release",
     async (expectedMode) => {
@@ -194,7 +548,7 @@ describe("AppServerHost idle resource release", () => {
       writeRequest(fixture.desktopInput, {
         id: 900,
         method: "codexhost/settings/idle-release/set",
-        params: { enabled: true, timeoutMinutes: 4 },
+        params: { enabled: true, timeoutMinutes: 0 },
       });
       expect(await fixture.collector.waitFor((message) => requestId(message, 900))).toMatchObject({
         error: { code: -32602 },
@@ -295,6 +649,118 @@ describe("AppServerHost idle resource release", () => {
     }
   });
 
+  it("reads an idle-released Thread cold without resuming or resetting idle release", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const turnId = await completePiTurn(fixture, threadId, 2);
+      const source = fixture.adapter.sessions[0];
+      if (!source) throw new Error("Missing source Session");
+      const snapshot = await source.readSnapshot();
+      if (!snapshot.ok) throw new Error(snapshot.error.message);
+      const close = vi.spyOn(source, "close");
+      const open = vi.spyOn(fixture.adapter, "open");
+      const inspect = vi.spyOn(fixture.adapter, "inspect");
+      const readSnapshot = vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          ...snapshot.value,
+          persistentPlan: true,
+          turns: snapshot.value.turns.map((turn) => ({
+            ...turn,
+            items: [
+              ...turn.items,
+              {
+                item: {
+                  type: "toolExecution" as const,
+                  itemId: "plan-item" as never,
+                  toolName: "TodoWrite",
+                  arguments: {
+                    todos: [{ content: "Verify cold plan replay", status: "in_progress" }],
+                  },
+                },
+                outcome: { status: "succeeded" as const },
+              },
+            ],
+          })),
+        },
+      }));
+      fixture.adapter.readSnapshot = readSnapshot;
+
+      writeRequest(fixture.desktopInput, {
+        id: 920,
+        method: "codexhost/settings/idle-release/set",
+        params: { enabled: true, timeoutMinutes: 10 },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 920));
+      await vi.advanceTimersByTimeAsync(9 * 60_000);
+
+      writeRequest(fixture.desktopInput, {
+        id: 921,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      const warmHistory = await fixture.collector.waitFor((message) => requestId(message, 921));
+      expect(warmHistory).not.toHaveProperty("error");
+      expect(JSON.stringify(warmHistory)).toContain(turnId);
+
+      writeRequest(fixture.desktopInput, {
+        id: 922,
+        method: "codexhost/sessions/loaded/list",
+        params: {},
+      });
+      expect(await fixture.collector.waitFor((message) => requestId(message, 922))).toMatchObject({
+        result: [{ threadId, state: "idle", reason: "timeout", inactiveMs: 9 * 60_000 }],
+      });
+
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(close).toHaveBeenCalledTimes(1);
+
+      writeRequest(fixture.desktopInput, {
+        id: 923,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      const coldHistory = await fixture.collector.waitFor((message) => requestId(message, 923));
+      expect(coldHistory).not.toHaveProperty("error");
+      expect(JSON.stringify(coldHistory)).toContain(turnId);
+      const replayedPlan = await fixture.collector.waitFor(
+        (message) =>
+          method(message, "turn/plan/updated") &&
+          JSON.stringify(message).includes("Verify cold plan replay"),
+      );
+      expect(replayedPlan).toMatchObject({
+        method: "turn/plan/updated",
+        params: { threadId },
+      });
+
+      writeRequest(fixture.desktopInput, {
+        id: 924,
+        method: "thread/turns/list",
+        params: { threadId },
+      });
+      const coldTurns = await fixture.collector.waitFor((message) => requestId(message, 924));
+      expect(coldTurns).not.toHaveProperty("error");
+      expect(JSON.stringify(coldTurns)).toContain(turnId);
+
+      writeRequest(fixture.desktopInput, {
+        id: 925,
+        method: "codexhost/sessions/loaded/list",
+        params: {},
+      });
+      expect(await fixture.collector.waitFor((message) => requestId(message, 925))).toMatchObject({
+        result: [],
+      });
+      expect(open).not.toHaveBeenCalled();
+      expect(inspect).not.toHaveBeenCalled();
+      expect(readSnapshot).toHaveBeenCalledTimes(2);
+    } finally {
+      await stopFixture(fixture);
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps an active Turn loaded even beyond the configured timeout", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     const fixture = createFixture();
@@ -353,6 +819,11 @@ describe("AppServerHost official forwarding", () => {
   });
 });
 
+/** What the installed plugin last received in `inspectAccount`; see the plugin test below. */
+function pluginAccountInput(location: string): unknown {
+  return JSON.parse(readFileSync(path.join(location, "account-input"), "utf8"));
+}
+
 describe("AppServerHost installed Harness plugins", () => {
   // A cold plugin import has a 10s per-plugin loader budget; RPC checks remain 2s.
   it("discovers an unknown plugin, serves its descriptor, routes a Thread, and closes it", async () => {
@@ -382,7 +853,10 @@ describe("AppServerHost installed Harness plugins", () => {
       let accountInspections = 0;
       export function createHarnessAdapter() {
         const adapter = new FakeHarnessAdapter("sample-agent");
-        adapter.inspectAccount = async () => ({ email: "sample@example.com", credits: { usedPercent: ++accountInspections, periodType: "weekly" } });
+        adapter.inspectAccount = async (input) => {
+          writeFileSync(new URL("account-input", import.meta.url), JSON.stringify(input ?? null));
+          return { email: "sample@example.com", credits: { usedPercent: ++accountInspections, periodType: "weekly" } };
+        };
         const close = adapter.close.bind(adapter);
         adapter.close = async () => { await close(); writeFileSync(new URL("closed", import.meta.url), "yes"); };
         return adapter;
@@ -425,6 +899,9 @@ describe("AppServerHost installed Harness plugins", () => {
           },
         },
       });
+      // The plugin runs out of process, so the input it received reaches the test through a file.
+      // An ordinary read still arrives without the flag: an older plugin sees the request it knows.
+      expect(pluginAccountInput(location)).toBeNull();
       writeRequest(fixture.desktopInput, {
         id: 902,
         method: "codexhost/harness/inspect",
@@ -460,6 +937,60 @@ describe("AppServerHost installed Harness plugins", () => {
           harnessId: "sample-agent",
           account: { credits: { usedPercent: 2 } },
         },
+      });
+      expect(pluginAccountInput(location)).toEqual({ refresh: true });
+      // A notification re-read consumes the snapshot the forced refresh just published, so the
+      // plugin is not asked again...
+      writeRequest(fixture.desktopInput, {
+        id: 910,
+        method: "codexhost/harness/accounts/inspect",
+        params: { harnessId: "sample-agent", allowCredentialRefresh: false },
+      });
+      expect(await fixture.collector.waitFor((message) => requestId(message, 910))).toMatchObject({
+        result: {
+          harnessId: "sample-agent",
+          account: { credits: { usedPercent: 2 } },
+        },
+      });
+      expect(pluginAccountInput(location)).toEqual({ refresh: true });
+      // ...while a forced read-only probe, as the maintenance CLI sends, does reach the plugin.
+      writeRequest(fixture.desktopInput, {
+        id: 911,
+        method: "codexhost/harness/accounts/inspect",
+        params: { harnessId: "sample-agent", refresh: true, allowCredentialRefresh: false },
+      });
+      expect(await fixture.collector.waitFor((message) => requestId(message, 911))).toMatchObject({
+        result: {
+          harnessId: "sample-agent",
+          account: { credits: { usedPercent: 3 } },
+        },
+      });
+      expect(pluginAccountInput(location)).toEqual({
+        refresh: true,
+        allowCredentialRefresh: false,
+      });
+      // The aggregate list route hands the same flag to the plugin.
+      writeRequest(fixture.desktopInput, {
+        id: 912,
+        method: "codexhost/harness/accounts/list",
+        params: { refresh: true, allowCredentialRefresh: false },
+      });
+      expect(await fixture.collector.waitFor((message) => requestId(message, 912))).toMatchObject({
+        result: {
+          accounts: [{ harnessId: "sample-agent", credits: { usedPercent: 4 } }],
+        },
+      });
+      expect(pluginAccountInput(location)).toEqual({
+        refresh: true,
+        allowCredentialRefresh: false,
+      });
+      // The maintenance CLI probes through the same cache and never allows a credential refresh.
+      expect(
+        await fixture.host.listHarnessAccounts({ harnessId: "sample-agent", refresh: true }),
+      ).toMatchObject({ accounts: [{ account: { credits: { usedPercent: 5 } } }] });
+      expect(pluginAccountInput(location)).toEqual({
+        refresh: true,
+        allowCredentialRefresh: false,
       });
       writeRequest(fixture.desktopInput, {
         id: 906,
@@ -681,7 +1212,7 @@ describe("AppServerHost installed Harness plugins", () => {
         }
       }
     },
-    10_000,
+    process.platform === "win32" ? 20_000 : 10_000,
   );
 
   it.each(["close", "eof"])(
@@ -739,9 +1270,10 @@ describe("AppServerHost installed Harness plugins", () => {
         );
       }
       const fixture = createFixture({ pluginDirectory: directory, externalAdapters: new Map() });
+      const waitOptions = { timeout: process.platform === "win32" ? 5_000 : 2_000 };
       try {
         await fixture.ready;
-        await vi.waitFor(() => expect(readdirSync(started)).toHaveLength(4));
+        await vi.waitFor(() => expect(readdirSync(started)).toHaveLength(4), waitOptions);
         writeRequest(fixture.desktopInput, {
           id: 925,
           method: "codexhost/harness/commands/inspect",
@@ -757,13 +1289,14 @@ describe("AppServerHost installed Harness plugins", () => {
           },
           () => undefined,
         );
-        await vi.waitFor(() => expect(exitCode).toBe(0));
+        await vi.waitFor(() => expect(exitCode).toBe(0), waitOptions);
         expect(readdirSync(started).sort()).toEqual(["a-agent", "b-agent", "c-agent", "d-agent"]);
       } finally {
         fixture.host.close();
         writeFileSync(release, "ok");
-        await vi.waitFor(() =>
-          expect(readdirSync(finished).sort()).toEqual(readdirSync(started).sort()),
+        await vi.waitFor(
+          () => expect(readdirSync(finished).sort()).toEqual(readdirSync(started).sort()),
+          waitOptions,
         );
         try {
           await stopFixture(fixture);
@@ -772,7 +1305,7 @@ describe("AppServerHost installed Harness plugins", () => {
         }
       }
     },
-    3_000,
+    process.platform === "win32" ? 20_000 : 10_000,
   );
 
   it.each(["thread/start", "thread/resume", "codexhost/thread/command/execute"])(

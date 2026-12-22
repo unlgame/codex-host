@@ -1,0 +1,836 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { it, type TestContext } from "node:test";
+import {
+  decodeHarnessPluginRoute,
+  harnessModelRefKey,
+  harnessModelSelectionStateSchema,
+} from "@codexhost/shared-contracts";
+import { ChSessions } from "../src/ch-sessions.ts";
+import { DataDir } from "../src/store.ts";
+import { Workspaces } from "../src/workspaces.ts";
+import {
+  EventHub,
+  RpcError,
+  RpcRegistry,
+  StreamRegistry,
+  type StreamHandler,
+  type StreamSink,
+} from "../src/transport.ts";
+import { FakeChChannel } from "./support/ch-channel.ts";
+import { nativeCodex } from "./support/native-codex.ts";
+
+class Streams extends StreamRegistry {
+  readonly endpoints = new Map<string, StreamHandler>();
+  override register(name: string, handler: StreamHandler): void {
+    super.register(name, handler);
+    this.endpoints.set(name, handler);
+  }
+}
+
+async function fixture(t: TestContext, native = false) {
+  const root = mkdtempSync(join(tmpdir(), "ch-model-selection-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = native ? nativeCodex(new FakeChChannel()) : new FakeChChannel();
+  const source = host.add(native ? "native-source" : "source", root);
+  let configuration = harnessModelSelectionStateSchema.parse({
+    effectiveModel: { id: "native" },
+    effectiveThinkingOptionId: "auto",
+  });
+  let savedConfiguration = structuredClone(configuration);
+  const behavior: {
+    rejectModel: boolean;
+    rejectThinking: boolean;
+    rejectModelSave: boolean;
+    modelId: string;
+    availableThinkingOptions?: Array<{ id: string; label: string }>;
+  } = {
+    rejectModel: false,
+    rejectThinking: false,
+    rejectModelSave: false,
+    modelId: "confirmed-model",
+  };
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/thread/model/select") {
+      host.requests.push({ method, params });
+      if (behavior.rejectModel) throw new RpcError("model/rejected", "Model rejected");
+      if (native && (params.model as { id: string }).id === configuration.effectiveModel?.id)
+        throw new RpcError("host/rejected", "Codex settings confirmation timed out");
+      const unchanged = (params.model as { id: string }).id === configuration.effectiveModel?.id;
+      configuration = harnessModelSelectionStateSchema.parse({
+        ...configuration,
+        effectiveModel: unchanged ? configuration.effectiveModel : { id: behavior.modelId },
+        ...(behavior.availableThinkingOptions !== undefined
+          ? {
+              availableThinkingOptions: behavior.availableThinkingOptions,
+              effectiveThinkingOptionId: behavior.availableThinkingOptions.some(
+                ({ id }) => id === configuration.effectiveThinkingOptionId,
+              )
+                ? configuration.effectiveThinkingOptionId
+                : undefined,
+            }
+          : {}),
+      });
+      if (behavior.rejectModelSave) {
+        throw new RpcError("model/save-failed", "Model was applied but could not be saved");
+      }
+      savedConfiguration = structuredClone(configuration);
+      return structuredClone(configuration) as T;
+    }
+    if (method === "codexhost/thread/thinking/select") {
+      host.requests.push({ method, params });
+      if (behavior.rejectThinking) throw new RpcError("thinking/rejected", "Thinking rejected");
+      configuration = harnessModelSelectionStateSchema.parse({
+        ...configuration,
+        effectiveThinkingOptionId: "high",
+      });
+      return structuredClone(configuration) as T;
+    }
+    const result = await request<T>(method, params);
+    return method === "codexhost/thread/inspect"
+      ? ({ ...result, ...structuredClone(configuration) } as T)
+      : result;
+  };
+  const snapshot = host.snapshot.bind(host);
+  host.snapshot = async (...args) => {
+    const captured = structuredClone(configuration);
+    return { ...(await snapshot(...args)), configuration: captured };
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  t.after(() => sessions.close());
+  const rpc = new RpcRegistry();
+  const streams = new Streams();
+  sessions.register(rpc, streams);
+  sessions.registerCommands(rpc);
+  const read = () =>
+    rpc.dispatch("session/projections", { args: { request: { sessionId: source.id } } });
+  assert.ok((await read()).ok);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const frames: Array<Record<string, unknown>> = [];
+  const cleanups: Array<() => void> = [];
+  const sink: StreamSink = {
+    id: "control",
+    closed: false,
+    push: (value) => frames.push(value as Record<string, unknown>),
+    onClose: (cleanup) => cleanups.push(cleanup),
+    end: () => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    },
+    fail: (code, message) => {
+      throw new Error(`${code}: ${message}`);
+    },
+  };
+  await streams.endpoints.get("session/control")?.({}, sink);
+  t.after(() => sink.end());
+  const select = (reasoningEffort?: string, model = "requested-model") =>
+    rpc.dispatch("session/selectModel", {
+      args: {
+        request: {
+          sessionId: source.id,
+          provider: native ? "codex" : "fake",
+          model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+        },
+      },
+    });
+  const selections = () =>
+    frames.filter((frame) => frame.type === "projection" && frame.key === "modelSelection");
+  return { host, sessions, read, select, selections, behavior, saved: () => savedConfiguration };
+}
+
+function expectedSelection(model: string, reasoningEffort = "auto", provider = "fake") {
+  const selection = { provider, model, reasoningEffort };
+  return { lastUsed: selection, next: selection };
+}
+
+it(
+  "publishes confirmed Model and Thinking without history or Harness discovery",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await fixture(t);
+    // Neither dependency may turn a confirmed configuration write into a failure.
+    f.host.historyError = "History unavailable";
+    f.sessions.catalog.inspect = async () => {
+      throw new Error("Discovery unavailable");
+    };
+    const before = f.host.requests.length;
+    const snapshots = f.host.snapshots;
+    assert.ok((await f.select("high")).ok);
+    assert.equal(f.host.snapshots, snapshots);
+    assert.deepEqual(
+      f.host.requests.slice(before).map(({ method }) => method),
+      [
+        "codexhost/thread/inspect",
+        "codexhost/thread/model/select",
+        "codexhost/thread/thinking/select",
+      ],
+    );
+    assert.deepEqual(
+      f.selections().map((frame) => frame.value),
+      [expectedSelection("confirmed-model"), expectedSelection("confirmed-model", "high")],
+    );
+  },
+);
+
+for (const native of [false, true]) {
+  it(`changes ${native ? "native" : "external"} Thinking through its configuration owner`, async (t) => {
+    const f = await fixture(t, native);
+    const before = f.host.requests.length;
+    assert.ok((await f.select("high", "native")).ok);
+    assert.deepEqual(
+      f.host.requests.slice(before).map(({ method }) => method),
+      native
+        ? ["codexhost/thread/inspect", "codexhost/thread/thinking/select"]
+        : [
+            "codexhost/thread/inspect",
+            "codexhost/thread/model/select",
+            "codexhost/thread/thinking/select",
+          ],
+    );
+    assert.deepEqual(
+      f.selections().at(-1)?.value,
+      expectedSelection("native", "high", native ? "codex" : "fake"),
+    );
+    const confirmed = f.host.requests.length;
+    assert.ok((await f.select("high", "native")).ok);
+    assert.deepEqual(
+      f.host.requests.slice(confirmed).map(({ method }) => method),
+      native
+        ? ["codexhost/thread/inspect"]
+        : ["codexhost/thread/inspect", "codexhost/thread/model/select"],
+    );
+  });
+}
+
+it("retries Host persistence when the external Model was applied but could not be saved", async (t) => {
+  const f = await fixture(t);
+  f.behavior.rejectModelSave = true;
+  assert.equal((await f.select()).ok, false);
+  assert.equal(f.saved().effectiveModel?.id, "native");
+  assert.equal((await f.select(undefined, "confirmed-model")).ok, false);
+  assert.equal(f.saved().effectiveModel?.id, "native");
+  assert.deepEqual(f.selections(), []);
+
+  f.behavior.rejectModelSave = false;
+  assert.ok((await f.select(undefined, "confirmed-model")).ok);
+  assert.equal(f.saved().effectiveModel?.id, "confirmed-model");
+  assert.deepEqual(f.selections().at(-1)?.value, expectedSelection("confirmed-model"));
+});
+
+it("does not submit settings when native Model and Thinking are already selected", async (t) => {
+  const f = await fixture(t, true);
+  const before = f.host.requests.length;
+  assert.ok((await f.select("auto", "native")).ok);
+  assert.deepEqual(
+    f.host.requests.slice(before).map(({ method }) => method),
+    ["codexhost/thread/inspect"],
+  );
+  assert.deepEqual(f.selections(), []);
+});
+
+it("still submits a changed native Model before changing Thinking", async (t) => {
+  const f = await fixture(t, true);
+  const before = f.host.requests.length;
+  assert.ok((await f.select("high")).ok);
+  assert.deepEqual(
+    f.host.requests.slice(before).map(({ method }) => method),
+    [
+      "codexhost/thread/inspect",
+      "codexhost/thread/model/select",
+      "codexhost/thread/thinking/select",
+    ],
+  );
+  assert.deepEqual(
+    f.selections().at(-1)?.value,
+    expectedSelection("confirmed-model", "high", "codex"),
+  );
+});
+
+it("does not reapply Thinking already confirmed by the Model switch", async (t) => {
+  const f = await fixture(t);
+  const before = f.host.requests.length;
+  assert.ok((await f.select("auto")).ok);
+  assert.deepEqual(
+    f.host.requests.slice(before).map(({ method }) => method),
+    ["codexhost/thread/inspect", "codexhost/thread/model/select"],
+  );
+  assert.deepEqual(f.selections().at(-1)?.value, expectedSelection("confirmed-model"));
+});
+
+it("does not wait for slow Harness discovery to publish a Model", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const gate = Promise.withResolvers<undefined>();
+  t.after(() => gate.resolve(undefined));
+  const started = Promise.withResolvers<undefined>();
+  const inspect = f.sessions.catalog.inspect.bind(f.sessions.catalog);
+  f.sessions.catalog.inspect = async (...args) => {
+    started.resolve(undefined);
+    await gate.promise;
+    return inspect(...args);
+  };
+  assert.ok((await f.read()).ok);
+  await started.promise;
+  assert.ok((await f.select()).ok);
+  assert.deepEqual(f.selections().at(-1)?.value, expectedSelection("confirmed-model"));
+  const count = f.selections().length;
+  gate.resolve(undefined);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(f.selections().length, count, "an older controls load cannot restore the old Model");
+});
+
+it(
+  "a snapshot started before selection cannot overwrite its acknowledgement",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await fixture(t);
+    const gate = Promise.withResolvers<undefined>();
+    t.after(() => gate.resolve(undefined));
+    const started = Promise.withResolvers<undefined>();
+    f.host.delaySnapshot = () => {
+      started.resolve(undefined);
+      return gate.promise;
+    };
+    const reading = f.read();
+    await started.promise;
+    assert.ok((await f.select()).ok);
+    assert.deepEqual(f.selections().at(-1)?.value, expectedSelection("confirmed-model"));
+    const count = f.selections().length;
+    gate.resolve(undefined);
+    assert.ok((await reading).ok);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(
+      f.selections().length,
+      count,
+      "late history cannot initiate a stale controls load",
+    );
+    f.host.delaySnapshot = undefined;
+    assert.ok((await f.read()).ok);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(f.selections().at(-1)?.value, expectedSelection("confirmed-model"));
+  },
+);
+
+it("preserves the old Model when native selection is rejected", async (t) => {
+  const f = await fixture(t);
+  f.behavior.rejectModel = true;
+  const result = await f.select();
+  assert.equal(result.ok, false);
+  assert.deepEqual(f.selections(), []);
+});
+
+it("retains the confirmed Model when the subsequent Thinking selection fails", async (t) => {
+  const f = await fixture(t);
+  f.behavior.rejectThinking = true;
+  const result = await f.select("high");
+  assert.equal(result.ok, false);
+  assert.deepEqual(
+    f.selections().map((frame) => frame.value),
+    [expectedSelection("confirmed-model")],
+  );
+});
+
+it("skips redundant thinking/select after switching to a Model that reports incompatible availableThinkingOptions", async (t) => {
+  const f = await fixture(t);
+  f.behavior.modelId = "orchestrator-neon";
+  f.behavior.availableThinkingOptions = [];
+  f.behavior.rejectThinking = true;
+  const before = f.host.requests.length;
+  const switched = await f.select("high", "orchestrator-neon");
+  assert.equal(switched.ok, true);
+  assert.deepEqual(
+    f.host.requests.slice(before).map(({ method }) => method),
+    ["codexhost/thread/inspect", "codexhost/thread/model/select"],
+  );
+  assert.deepEqual(f.selections().at(-1)?.value, {
+    lastUsed: { provider: "fake", model: "orchestrator-neon" },
+    next: { provider: "fake", model: "orchestrator-neon" },
+  });
+
+  // Explicit thinking change without switching models still calls thinking/select and surfaces errors.
+  const sameModel = await f.select("high", "orchestrator-neon");
+  assert.equal(sameModel.ok, false);
+});
+
+it("strips unsupported reasoningEffort when selecting a non-thinking Model on a draft and in preferences", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-draft-thinking-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  const remembered: Array<Record<string, unknown>> = [];
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect") {
+      return {
+        status: "ready",
+        catalog: {
+          models: [
+            {
+              ref: { id: "gemini-3.1-pro" },
+              label: "Gemini 3.1 Pro",
+              supportedThinkingOptionIds: ["low", "high"],
+            },
+            { ref: { id: "orchestrator-neon" }, label: "Orchestrator (Neon)" },
+          ],
+          defaultModel: { id: "gemini-3.1-pro" },
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+          defaultThinkingOptionId: "high",
+        },
+        capabilities: {
+          configuration: {
+            selectModel: true,
+            selectThinkingOption: true,
+            selectPermissionMode: false,
+            permissionModeScope: "live",
+          },
+          history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+        },
+      } as T;
+    }
+    if (method === "codexhost/harness/preferences/patch") {
+      remembered.push(params);
+      return { scope: "external", revision: remembered.length, values: { favorites: {} } } as T;
+    }
+    if (method === "codexhost/harness/preferences/get") {
+      return { scope: "external", revision: 0, values: { favorites: {} } } as T;
+    }
+    return request<T>(method, params);
+  };
+  const { WebHarnessPreferences } = await import("../src/harness-preferences.ts");
+  const events = new EventHub(root);
+  const preferences = new WebHarnessPreferences(host, events);
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    events,
+    undefined,
+    undefined,
+    undefined,
+    preferences,
+  );
+  t.after(async () => {
+    await preferences.close();
+    await sessions.close();
+  });
+  const rpc = new RpcRegistry();
+  sessions.register(rpc, new Streams());
+  const created = await rpc.dispatch("session/create", { args: { request: { cwd: root } } });
+  assert.ok(created.ok);
+  const { sessionId } = created.value as { sessionId: string };
+
+  const selected = await rpc.dispatch("session/selectModel", {
+    args: {
+      request: {
+        sessionId,
+        provider: "fake",
+        model: "orchestrator-neon",
+        reasoningEffort: "high",
+      },
+    },
+  });
+  assert.ok(selected.ok);
+
+  const projections = await rpc.dispatch("session/projections", {
+    args: { request: { sessionId } },
+  });
+  assert.ok(projections.ok);
+  assert.deepEqual(
+    (projections.value as { values: { modelSelection: { next: unknown } } }).values.modelSelection
+      .next,
+    { provider: "fake", model: "orchestrator-neon" },
+  );
+  const patchOp = (
+    remembered.find(
+      (p) =>
+        Array.isArray(p.operations) &&
+        (p.operations[0] as { configuration?: unknown })?.configuration !== undefined,
+    )?.operations as Array<{ configuration?: { thinkingOptionId?: string } }>
+  )?.[0]?.configuration;
+  assert.equal(patchOp?.thinkingOptionId, undefined);
+});
+
+it("sends explicit thinkingOptionId: null on Role thread/start when incompatible Role thinking was cleared", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-role-cleared-thinking-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/roles/get") {
+      return {
+        role: {
+          slug: "neon-reviewer",
+          name: "Neon Reviewer",
+          description: "Checks edge cases",
+          avatar: "builtin:reviewer-otter",
+          accentColor: "sage",
+          harnessId: "fake",
+          model: "orchestrator-neon",
+          thinkingOptionId: "high",
+          instructions: "Inspect carefully.",
+          updatedAt: "2026-12-08T00:00:00.000Z",
+        },
+      } as T;
+    }
+    if (method === "codexhost/harness/inspect") {
+      return {
+        status: "ready",
+        catalog: {
+          models: [
+            {
+              ref: { id: "gemini-3.1-pro" },
+              label: "Gemini 3.1 Pro",
+              supportedThinkingOptionIds: ["low", "high"],
+            },
+            { ref: { id: "orchestrator-neon" }, label: "Orchestrator (Neon)" },
+          ],
+          defaultModel: { id: "gemini-3.1-pro" },
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+          defaultThinkingOptionId: "high",
+        },
+        capabilities: {
+          configuration: {
+            selectModel: true,
+            selectThinkingOption: true,
+            selectPermissionMode: false,
+            permissionModeScope: "live",
+          },
+          history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+        },
+      } as T;
+    }
+    return request<T>(method, params);
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  t.after(() => sessions.close());
+  const rpc = new RpcRegistry();
+  sessions.register(rpc, new Streams());
+
+  const created = await rpc.dispatch("session/create", {
+    args: { request: { cwd: root, roleSlug: "neon-reviewer" } },
+  });
+  assert.ok(created.ok);
+  const { sessionId } = created.value as { sessionId: string };
+
+  const sent = await rpc.dispatch("session/prompt", {
+    args: { request: { sessionId, content: [{ type: "text", text: "Hello" }] } },
+  });
+  assert.ok(sent.ok, sent.ok ? undefined : sent.error.message);
+  const threadStartCalls = host.requests.filter((entry) => entry.method === "thread/start");
+  assert.equal(threadStartCalls.length, 1);
+  assert.equal(threadStartCalls[0]?.params.roleSlug, "neon-reviewer");
+  assert.equal(threadStartCalls[0]?.params.thinkingOptionId, null);
+  assert.deepEqual(decodeHarnessPluginRoute(threadStartCalls[0]?.params.model), {
+    harnessId: "fake",
+    model: { id: "orchestrator-neon" },
+  });
+});
+
+it("publishes updated modelSelection projection when /permission clears stale draft reasoningEffort", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-permission-clears-thinking-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/harness/inspect" && params.harnessId === "fake") {
+      return {
+        status: "ready",
+        catalog: {
+          models: [
+            {
+              ref: { id: "gemini-3.1-pro" },
+              label: "Gemini 3.1 Pro",
+              supportedThinkingOptionIds: ["low", "high"],
+            },
+            { ref: { id: "orchestrator-neon" }, label: "Orchestrator (Neon)" },
+          ],
+          defaultModel: { id: "gemini-3.1-pro" },
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+          defaultThinkingOptionId: "high",
+        },
+        permissionModes: {
+          defaultModeId: "ask",
+          modes: [
+            { id: "ask", label: "Ask" },
+            { id: "auto", label: "Auto" },
+          ],
+        },
+        capabilities: {
+          configuration: {
+            selectModel: true,
+            selectThinkingOption: true,
+            selectPermissionMode: true,
+            permissionModeScope: "live",
+          },
+          history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+        },
+      } as T;
+    }
+    return request<T>(method, params);
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  t.after(() => sessions.close());
+  const rpc = new RpcRegistry();
+  const streams = new Streams();
+  sessions.register(rpc, streams);
+  sessions.registerCommands(rpc);
+
+  const sessionId = "draft-permission-stale-thinking";
+  await sessions.prepareDraft(
+    { sessionId, cwd: root },
+    {
+      selection: {
+        provider: "fake",
+        model: "orchestrator-neon",
+        reasoningEffort: "high",
+      },
+    },
+  );
+
+  const frames: Array<Record<string, unknown>> = [];
+  const cleanups: Array<() => void> = [];
+  const sink: StreamSink = {
+    id: "control-permission",
+    closed: false,
+    push: (value) => frames.push(value as Record<string, unknown>),
+    onClose: (cleanup) => cleanups.push(cleanup),
+    end: () => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    },
+    fail: (code, message) => {
+      throw new Error(`${code}: ${message}`);
+    },
+  };
+  await streams.endpoints.get("session/control")?.({}, sink);
+  t.after(() => sink.end());
+
+  const executed = await rpc.dispatch("commands/execute", {
+    args: { agentId: sessionId, line: "/permission auto" },
+  });
+  assert.ok(executed.ok, executed.ok ? undefined : executed.error.message);
+
+  assert.deepEqual(
+    frames.filter((frame) => frame.sessionId === sessionId && frame.key === "permissions"),
+    [
+      {
+        type: "projection",
+        sessionId,
+        key: "permissions",
+        value: { currentValue: "auto" },
+        seq: 0,
+      },
+    ],
+  );
+  assert.deepEqual(
+    frames.filter((frame) => frame.sessionId === sessionId && frame.key === "modelSelection"),
+    [
+      {
+        type: "projection",
+        sessionId,
+        key: "modelSelection",
+        value: {
+          lastUsed: null,
+          next: { provider: "fake", model: "orchestrator-neon" },
+        },
+        seq: 0,
+      },
+    ],
+  );
+});
+
+it("matches Role fastModel in catalog and does not send thinkingOptionId: null unless explicitly cleared", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-role-fast-thinking-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  const request = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "codexhost/roles/get" && params.slug === "fast-codex-role") {
+      return {
+        role: {
+          slug: "fast-codex-role",
+          name: "Fast Codex Role",
+          description: "Uses fast tier with unsupported thinking",
+          avatar: "builtin:reviewer-otter",
+          accentColor: "sage",
+          harnessId: "fake",
+          model: "gpt-5.4~fast",
+          thinkingOptionId: "xhigh",
+          instructions: "Be fast.",
+          updatedAt: "2026-12-08T00:00:00.000Z",
+        },
+      } as T;
+    }
+    if (method === "codexhost/roles/get" && params.slug === "codex-role") {
+      return {
+        role: {
+          slug: "codex-role",
+          name: "Codex Role",
+          description: "Has thinking option",
+          avatar: "builtin:reviewer-otter",
+          accentColor: "sage",
+          harnessId: "fake",
+          model: "gpt-5.4",
+          thinkingOptionId: "high",
+          instructions: "Think.",
+          updatedAt: "2026-12-08T00:00:00.000Z",
+        },
+      } as T;
+    }
+    if (method === "codexhost/harness/inspect") {
+      return {
+        status: "ready",
+        catalog: {
+          models: [
+            {
+              ref: { id: "gpt-5.4" },
+              label: "GPT-5.4",
+              fastModel: { id: "gpt-5.4", serviceTier: "priority" },
+              supportedThinkingOptionIds: ["low", "high"],
+            },
+          ],
+          defaultModel: { id: "gpt-5.4" },
+          thinkingOptions: [
+            { id: "low", label: "Low" },
+            { id: "high", label: "High" },
+          ],
+          defaultThinkingOptionId: "high",
+        },
+        capabilities: {
+          configuration: {
+            selectModel: true,
+            selectThinkingOption: true,
+            selectPermissionMode: false,
+            permissionModeScope: "live",
+          },
+          history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+        },
+      } as T;
+    }
+    return request<T>(method, params);
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  t.after(() => sessions.close());
+  const rpc = new RpcRegistry();
+  sessions.register(rpc, new Streams());
+
+  // 1. Role referencing fastModel matches candidate.fastModel and validates supported efforts.
+  const fastCreated = await rpc.dispatch("session/create", {
+    args: { request: { cwd: root, roleSlug: "fast-codex-role" } },
+  });
+  assert.ok(fastCreated.ok);
+  const fastId = (fastCreated.value as { sessionId: string }).sessionId;
+  const fastProj = await rpc.dispatch("session/projections", { args: { sessionId: fastId } });
+  assert.ok(fastProj.ok);
+  assert.deepEqual(
+    (
+      (fastProj.value as { values: Record<string, unknown> }).values.modelSelection as {
+        next: unknown;
+      }
+    ).next,
+    {
+      provider: "fake",
+      model: harnessModelRefKey({ id: "gpt-5.4", serviceTier: "priority" }),
+    },
+  );
+
+  // 2. Binding a Role onto a plain draft without reasoningEffort must NOT send thinkingOptionId: null.
+  const plainCreated = await rpc.dispatch("session/create", {
+    args: { request: { cwd: root } },
+  });
+  assert.ok(plainCreated.ok);
+  const plainId = (plainCreated.value as { sessionId: string }).sessionId;
+  const bound = await rpc.dispatch("session/selectModel", {
+    args: {
+      request: { sessionId: plainId, provider: "fake", model: "gpt-5.4", roleSlug: "codex-role" },
+    },
+  });
+  assert.ok(bound.ok);
+  const sent = await rpc.dispatch("session/prompt", {
+    args: { request: { sessionId: plainId, content: [{ type: "text", text: "Hello" }] } },
+  });
+  assert.ok(sent.ok, sent.ok ? undefined : sent.error.message);
+  const start = host.requests.find((entry) => entry.method === "thread/start");
+  assert.equal(start?.params.roleSlug, "codex-role");
+  assert.equal(Object.hasOwn(start?.params ?? {}, "thinkingOptionId"), false);
+});
+
+it("does not wipe confirmed ownerConfigurations when a subsequent snapshot carries an empty configuration", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-owner-config-empty-snapshot-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  host.add("codex-thread", root);
+  let snapshotConfiguration: Record<string, unknown> = {
+    effectiveModel: { id: "gpt-5.4" },
+    effectiveThinkingOptionId: "high",
+    effectivePermissionModeId: ":workspace",
+  };
+  const origSnapshot = host.realtime.snapshot.bind(host.realtime);
+  host.realtime.snapshot = async (threadId, options) => {
+    const snap = await origSnapshot(threadId, options);
+    return {
+      ...snap,
+      configuration: snapshotConfiguration,
+    };
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  t.after(() => sessions.close());
+  const rpc = new RpcRegistry();
+  sessions.register(rpc, new Streams());
+
+  const first = await rpc.dispatch("session/projections", {
+    args: { sessionId: "codex-thread" },
+  });
+  assert.ok(first.ok);
+  assert.deepEqual(
+    (
+      (first.value as { values: Record<string, unknown> }).values.modelSelection as {
+        next: unknown;
+      }
+    ).next,
+    { provider: "fake", model: "gpt-5.4", reasoningEffort: "high" },
+  );
+
+  // Subsequent empty snapshot (e.g., unloaded readOnly snapshot) must not wipe confirmed config.
+  snapshotConfiguration = {};
+  const second = await rpc.dispatch("session/projections", {
+    args: { sessionId: "codex-thread" },
+  });
+  assert.ok(second.ok);
+  assert.deepEqual(
+    (
+      (second.value as { values: Record<string, unknown> }).values.modelSelection as {
+        next: unknown;
+      }
+    ).next,
+    { provider: "fake", model: "gpt-5.4", reasoningEffort: "high" },
+  );
+});

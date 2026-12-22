@@ -1,3 +1,7 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexTurnProjector } from "@codexhost/protocol-core";
 
@@ -20,7 +24,7 @@ import {
 } from "../../src/modern/journal.js";
 import { DEEPSEEK_V4_PROFILE, type DeepSeekModernProfile } from "../../src/profiles/profile.js";
 import type { DeepSeekAssistantFrame } from "../../src/profiles/v4.js";
-import { parseModernModelCatalog } from "../../src/modern/catalog.js";
+import { ModernModelCatalogError, parseModernModelCatalog } from "../../src/modern/catalog.js";
 import type {
   ModernControlJsonValue,
   ModernProjectionRow,
@@ -175,6 +179,13 @@ class FakeControl implements ModernSessionControl {
     const row = { value, seq } as ModernProjectionRow;
     this.#rows[key] = row;
     for (const listener of this.#listeners.get(key) ?? []) listener(row);
+  }
+
+  remove(key: string): void {
+    delete this.#rows[key];
+    for (const listener of this.#listeners.get(key) ?? []) {
+      listener(undefined);
+    }
   }
 }
 
@@ -504,6 +515,7 @@ function setup(
   replacementFeeds: AsyncIterable<unknown>[] = [],
   profile: DeepSeekModernProfile = DEEPSEEK_V4_PROFILE,
   maxBufferedLiveBytes?: number,
+  refreshModelCatalog?: () => Promise<typeof MODEL_CATALOG>,
 ): {
   feed: EventFeed;
   remote: FakeRemote;
@@ -552,6 +564,7 @@ function setup(
     control,
     eventGateway: new ModernEventGateway(remote),
     modelCatalog: MODEL_CATALOG,
+    ...(refreshModelCatalog ? { refreshModelCatalog } : {}),
     permissionModes,
     sessionId: SESSION_ID,
     randomUUID: () => uuids[uuidIndex++] ?? `uuid-${uuidIndex}`,
@@ -1012,6 +1025,34 @@ describe("DeepSeek Harness automatic compaction", () => {
 });
 
 describe("DeepSeek Harness Modern Session", () => {
+  it.each(["live", "resume"])(
+    "publishes the native %s title without the provisional prompt",
+    async (mode) => {
+      const titles = [
+        event(0, "session/title", {
+          title: "# Files mentioned",
+          messageSeqs: [0],
+          source: { kind: "fallback" },
+        }),
+        event(1, "session/title", {
+          title: " Spring   flowers ",
+          messageSeqs: [0],
+          source: { kind: "provider", provider: "first-prompt-llm" },
+        }),
+      ];
+      const { session, feed } = setup([], mode === "resume" ? titles : []);
+      if (mode === "live") for (const entry of titles) feed.push(entry);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await session.close();
+      const published = [];
+      for await (const output of session.outputs) {
+        if (output.kind === "event" && output.event.type === "session.title.changed")
+          published.push(output.event.title);
+      }
+      expect(published).toEqual(["Spring flowers"]);
+    },
+  );
+
   it.each(["status", "providerRetryAfterMs"])(
     "does not reconnect when a finish chunk contains an invalid %s",
     async (field) => {
@@ -1367,6 +1408,225 @@ describe("DeepSeek Harness Modern Session", () => {
     await test.session.close();
   });
 
+  it("keeps a live Turn healthy through DSH 0.2.2-rc.2 named children and Team records", async () => {
+    const test = setup([() => accepted()], [], ["request-1"]);
+    const outputs = lifecycleOutputs(test.session);
+    const id = turnId("host-turn-1");
+    await test.session.execute({
+      type: "turn.start",
+      turnId: id,
+      input: [{ type: "text", text: "delegate" }],
+    });
+    test.feed.push(event(0, "team/mode", { enabled: true }));
+    test.feed.push(event(1, "turn/start", { turn: 1 }));
+    test.feed.push(event(2, "step/start", { turn: 1, step: 1 }));
+    test.feed.push(userMessage(3, "delegate", "request-1"));
+    expect(await nextEvent(outputs)).toEqual({ type: "turn.started", turnId: id });
+    test.feed.push(
+      event(4, "subagent/catalog", {
+        version: 3,
+        childId: "child",
+        childCreatedAt: 1,
+        mode: "continuable",
+        label: "review",
+        name: "reviewer",
+      }),
+    );
+    test.feed.push(
+      event(5, "team/task", {
+        version: 2,
+        teamId: SESSION_ID,
+        task: {
+          id: "task-1",
+          revision: 2,
+          subject: "review",
+          description: "review the change",
+          status: "in_progress",
+          ownerId: "child",
+          ownerName: "reviewer",
+          blockedBy: [],
+          writeScopes: [],
+        },
+      }),
+    );
+    test.feed.push(finalAssistantMessage(6, 1, "delegated", "think"));
+    test.feed.push(event(7, "step/end", { turn: 1, step: 1 }));
+    test.feed.push(event(8, "turn/end", { turn: 1, reason: { kind: "completed" } }));
+
+    const emitted = await eventsThrough(outputs, "turn.completed");
+    expect(emitted.some((item) => item.type === "session.faulted")).toBe(false);
+    expect(emitted.at(-1)).toMatchObject({
+      type: "turn.completed",
+      turnId: id,
+      outcome: { status: "succeeded", checkpoint: { checkpointId: "v4-turn-end:8" } },
+    });
+    await test.session.close();
+  });
+
+  it("streams relative local media as absolute paths, live and in history", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "codexhost-dsh-media-"));
+    const shots = path.join(workspace, "shots");
+    try {
+      await mkdir(shots);
+      await writeFile(path.join(shots, "a.png"), "png");
+      await writeFile(path.join(shots, "b.png"), "png");
+      const feed = new EventFeed();
+      const remote = new FakeRemote([() => accepted()]);
+      const session = new ModernHarnessSession({
+        remote,
+        journal: {
+          header: { version: 4, id: SESSION_ID, createdAt: 1, isSeeded: false, cwd: workspace },
+          cursor: -1,
+          projections: { asOfSeq: -1, values: {} },
+          events: [],
+          live: feed,
+          close: () => {
+            feed.finish();
+            return Promise.resolve();
+          },
+        },
+        control: new FakeControl(),
+        eventGateway: new ModernEventGateway(remote),
+        modelCatalog: MODEL_CATALOG,
+        permissionModes: null,
+        sessionId: SESSION_ID,
+        randomUUID: () => "request-1",
+        now: () => 10,
+      });
+      const outputs = lifecycleOutputs(session);
+      const id = turnId("host-turn-1");
+      await session.execute({
+        type: "turn.start",
+        turnId: id,
+        input: [{ type: "text", text: "show" }],
+      });
+      feed.push(event(0, "turn/start", { turn: 1 }));
+      feed.push(event(1, "step/start", { turn: 1, step: 1 }));
+      feed.push(userMessage(2, "show", "request-1"));
+      expect(await nextEvent(outputs)).toEqual({ type: "turn.started", turnId: id });
+      // Relative paths resolve against the agent's current directory, then the Session's.
+      feed.push(event(3, "working-directory/change", { cwd: shots }));
+      const stream = new LiveAttempts(feed);
+      stream.start("attempt-1", 3);
+      stream.chunk({ type: "text-delta", index: 0, text: "![a](shots/" });
+      stream.chunk({ type: "text-delta", index: 0, text: "a.png) and ![b](b.p" });
+      stream.chunk({ type: "text-delta", index: 0, text: "ng)" });
+      feed.push(finalAssistantMessage(4, 1, "![a](shots/a.png) and ![b](b.png)", "think"));
+      stream.commit(4);
+      feed.push(event(5, "step/end", { turn: 1, step: 1 }));
+      feed.push(event(6, "turn/end", { turn: 1, reason: { kind: "completed" } }));
+      const emitted = await eventsThrough(outputs, "turn.completed");
+
+      const a = path.join(shots, "a.png").replaceAll("\\", "/");
+      const b = path.join(shots, "b.png").replaceAll("\\", "/");
+      const agent = emitted.find(
+        (entry) => entry.type === "item.started" && entry.item.type === "agentMessage",
+      );
+      const agentId = agent?.type === "item.started" ? agent.item.itemId : undefined;
+      expect(
+        emitted.flatMap((entry) =>
+          entry.type === "item.updated" &&
+          entry.itemId === agentId &&
+          entry.update.type === "text.append"
+            ? [entry.update.text]
+            : [],
+        ),
+      ).toEqual(["![a](", `${a}) and ![b](`, `${b})`]);
+      const text = `![a](${a}) and ![b](${b})`;
+      expect(emitted).toContainEqual(
+        expect.objectContaining({
+          type: "item.completed",
+          snapshot: {
+            item: expect.objectContaining({ itemId: agentId, text }),
+            outcome: { status: "succeeded" },
+          },
+        }),
+      );
+      // The Host accepts a completion only when it matches the appended text.
+      const ui = new CodexTurnProjector({
+        threadId: "dsh-media",
+        turnId: id,
+        cwd: workspace,
+        startedAtMs: 1_000,
+      });
+      ui.project({ type: "turn.started", turnId: id });
+      for (const entry of emitted) {
+        if (
+          entry.type === "item.started" ||
+          entry.type === "item.updated" ||
+          entry.type === "item.completed"
+        ) {
+          ui.project(entry);
+        }
+      }
+
+      const snapshot = await session.readSnapshot();
+      expect(snapshot.ok && snapshot.value.turns[0]?.items.map(({ item }) => item)).toContainEqual(
+        expect.objectContaining({ type: "agentMessage", text }),
+      );
+      await session.close();
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves resumed media against the directory of its message, not a later one", async () => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "codexhost-dsh-media-"));
+    const shots = path.join(workspace, "shots");
+    const later = path.join(workspace, "later");
+    try {
+      await mkdir(shots);
+      await mkdir(later);
+      await writeFile(path.join(shots, "a.png"), "png");
+      const feed = new EventFeed();
+      const session = new ModernHarnessSession({
+        remote: new FakeRemote([]),
+        journal: {
+          header: { version: 4, id: SESSION_ID, createdAt: 1, isSeeded: false, cwd: workspace },
+          cursor: 6,
+          projections: { asOfSeq: -1, values: {} },
+          // The incomplete Turn changes directory after the message naming the media.
+          events: [
+            event(0, "turn/start", { turn: 1 }),
+            event(1, "step/start", { turn: 1, step: 1 }),
+            userMessage(2, "show", "old-request"),
+            event(3, "working-directory/change", { cwd: shots }),
+            finalAssistantMessage(4, 1, "![a](a.png)", "think"),
+            event(5, "step/end", { turn: 1, step: 1 }),
+            event(6, "working-directory/change", { cwd: later }),
+          ],
+          live: feed,
+          close: () => {
+            feed.finish();
+            return Promise.resolve();
+          },
+        },
+        control: new FakeControl(),
+        eventGateway: new ModernEventGateway(new FakeRemote([])),
+        modelCatalog: MODEL_CATALOG,
+        permissionModes: null,
+        sessionId: SESSION_ID,
+        randomUUID: () => "autonomous-resume",
+        now: () => 10,
+      });
+      const outputs = lifecycleOutputs(session);
+      const a = path.join(shots, "a.png").replaceAll("\\", "/");
+      let agentText: string | undefined;
+      while (agentText === undefined) {
+        const entry = await nextEvent(outputs);
+        if (entry.type === "item.completed" && entry.snapshot.item.type === "agentMessage") {
+          agentText = entry.snapshot.item.text;
+        }
+      }
+      expect(agentText).toBe(`![a](${a})`);
+      feed.push(event(7, "turn/end", { turn: 1, reason: { kind: "completed" } }));
+      await eventsThrough(outputs, "turn.completed");
+      await session.close();
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a live Turn healthy through the DSH 0.2.1-rc.2 search request with disabled thinking", async () => {
     const test = setup([() => accepted()], [], ["request-1"]);
     const outputs = lifecycleOutputs(test.session);
@@ -1699,11 +1959,9 @@ describe("DeepSeek Harness Modern Session", () => {
         ? ui.project(entry).messages
         : [],
     );
-    expect(wire).toContainEqual(
-      expect.objectContaining({
-        method: "item/reasoning/summaryTextDelta",
-        params: expect.objectContaining({ delta: "Think" }),
-      }),
+    // The summary preview holds "Think" until its title is decided; the transcript twin streams it.
+    expect(wire).not.toContainEqual(
+      expect.objectContaining({ method: "item/reasoning/summaryTextDelta" }),
     );
     expect(wire).toContainEqual(
       expect.objectContaining({
@@ -2177,6 +2435,131 @@ describe("DeepSeek Harness Modern Session", () => {
     await test.session.close();
   });
 
+  it("initializes native totals and pressure from a coordinated journal seed", async () => {
+    const control = new FakeControl();
+    const remote = new FakeRemote([]);
+    const feed = new EventFeed();
+    const message = finalAssistantMessage(3, 1, "done", "think");
+    const history = [
+      event(0, "turn/start", { turn: 1 }),
+      event(1, "step/start", { turn: 1, step: 1 }),
+      userMessage(2, "hello"),
+      {
+        ...message,
+        data: {
+          ...(message.data as Record<string, ModernJournalJson>),
+          usage: { inputTokens: 11, outputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 2 },
+        },
+      },
+      event(4, "step/end", { turn: 1, step: 1 }),
+      event(5, "turn/end", { turn: 1, reason: { kind: "completed" } }),
+    ];
+    const projections = {
+      asOfSeq: 5,
+      values: {
+        tokenUsage: {
+          uncachedInputTokens: 30,
+          outputTokens: 20,
+          cacheReadTokens: 9,
+          cacheWriteTokens: 6,
+        },
+        contextPressure: { projectedTokens: 25, contextWindow: 200 },
+      },
+    };
+    control.seed(SESSION_ID, projections);
+    control.update(
+      "tokenUsage",
+      {
+        uncachedInputTokens: 40,
+        outputTokens: 21,
+        cacheReadTokens: 12,
+        cacheWriteTokens: 8,
+      },
+      6,
+    );
+    control.seed(SESSION_ID, projections);
+    const session = new ModernHarnessSession({
+      remote,
+      control,
+      eventGateway: new ModernEventGateway(remote),
+      modelCatalog: MODEL_CATALOG,
+      permissionModes: null,
+      sessionId: SESSION_ID,
+      journal: {
+        header: { version: 4, id: SESSION_ID, createdAt: 1, isSeeded: false, delegationDepth: 0 },
+        events: history,
+        cursor: 5,
+        projections,
+        live: feed,
+        close: async () => {
+          feed.finish();
+        },
+      },
+    });
+    expect(session.initialUsage).toEqual({
+      inputTokens: 40,
+      outputTokens: 21,
+      cachedInputTokens: 12,
+      cacheWriteInputTokens: 8,
+      contextUsedTokens: 25,
+      contextWindowTokens: 200,
+      cacheHitRatePercent: 18.75,
+    });
+    await session.close();
+  });
+
+  it("publishes native cumulative replacements independently of journal arrival", async () => {
+    const test = setup([]);
+    const outputs = lifecycleOutputs(test.session);
+    expect(test.session.initialUsage).toEqual({ tokenUsageUnknown: true });
+    test.control.update(
+      "tokenUsage",
+      {
+        uncachedInputTokens: 12,
+        outputTokens: 7,
+        cacheReadTokens: 3,
+        cacheWriteTokens: 2,
+      },
+      10,
+    );
+    expect(await nextEvent(outputs)).toMatchObject({
+      type: "session.usage.changed",
+      usage: { inputTokens: 12, outputTokens: 7, cachedInputTokens: 3, cacheWriteInputTokens: 2 },
+    });
+    test.control.update("tokenUsage", { uncachedInputTokens: "invalid" }, 11);
+    test.control.update("contextPressure", { projectedTokens: 0, contextWindow: 200 }, 11);
+    expect(await nextEvent(outputs)).toMatchObject({
+      type: "session.usage.changed",
+      usage: { inputTokens: 12, contextUsedTokens: 0, contextWindowTokens: 200 },
+    });
+    test.control.update(
+      "tokenUsage",
+      {
+        uncachedInputTokens: 4,
+        outputTokens: 2,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      12,
+    );
+    expect(await nextEvent(outputs)).toMatchObject({
+      type: "session.usage.changed",
+      usage: { inputTokens: 4, outputTokens: 2, cachedInputTokens: 0 },
+    });
+    test.control.update("contextPressure", {}, 13);
+    const cleared = await nextEvent(outputs);
+    expect(cleared).toMatchObject({ type: "session.usage.changed", usage: { inputTokens: 4 } });
+    if (cleared.type === "session.usage.changed") {
+      expect(cleared.usage).not.toHaveProperty("contextUsedTokens");
+    }
+    test.control.remove("tokenUsage");
+    expect(await nextEvent(outputs)).toEqual({
+      type: "session.usage.changed",
+      usage: { tokenUsageUnknown: true },
+    });
+    await test.session.close();
+  });
+
   it("keeps a live Turn healthy when chunk and message Usage telemetry are malformed", async () => {
     const test = setup([() => accepted()], [], ["request-1"]);
     const outputs = lifecycleOutputs(test.session);
@@ -2191,7 +2574,17 @@ describe("DeepSeek Harness Modern Session", () => {
     test.feed.push(userMessage(2, "usage", "request-1"));
     expect(await nextEvent(outputs)).toEqual({ type: "turn.started", turnId: id });
 
-    // Failed attempts settle their streamed Usage durably; only valid Usage counts.
+    // Native totals are independent of malformed journal telemetry.
+    test.control.update(
+      "tokenUsage",
+      {
+        uncachedInputTokens: 4,
+        outputTokens: 2,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      3,
+    );
     const attempt = (seq: number, usage: Record<string, ModernJournalJson>) =>
       event(seq, "assistant/attempt", {
         turn: 1,
@@ -2214,11 +2607,12 @@ describe("DeepSeek Harness Modern Session", () => {
     const emitted = await eventsThrough(outputs, "turn.completed");
     expect(emitted.some(({ type }) => type === "session.faulted")).toBe(false);
     const usageEvents = emitted.filter(({ type }) => type === "session.usage.changed");
-    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents).toHaveLength(2);
     expect(usageEvents[0]).toMatchObject({
       type: "session.usage.changed",
       usage: { inputTokens: 4, outputTokens: 2 },
     });
+    expect(usageEvents.at(-1)).toMatchObject({ usage: { cacheHitRatePercent: 0 } });
     expect(emitted.at(-1)).toMatchObject({
       type: "turn.completed",
       outcome: { status: "succeeded" },
@@ -3244,6 +3638,149 @@ describe("DeepSeek Harness Modern Session", () => {
     await expect(outputs.next()).resolves.toEqual({ done: true, value: undefined });
   });
 
+  it("refreshes the Modern model catalog once when selecting a newly added Model and fails cleanly on invalid Models", async () => {
+    const updatedCatalog = parseModernModelCatalog({
+      default: { provider: "deepseek", model: "deepseek-v4" },
+      routableProviders: ["deepseek"],
+      groups: [
+        {
+          id: "deepseek",
+          name: "DeepSeek",
+          models: [
+            {
+              id: "deepseek-v4",
+              name: "DeepSeek V4",
+              reasoning: {
+                efforts: [
+                  { id: "off", name: "Off" },
+                  { id: "high", name: "High" },
+                ],
+                defaultEffort: "high",
+              },
+            },
+            {
+              id: "deepseek-v5",
+              name: "DeepSeek V5",
+              reasoning: {
+                efforts: [
+                  { id: "off", name: "Off" },
+                  { id: "medium", name: "Medium" },
+                ],
+                defaultEffort: "medium",
+              },
+            },
+          ],
+        },
+      ],
+      failures: [],
+    });
+    const refreshModelCatalog = vi.fn(async () => updatedCatalog);
+    const addedRef = updatedCatalog.catalog.models.find(
+      ({ ref }) => ref.id === "deepseek/deepseek-v5",
+    )?.ref;
+    if (!addedRef) throw new Error("Missing synthetic added Model");
+
+    const selected = {
+      provider: "deepseek",
+      model: "deepseek-v5",
+      reasoningEffort: "medium",
+    };
+    const test = setup(
+      [
+        (endpoint, args) => {
+          expect(endpoint).toBe("session/selectModel");
+          expect(args).toMatchObject({
+            request: {
+              sessionId: SESSION_ID,
+              provider: "deepseek",
+              model: "deepseek-v5",
+              reasoningEffort: "medium",
+            },
+          });
+          test.control.update(
+            "modelSelection",
+            { lastUsed: null, next: selected } as ModernControlJsonValue,
+            1,
+          );
+          return { ok: true, value: { selected } };
+        },
+      ],
+      [],
+      ["autonomous-1"],
+      5_000,
+      null,
+      undefined,
+      MODERN_ACCEPTED_CORRELATION_TIMEOUT_MS,
+      [],
+      DEEPSEEK_V4_PROFILE,
+      undefined,
+      refreshModelCatalog,
+    );
+    const outputs = lifecycleOutputs(test.session);
+
+    await expect(test.session.execute({ type: "model.select", model: addedRef })).resolves.toEqual({
+      ok: true,
+      value: { completed: true },
+    });
+    expect(refreshModelCatalog).toHaveBeenCalledTimes(1);
+    expect(await nextEvent(outputs)).toMatchObject({
+      type: "session.state.changed",
+      state: {
+        effectiveModel: addedRef,
+        effectiveThinkingOptionId: "medium",
+        availableThinkingOptions: [
+          { id: "off", label: "Off" },
+          { id: "medium", label: "Medium" },
+        ],
+      },
+    });
+
+    // A refreshed catalog that omits the current provider must NOT be committed if selection fails,
+    // and a read-only refresh error must NOT fault the Session.
+    const providerBOnlyCatalog = parseModernModelCatalog({
+      default: { provider: "other", model: "other-v1" },
+      routableProviders: ["other"],
+      groups: [
+        {
+          id: "other",
+          name: "Other",
+          models: [{ id: "other-v1", name: "Other V1" }],
+        },
+      ],
+      failures: [],
+    });
+    refreshModelCatalog.mockResolvedValueOnce(providerBOnlyCatalog);
+    await expect(
+      test.session.execute({
+        type: "model.select",
+        model: { id: "deepseek/nonexistent-model" } as never,
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: "invalidRequest" },
+    });
+    expect(refreshModelCatalog).toHaveBeenCalledTimes(2);
+    await expect(test.session.readSnapshot()).resolves.toMatchObject({ ok: true });
+
+    refreshModelCatalog.mockRejectedValueOnce(
+      new ModernModelCatalogError("remoteError", "gateway/internal", "gateway/internal"),
+    );
+    await expect(
+      test.session.execute({
+        type: "model.select",
+        model: { id: "deepseek/still-missing" } as never,
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: "nativeFailure", retryable: true },
+    });
+    expect(refreshModelCatalog).toHaveBeenCalledTimes(3);
+    // Session was NOT faulted by the read-only catalog query failure.
+    await expect(test.session.readSnapshot()).resolves.toMatchObject({ ok: true });
+    await test.session.close();
+    await expect(outputs.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
   it.each([
     ["Thinking", { type: "thinking.select", thinkingOptionId: "high" }, null],
     ["Permission", { type: "permissionMode.select", permissionModeId: "ask" }, PERMISSION_CATALOG],
@@ -3704,7 +4241,14 @@ describe("DeepSeek Harness Modern Session", () => {
       turnId: hostTurnId,
       input: [{ type: "text", text: "go" }],
     });
-    test.session.onDelivery(approvalDelivery("event-allow", allow));
+    test.session.onDelivery(
+      approvalDelivery("event-allow", allow, {
+        toolName: "write",
+        callId: "call-1",
+        reason: "escalate sandbox",
+        displayReason: { en: "Allow write?", zh: "允许写入？" },
+      }),
+    );
     test.feed.push(event(0, "turn/start", { turn: 1 }));
     test.feed.push(event(1, "step/start", { turn: 1, step: 1 }));
     test.feed.push(userMessage(2, "go", "request-early"));
@@ -3808,6 +4352,13 @@ describe("DeepSeek Harness Modern Session", () => {
               options: [{ label: "Apply" }, { label: "Revise" }],
               intent: { kind: "plan-review", approve: "Apply" },
             },
+            {
+              id: "consent",
+              question: "Allow Calculator?",
+              detail: "Calculator: view and control",
+              options: [{ label: "Allow" }, { label: "Deny" }],
+              intent: { kind: "approval", approve: "Allow", reject: "Deny" },
+            },
           ],
         },
         respond,
@@ -3881,6 +4432,18 @@ describe("DeepSeek Harness Modern Session", () => {
           allowOther: false,
           optional: false,
         },
+        {
+          id: "consent",
+          type: "choice",
+          prompt: "Allow Calculator?\n\nCalculator: view and control",
+          options: [
+            { value: "Allow", label: "Allow" },
+            { value: "Deny", label: "Deny" },
+          ],
+          multiple: false,
+          allowOther: false,
+          optional: false,
+        },
       ],
     });
     await expect(
@@ -3895,6 +4458,7 @@ describe("DeepSeek Harness Modern Session", () => {
             multi: ["Tests", "Docs"],
             custom: ["Elsewhere"],
             plan: ["Apply"],
+            consent: ["Deny"],
           },
         },
       }),
@@ -3906,6 +4470,7 @@ describe("DeepSeek Harness Modern Session", () => {
         { id: "multi", selected: ["Tests", "Docs"] },
         { id: "custom", selected: [], custom: "Elsewhere" },
         { id: "plan", selected: ["Apply"] },
+        { id: "consent", selected: ["Deny"] },
       ],
     });
     expect(await nextEvent(outputs)).toMatchObject({

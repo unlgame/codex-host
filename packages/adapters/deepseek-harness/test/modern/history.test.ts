@@ -1,7 +1,13 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
+import { LocalMediaMarkdownStream } from "@codexhost/harness-adapter/local-media-markdown";
 import {
   matchesModernForkHistory,
+  modernMediaRoots,
   ModernEventValidator,
   ModernHistoryError,
   resolveModernForkBoundary,
@@ -230,20 +236,84 @@ describe("DeepSeek Harness Modern history projection", () => {
       nativeRef: { nativeSessionId: SESSION_ID },
       effectiveThinkingOptionId: "high",
     });
-    expect(projection.contextWindowTokens).toBe(128_000);
-    expect(projection.usage).toMatchObject({
-      inputTokens: 5,
-      cachedInputTokens: 2,
-      outputTokens: 3,
-      reasoningOutputTokens: 1,
-      contextUsedTokens: 7,
-      contextWindowTokens: 128_000,
-    });
     expect(projection.incompleteTurn).toBeUndefined();
     expect(projection.lastSeq).toBe(10);
   });
 
-  it("keeps surface replacement copies out of the human transcript and Usage", () => {
+  it.each([
+    ["working-directory/change", "shots"],
+    ["workspace-root/change", undefined],
+  ])("makes local media in agent text absolute, following %s", async (change, relative) => {
+    const workspace = await mkdtemp(path.join(os.tmpdir(), "codexhost-dsh-history-media-"));
+    const shots = path.join(workspace, "shots");
+    try {
+      await mkdir(shots);
+      await writeFile(path.join(shots, "a.png"), "png");
+      await writeFile(path.join(shots, "b.png"), "png");
+      const events = [
+        event(0, "turn/start", { turn: 1 }),
+        event(1, "step/start", { turn: 1, step: 1 }),
+        userMessage(2, ["show"]),
+        assistantMessage(3, 1, 1, "![a](shots/a.png) `shots/b.png` ![b](b.png)", "think"),
+        event(4, "step/end", { turn: 1, step: 1 }),
+        event(5, "turn/end", { turn: 1, reason: { kind: "completed" } }),
+        event(6, change, { cwd: relative ?? shots }),
+        event(7, "turn/start", { turn: 2 }),
+        event(8, "step/start", { turn: 2, step: 1 }),
+        userMessage(9, ["again"], "request-2"),
+        assistantMessage(10, 2, 1, "![b](b.png) ![a](shots/a.png)", "think"),
+        event(11, "step/end", { turn: 2, step: 1 }),
+        event(12, "turn/end", { turn: 2, reason: { kind: "completed" } }),
+      ];
+      const agentTexts = (cwd?: string) =>
+        projectModernHistory({
+          sessionId: SESSION_ID,
+          events,
+          ...(cwd === undefined ? {} : { cwd }),
+        }).snapshot.turns.flatMap(({ items }) =>
+          items.flatMap(({ item }) => (item.type === "agentMessage" ? [item.text] : [])),
+        );
+      const a = path.join(shots, "a.png").replaceAll("\\", "/");
+      const b = path.join(shots, "b.png").replaceAll("\\", "/");
+
+      expect(agentTexts(workspace)).toEqual([
+        `![a](${a}) ![b.png](${b}) ![b](b.png)`,
+        `![b](${b}) ![a](${a})`,
+      ]);
+      expect(agentTexts()).toEqual([
+        "![a](shots/a.png) `shots/b.png` ![b](b.png)",
+        "![b](b.png) ![a](shots/a.png)",
+      ]);
+
+      // A journal without a header cwd still reloads with the images live output showed.
+      const absolute = path.join(shots, "a.png");
+      const live = new LocalMediaMarkdownStream(modernMediaRoots(undefined, undefined));
+      const liveText = live.append(`see \`${absolute}\``) + live.flush();
+      const reloaded = (media?: boolean) =>
+        projectModernHistory({
+          sessionId: SESSION_ID,
+          events: [
+            event(0, "turn/start", { turn: 1 }),
+            event(1, "step/start", { turn: 1, step: 1 }),
+            userMessage(2, ["show"]),
+            assistantMessage(3, 1, 1, `see \`${absolute}\``, "think"),
+            event(4, "step/end", { turn: 1, step: 1 }),
+            event(5, "turn/end", { turn: 1, reason: { kind: "completed" } }),
+          ],
+          ...(media === undefined ? {} : { media }),
+        }).snapshot.turns.flatMap(({ items }) =>
+          items.flatMap(({ item }) => (item.type === "agentMessage" ? [item.text] : [])),
+        );
+      expect(liveText).toBe(`see ![a.png](${a})`);
+      expect(reloaded(true)).toEqual([liveText]);
+      // Usage projections do not ask for media and keep the native text.
+      expect(reloaded()).toEqual([`see \`${absolute}\``]);
+    } finally {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps surface replacement copies out of the human transcript", () => {
     const replacementUser = {
       ...userMessage(3, ["model-only replacement"]),
       surfaceOp: { op: "replace" as const, startSeq: 2, endSeq: 2 },
@@ -269,7 +339,6 @@ describe("DeepSeek Harness Modern history projection", () => {
         { item: { type: "agentMessage", text: "visible answer" } },
       ],
     });
-    expect(projection.usage).toMatchObject({ inputTokens: 5, outputTokens: 3 });
   });
 
   it("keeps a late timed-question reply out of the human transcript", () => {
@@ -318,6 +387,53 @@ describe("DeepSeek Harness Modern history projection", () => {
       "agentMessage",
     ]);
     expect(JSON.stringify(projection.snapshot)).not.toContain("answer_to_pending_question");
+  });
+
+  it("accepts the DSH 0.2.2 message sources without widening the human transcript", () => {
+    const sourced = (seq: number, text: string, source: Record<string, unknown>) =>
+      event(
+        seq,
+        "user/message",
+        { id: `user-${seq}`, role: "user", content: [{ type: "text", text }], source },
+        true,
+      );
+    const projection = projectModernHistory({
+      sessionId: SESSION_ID,
+      events: [
+        event(0, "turn/start", { turn: 1 }),
+        event(1, "step/start", { turn: 1, step: 1 }),
+        // A LiveShare reader's prompt keeps kind `user`; the principal is attribution only.
+        sourced(2, "reader prompt", {
+          kind: "user",
+          rpcId: "request-1",
+          principal: {
+            kind: "share-viewer",
+            shareId: "share-1",
+            actor: { providerId: "github", tenantId: "t", subjectId: "s", displayName: "Reader" },
+          },
+        }),
+        sourced(3, "SKILL CATALOG", {
+          kind: "skill-catalog",
+          form: "catalog",
+          incomplete: true,
+          entries: [{ name: "readable", description: "found" }],
+        }),
+        sourced(4, "ACTION CARD STATUS", {
+          kind: "action-cards",
+          through: 3,
+          form: "notice",
+          summary: "Action card status updated",
+        }),
+        assistantMessage(5, 1, 1, "answer", "thought"),
+        event(6, "step/end", { turn: 1, step: 1 }),
+        event(7, "turn/end", { turn: 1, reason: { kind: "completed" } }),
+      ],
+    });
+
+    expect(projection.snapshot.turns.map(({ input }) => input)).toEqual([
+      [{ type: "text", text: "reader prompt" }],
+    ]);
+    expect(JSON.stringify(projection.snapshot)).not.toMatch(/SKILL CATALOG|ACTION CARD STATUS/u);
   });
 
   it.each([
@@ -587,6 +703,27 @@ describe("DeepSeek Harness Modern history projection", () => {
     ).not.toThrow();
   });
 
+  it("accepts approval/asked events that include DSH displayReason (#650)", () => {
+    expect(() =>
+      projectModernHistory({
+        sessionId: SESSION_ID,
+        events: [
+          event(0, "approval/asked", {
+            id: "approval-1",
+            toolName: "bash",
+            callId: "call-esc",
+            reason: "escalate sandbox to danger-full-access",
+            displayReason: {
+              en: "Allow this operation with danger-full-access permissions",
+              zh: "允许本次操作使用 danger-full-access 权限",
+            },
+          }),
+          event(1, "approval/decided", { id: "approval-1", outcome: "allowed-once" }),
+        ],
+      }),
+    ).not.toThrow();
+  });
+
   it("validates paired command lifecycle and earlier non-command source references", () => {
     expect(() =>
       projectModernHistory({
@@ -771,6 +908,104 @@ describe("DeepSeek Harness Modern history projection", () => {
     ).toThrowError(ModernHistoryError);
   });
 
+  it("accepts the recorded DSH image-offload failure in an assistant attempt", () => {
+    const recorded = {
+      type: "assistant/attempt",
+      seq: 5072,
+      time: 1796883857351,
+      data: {
+        turn: 25,
+        step: 4,
+        stream: [
+          {
+            type: "chunk",
+            time: 1796883857351,
+            chunk: {
+              type: "finish",
+              reason: {
+                kind: "error",
+                failure: {
+                  message:
+                    "pi-ai request images exceed the route image budget; 10 more oldest occurrence(s) must be offloaded.",
+                  code: "IMAGE_OFFLOAD_REQUIRED",
+                  offloadImages: 10,
+                },
+              },
+            },
+          },
+        ],
+      },
+    };
+    const validator = new ModernEventValidator();
+    validator.accept(event(0, "turn/start", { turn: 1 }));
+    validator.accept(event(1, "step/start", { turn: 1, step: 1 }));
+
+    // Rebase only the journal position to fit the minimal history prefix.
+    expect(() =>
+      validator.accept({
+        ...recorded,
+        seq: 2,
+        data: { ...recorded.data, turn: 1, step: 1 },
+      }),
+    ).not.toThrow();
+  });
+
+  it.each([0, 10, Number.MAX_SAFE_INTEGER])(
+    "accepts a Turn error with offloadImages=%s",
+    (offloadImages) => {
+      const events = [
+        event(0, "turn/start", { turn: 1 }),
+        event(1, "turn/end", {
+          turn: 1,
+          reason: {
+            kind: "error",
+            error: {
+              message: "image budget exceeded",
+              code: "IMAGE_OFFLOAD_REQUIRED",
+              offloadImages,
+            },
+          },
+        }),
+      ];
+      const projection = projectModernHistory({ sessionId: SESSION_ID, events });
+      expect(projection.snapshot.turns[0]?.outcome).toMatchObject({ status: "failed" });
+    },
+  );
+
+  it.each(["assistant/attempt", "turn/end"])("rejects malformed offloadImages in %s", (type) => {
+    for (const offloadImages of [-1, "10", 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const failure = {
+        message: "image budget exceeded",
+        code: "IMAGE_OFFLOAD_REQUIRED",
+        offloadImages,
+      };
+      const events =
+        type === "assistant/attempt"
+          ? [
+              event(0, "turn/start", { turn: 1 }),
+              event(1, "step/start", { turn: 1, step: 1 }),
+              event(2, type, {
+                turn: 1,
+                step: 1,
+                stream: [
+                  {
+                    type: "chunk",
+                    time: 1796883857351,
+                    chunk: { type: "finish", reason: { kind: "error", failure } },
+                  },
+                ],
+              }),
+            ]
+          : [
+              event(0, "turn/start", { turn: 1 }),
+              event(1, type, { turn: 1, reason: { kind: "error", error: failure } }),
+            ];
+      expect(() => projectModernHistory({ sessionId: SESSION_ID, events })).toThrow(
+        /offloadImages must be a safe integer greater than or equal to 0/u,
+      );
+    }
+  });
+
   it("redacts credential-shaped native Turn failures", () => {
     const secret = "TURN_SECRET_CANARY";
     const events = [
@@ -810,7 +1045,6 @@ describe("DeepSeek Harness Modern history projection", () => {
     ];
 
     const projection = projectModernHistory({ sessionId: SESSION_ID, events });
-    expect(projection.usage).toMatchObject({ inputTokens: 4, outputTokens: 2 });
     expect(projection.snapshot.turns[0]?.outcome).toEqual({ status: "succeeded" });
   });
 });

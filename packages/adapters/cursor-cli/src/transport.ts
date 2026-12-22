@@ -1,17 +1,17 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { Readable, Writable } from "node:stream";
-import {
-  ClientSideConnection,
-  ndJsonStream,
-  type NewSessionResponse,
-  type LoadSessionResponse,
-  type SessionNotification,
-  type RequestPermissionRequest,
-  type RequestPermissionResponse,
-  type AvailableCommand,
-  type SessionConfigOption,
+import { AcpProcess, AcpSessionRouter } from "@codexhost/adapter-acp";
+import { RequestError } from "@agentclientprotocol/sdk";
+import type {
+  NewSessionResponse,
+  LoadSessionResponse,
+  SessionNotification,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+  AvailableCommand,
+  SessionConfigOption,
 } from "@agentclientprotocol/sdk";
 import { cursorInvocation } from "./command.js";
+import { cursorNativeLogin } from "./login-status.js";
+import { cursorCliApprovalModeIsUnrestricted } from "./native-history.js";
 import { parseCursorNativeModels } from "./models.js";
 import type { HarnessExecutionPolicy } from "@codexhost/harness-adapter";
 
@@ -20,7 +20,7 @@ export interface CursorTransportOptions {
   environment: NodeJS.ProcessEnv;
   command?: string;
   timeoutMs?: number;
-  /** Native `--force` is requested only for delegated unattended full access. */
+  /** Native `--force` is requested for delegated unattended full access, and for interactive sessions when the user's Cursor CLI config already asks for Run Everything. */
   executionPolicy?: HarnessExecutionPolicy;
   /** History replay needs session/load, not the account model catalog. */
   loadModelCatalog?: boolean;
@@ -40,110 +40,86 @@ export interface CursorCallbacks {
   notification?(method: string, params: Record<string, unknown>): void;
 }
 export class CursorTransport {
-  sessionId = "";
-  replay: SessionNotification[] = [];
   availableCommands: AvailableCommand[] = [];
-  #child: ChildProcessWithoutNullStreams | undefined;
-  #connection: ClientSideConnection | undefined;
+  readonly #router = new AcpSessionRouter();
+  #process: AcpProcess | undefined;
   #callbacks: CursorCallbacks | undefined;
   #closed = false;
-  #closing: Promise<void> | undefined;
   #opened = false;
   #preparation: Promise<void> | undefined;
   #canLoad = false;
-  #fault: Error | undefined;
-  #rejectFault!: (error: Error) => void;
-  readonly #failed = new Promise<never>((_, reject) => {
-    this.#rejectFault = reject;
-  });
+  #canLogin = false;
 
   constructor(
     readonly options: CursorTransportOptions,
     readonly cachedModels?: CursorNativeModel[],
-  ) {
-    void this.#failed.catch(() => undefined);
+  ) {}
+
+  get sessionId(): string {
+    return this.#router.sessionId ?? "";
   }
 
-  async #bounded<T>(work: Promise<T>, timeout = this.options.timeoutMs ?? 30_000): Promise<T> {
-    if (this.#fault) throw this.#fault;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        work,
-        this.#failed,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new Error("Cursor ACP request timed out"));
-            void this.close();
-          }, timeout);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+  set sessionId(value: string) {
+    this.#router.sessionId = value || undefined;
   }
 
-  /** Start/authenticate the owned process without touching any native session. */
+  get replay(): readonly SessionNotification[] {
+    return this.#router.replay;
+  }
+
+  /** Start the owned process with existing native authentication, without touching any session. */
   prepare(): Promise<void> {
     if (this.#closed) return Promise.reject(new Error("Cursor session closed"));
     return (this.#preparation ??= this.#prepare());
   }
 
   async #prepare(): Promise<void> {
-    // Program options must precede the `acp` subcommand; --force also trusts the workspace.
+    // Program options must precede the `acp` subcommand. ACP cannot answer Cursor's
+    // workspace-trust prompt, so ordinary launches pass --trust. Unattended full access
+    // requests Run Everything with --force, which also satisfies that trust check.
+    // Interactive sessions request --force only when the user's own CLI config already set
+    // approvalMode to unrestricted; that does not change Host executionPolicy or the
+    // unattended cancel-and-fail approval path.
+    const useForce =
+      this.options.executionPolicy === "unattended-full-access" ||
+      cursorCliApprovalModeIsUnrestricted(this.options.environment, this.options.cwd);
     const invocation = cursorInvocation(
       this.options.environment,
       this.options.command,
-      this.options.executionPolicy === "unattended-full-access" ? ["--force", "acp"] : ["acp"],
+      useForce ? ["--force", "acp"] : ["--trust", "acp"],
     );
-    const child = spawn(invocation.command, invocation.arguments, {
+    const process = AcpProcess.spawn({
+      invocation,
       cwd: this.options.cwd,
-      env: this.options.environment,
-      windowsHide: true,
-      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-      stdio: "pipe",
-      ...(process.platform === "win32" ? {} : { detached: true }),
-    });
-    this.#child = child;
-    const fault = (message: string) => {
-      this.#fault = new Error(message);
-      this.#rejectFault(this.#fault);
-    };
-    child.on("error", () => fault("Cursor ACP process could not start"));
-    child.on("exit", (code) => fault(`Cursor ACP process exited (${code ?? "signal"})`));
-    child.stderr.resume(); // Native diagnostics may contain secrets; never copy them to Host events.
-    this.#connection = new ClientSideConnection(
-      () => ({
-        sessionUpdate: (value) => {
-          if (this.sessionId && value.sessionId !== this.sessionId) return;
-          if (value.update.sessionUpdate === "available_commands_update") {
-            this.availableCommands = value.update.availableCommands;
-            return;
-          }
-          if (this.#callbacks) this.#callbacks.update(value);
-          else if (this.replay.length < 100_000) this.replay.push(value);
-          else throw new Error("Cursor replay exceeds the supported history limit");
-        },
-        requestPermission: (value) =>
-          this.#callbacks && value.sessionId === this.sessionId
-            ? this.#callbacks.permission(value)
-            : Promise.resolve({ outcome: { outcome: "cancelled" } }),
-        extMethod: (method, params) =>
+      environment: this.options.environment,
+      ...(this.options.timeoutMs === undefined ? {} : { timeoutMs: this.options.timeoutMs }),
+      stderr: "discard",
+      onSessionUpdate: (notification) => {
+        if (notification.update.sessionUpdate === "available_commands_update") {
+          if (!this.sessionId || notification.sessionId === this.sessionId)
+            this.availableCommands = notification.update.availableCommands;
+          return;
+        }
+        return this.#router.update(notification);
+      },
+      clientHandlers: {
+        requestPermission: async (request) =>
+          this.#callbacks && request.sessionId === this.sessionId
+            ? this.#callbacks.permission(request)
+            : { outcome: { outcome: "cancelled" } },
+        extMethod: async (method, params) =>
           this.#callbacks
             ? this.#callbacks.extension(method, params)
-            : Promise.resolve({ outcome: { outcome: "cancelled" } }),
+            : { outcome: { outcome: "cancelled" } },
         extNotification: async (method, params) => {
           this.#callbacks?.notification?.(method, params);
         },
-      }),
-      ndJsonStream(
-        Writable.toWeb(child.stdin),
-        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
-      ),
-    );
+      },
+    });
+    this.#process = process;
     try {
-      const init = await this.#bounded(
-        this.#connection.initialize({
+      const init = await process.bounded(
+        process.connection.initialize({
           protocolVersion: 1,
           clientCapabilities: { _meta: { parameterizedModelPicker: true } },
           clientInfo: { name: "codexhost", version: "0.6.2" },
@@ -152,13 +128,19 @@ export class CursorTransport {
       if (init.protocolVersion !== 1)
         throw new Error("Cursor does not support the required ACP session protocol");
       this.#canLoad = init.agentCapabilities?.loadSession === true;
-      // This reuses an existing native login. The adapter never launches login or reads credentials.
-      await this.#bounded(this.#connection.authenticate({ methodId: "cursor_login" }));
+      this.#canLogin = init.authMethods?.some(({ id }) => id === "cursor_login") === true;
       if (this.#closed) throw new Error("Cursor session closed");
     } catch (error) {
-      await this.close();
+      await this.close().catch(() => undefined);
       throw error;
     }
+  }
+
+  // cursor_login can launch a browser when the CLI has no saved login. Only
+  // attempt it for an existing native login, never to replace explicit credentials.
+  async #hasNativeLogin(): Promise<boolean> {
+    const { environment, command, cwd, timeoutMs } = this.options;
+    return (await cursorNativeLogin(environment, command, cwd, timeoutMs)) !== null;
   }
 
   async open(sessionId?: string): Promise<CursorSessionInfo> {
@@ -166,20 +148,40 @@ export class CursorTransport {
     this.#opened = true;
     try {
       await this.prepare();
-      if (!this.#connection || this.#closed) throw new Error("Cursor session closed");
+      const process = this.#process;
+      if (!process || this.#closed || process.isClosedOrFaulted)
+        throw new Error("Cursor session closed");
       if (sessionId && !this.#canLoad)
         throw new Error("Cursor does not support the required ACP session protocol");
       // Outbound delegation uses the Host CLI from the native shell; no Host MCP server is injected.
       const mcpServers: [] = [];
       this.sessionId = sessionId ?? "";
-      const info = sessionId
-        ? await this.#bounded(
-            this.#connection.loadSession({ sessionId, cwd: this.options.cwd, mcpServers }),
-          )
-        : await this.#bounded(this.#connection.newSession({ cwd: this.options.cwd, mcpServers }));
+      const openSession = () => {
+        if (sessionId) this.#router.startReplay();
+        const params = { cwd: this.options.cwd, mcpServers };
+        return sessionId
+          ? process.bounded(process.connection.loadSession({ sessionId, ...params }))
+          : process.bounded(process.connection.newSession(params));
+      };
+      const info = await openSession().catch(async (error: unknown) => {
+        if (
+          !(error instanceof RequestError) ||
+          error.code !== -32000 ||
+          !this.#canLogin ||
+          !(await this.#hasNativeLogin()) ||
+          this.#closed ||
+          process.isClosedOrFaulted
+        )
+          throw error;
+        await process.bounded(process.connection.authenticate({ methodId: "cursor_login" }));
+        return openSession();
+      });
       if ("sessionId" in info && typeof info.sessionId === "string")
         this.sessionId = info.sessionId;
+      this.#router.setIdle();
       if (!this.sessionId) throw new Error("Cursor returned no native session ID");
+      if (this.#router.replayOverflow)
+        throw new Error("Cursor replay exceeds the supported history limit");
       if (this.options.loadModelCatalog === false) return info;
       // The live load response remains authoritative for selection and available models.
       // Only reuse the source's full parameter catalog when its model list still matches.
@@ -199,8 +201,8 @@ export class CursorTransport {
       )
         return { ...info, nativeModels: structuredClone(this.cachedModels) };
       try {
-        const models = await this.#bounded(
-          this.#connection.extMethod("cursor/list_available_models", {}),
+        const models = await process.bounded(
+          process.connection.extMethod("cursor/list_available_models", {}),
         );
         return { ...info, nativeModels: parseCursorNativeModels(models) };
       } catch (error) {
@@ -215,95 +217,46 @@ export class CursorTransport {
         return info;
       }
     } catch (error) {
-      await this.close();
+      await this.close().catch(() => undefined);
       throw error;
     }
   }
 
   async configure(configId: string, value: string) {
-    if (!this.#connection) throw new Error("Cursor session is not open");
-    return this.#bounded(
-      this.#connection.setSessionConfigOption({ sessionId: this.sessionId, configId, value }),
+    const process = this.#process;
+    if (!process) throw new Error("Cursor session is not open");
+    return process.bounded(
+      process.connection.setSessionConfigOption({ sessionId: this.sessionId, configId, value }),
     );
   }
 
   async prompt(text: string, callbacks: CursorCallbacks) {
-    if (!this.#connection || this.#closed || this.#callbacks)
+    const process = this.#process;
+    if (!process || this.#closed || process.isClosedOrFaulted || this.#callbacks)
       throw new Error("Cursor session is closed or busy");
     this.#callbacks = callbacks;
+    this.#router.startTurn(callbacks.update);
     try {
-      // Native turns have no arbitrary wall-clock deadline; cancellation/close/process exit settle them.
-      return await Promise.race([
-        this.#connection.prompt({ sessionId: this.sessionId, prompt: [{ type: "text", text }] }),
-        this.#failed,
-      ]);
+      // Native turns settle on cancellation, close, process exit, or a native response.
+      return await process.bounded(
+        process.connection.prompt({ sessionId: this.sessionId, prompt: [{ type: "text", text }] }),
+        null,
+      );
     } finally {
+      this.#router.setIdle();
       this.#callbacks = undefined;
     }
   }
 
   async cancel() {
-    if (this.#connection && !this.#closed)
-      await this.#bounded(this.#connection.cancel({ sessionId: this.sessionId }));
+    const process = this.#process;
+    if (process && !this.#closed)
+      await process.bounded(process.connection.cancel({ sessionId: this.sessionId }));
   }
 
-  close(): Promise<void> {
-    return (this.#closing ??= this.#close());
-  }
-
-  async #close() {
+  async close(): Promise<void> {
     this.#closed = true;
-    this.#fault = new Error("Cursor session closed");
-    this.#rejectFault(this.#fault);
-    const child = this.#child;
-    if (!child) return;
-    child.stdin.end();
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 500);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
-    if (child.exitCode === null && child.signalCode === null) {
-      if (process.platform !== "win32" && child.pid) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      } else if (child.pid) {
-        // Terminate only this owned CLI tree, including a native tool still running.
-        const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
-          windowsHide: true,
-          stdio: "ignore",
-        });
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            killer.kill();
-            resolve();
-          }, 2_000);
-          const finish = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          killer.once("error", finish);
-          killer.once("exit", finish);
-        });
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 2_000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
-    child.stdout.destroy();
-    child.stderr.destroy();
-    child.stdin.destroy();
+    this.#router.setIdle();
+    await this.#process?.close();
   }
 }

@@ -34,12 +34,23 @@ import {
   type HarnessError,
   type HarnessSessionCapabilities,
 } from "@codexhost/harness-adapter";
+import { sessionImportTitle } from "@codexhost/harness-adapter/session-import";
 import type { HarnessModelCatalog, HostTurnId } from "@codexhost/shared-contracts";
-import { decodeOpenCodeModelRef, decodeOpenCodeVariant } from "../model-catalog.js";
+import {
+  decodeOpenCodeModelRef,
+  decodeOpenCodeVariant,
+  type OpenCodeModelCatalogSnapshot,
+} from "../model-catalog.js";
 import { openCodeCommandCatalog } from "../opencode-adapter.js";
 import type { V2Connection } from "./connection.js";
-import { contentId, readHistory, readMessages, terminalItemOutcome } from "./history.js";
-import { v2UsageRequest } from "./usage.js";
+import {
+  contentId,
+  projectHistory,
+  readHistory,
+  readMessages,
+  terminalItemOutcome,
+} from "./history.js";
+import { v2UsageRequest, type V2OutputTiming } from "./usage.js";
 import { errorResult, failure, harnessId, v2Permissions, v2State, v2Usage } from "./state.js";
 import {
   formInteraction,
@@ -54,7 +65,9 @@ interface ActiveTurn {
   compact: boolean;
   baseline: Set<string>;
   live: Map<string, HostItem>;
+  completedItems: Set<string>;
   assistants: Set<string>;
+  outputTiming: Map<string, V2OutputTiming>;
   transient: Map<string, Extract<HostItem, { type: "agentMessage" | "reasoning" }>>;
   interactions: Map<string, V2Interaction>;
   replying: Set<string>;
@@ -67,12 +80,20 @@ export function v2Capabilities(catalog: HarnessModelCatalog): HarnessSessionCapa
   return {
     configuration: {
       selectModel: catalog.models.length > 0,
-      selectThinkingOption: catalog.thinkingOptions.length > 1,
+      selectThinkingOption: true,
       selectPermissionMode: true,
       permissionModeScope: "live",
     },
     history: { fork: true, forkAcrossCwd: false, rollbackLastTurn: true },
   };
+}
+
+/** Running v2 compactions project as cancelled in snapshots; only succeeded/failed are terminal live. */
+function isTerminalCompaction(snapshot: HostItemSnapshot): boolean {
+  return (
+    snapshot.item.type === "contextCompaction" &&
+    (snapshot.outcome.status === "succeeded" || snapshot.outcome.status === "failed")
+  );
 }
 
 /** Stream events that carry a step's first output token, matching Pi's first-block timing. */
@@ -104,21 +125,20 @@ export class V2Session implements HarnessSession {
   #cacheHitRatePercent: number | undefined;
   /** Assistant messages already published as usage requests. */
   readonly #meteredMessages = new Set<string>();
-  /** Adapter receive time of each assistant message's first reasoning, text or tool input. */
-  readonly #firstOutputAt = new Map<string, number>();
 
   constructor(
     readonly client: OpenCodeClient,
     readonly connection: Pick<V2Connection, "options" | "close">,
     private info: SessionInfo,
-    readonly catalog: HarnessModelCatalog,
+    private models: OpenCodeModelCatalogSnapshot,
     readonly policy: HarnessExecutionPolicy,
     readonly limit: number,
     readonly onClosed: () => void,
+    readonly refreshModels?: () => Promise<OpenCodeModelCatalogSnapshot>,
   ) {
-    this.initialState = v2State(info, catalog, policy);
+    this.initialState = v2State(info, models, policy);
     this.initialUsage = v2Usage(info);
-    this.capabilities = v2Capabilities(catalog);
+    this.capabilities = { ...v2Capabilities(models.catalog), nativeAutoTitle: true };
     this.commands = {
       list: async () => ({ ok: true, value: openCodeCommandCatalog }),
       execute: async (command) => {
@@ -169,10 +189,10 @@ export class V2Session implements HarnessSession {
       return { ok: false as const, error: failure("OpenCode Session is busy", "sessionBusy") };
     try {
       this.info = await this.client.session.get({ sessionID: this.info.id });
-      const { snapshot } = await readHistory(this.client, this.info, this.limit);
+      const { snapshot } = await readHistory(this.client, this.info, this.limit, this.models.index);
       return {
         ok: true as const,
-        value: { ...snapshot, state: v2State(this.info, this.catalog, this.policy) },
+        value: { ...snapshot, state: v2State(this.info, this.models, this.policy) },
       };
     } catch (error) {
       return errorResult(error);
@@ -256,13 +276,18 @@ export class V2Session implements HarnessSession {
       } else {
         let model = this.info.model;
         if (command.type === "model.select") {
-          if (!this.catalog.models.some((m) => m.ref.id === command.model.id))
-            throw new Error("OpenCode Model is not available");
-          const decoded = decodeOpenCodeModelRef(command.model);
+          let decoded: ReturnType<typeof decodeOpenCodeModelRef>;
+          try {
+            decoded = decodeOpenCodeModelRef(command.model, this.models.index);
+          } catch (error) {
+            if (!this.refreshModels) throw error;
+            this.models = await this.refreshModels();
+            decoded = decodeOpenCodeModelRef(command.model, this.models.index);
+          }
           model = { providerID: decoded.providerID, id: decoded.modelID };
         } else {
           if (!model) throw new Error("Select a Model before a Thinking option");
-          const state = v2State(this.info, this.catalog, this.policy);
+          const state = v2State(this.info, this.models, this.policy);
           if (!state.availableThinkingOptions?.some((v) => v.id === command.thinkingOptionId))
             throw new Error("Thinking option is unavailable for this Model");
           const variant = decodeOpenCodeVariant(command.thinkingOptionId);
@@ -273,7 +298,7 @@ export class V2Session implements HarnessSession {
       this.info = await this.client.session.get({ sessionID: this.info.id });
       this.#emit({
         type: "session.state.changed",
-        state: v2State(this.info, this.catalog, this.policy),
+        state: v2State(this.info, this.models, this.policy),
       });
       return { ok: true, value: { completed: true } };
     } catch (error) {
@@ -307,7 +332,9 @@ export class V2Session implements HarnessSession {
       admitted: false,
       baseline: new Set(),
       live: new Map(),
+      completedItems: new Set(),
       assistants: new Set(),
+      outputTiming: new Map(),
       transient: new Map(),
       interactions: new Map(),
       replying: new Set(),
@@ -321,10 +348,13 @@ export class V2Session implements HarnessSession {
       if ((await this.client.session.active())[this.info.id])
         throw new Error("OpenCode Session is already running");
       this.info = await this.client.session.get({ sessionID: this.info.id });
-      const before = await readHistory(this.client, this.info, this.limit);
-      if (before.snapshot.turns.some((turn) => turn.outcome.status === "unknown"))
-        throw new Error("OpenCode history contains an incomplete execution");
-      active.baseline = new Set(before.snapshot.turns.map((t) => t.nativeTurnRef.nativeTurnKey));
+      const before = projectHistory(
+        this.info,
+        await readMessages(this.client, this.info.id),
+        this.limit,
+        this.models.index,
+      );
+      active.baseline = new Set(before.turns.map((t) => t.nativeTurnRef.nativeTurnKey));
       attempted = true;
       if (compact) await this.client.session.compact({ sessionID: this.info.id });
       else
@@ -357,21 +387,27 @@ export class V2Session implements HarnessSession {
   }
 
   #onEvent(event: OpenCodeEvent) {
-    const active = this.#active;
-    if (
-      !active ||
-      !("data" in event) ||
-      !("sessionID" in event.data) ||
-      event.data.sessionID !== this.info.id
-    )
+    if (!("data" in event) || !("sessionID" in event.data) || event.data.sessionID !== this.info.id)
       return;
+    if (event.type === "session.renamed") this.#publishTitle(event.data.title);
+    const active = this.#active;
+    if (!active) return;
     if (
       FIRST_OUTPUT_EVENTS.has(event.type) &&
       "assistantMessageID" in event.data &&
       typeof event.data.assistantMessageID === "string" &&
-      !this.#firstOutputAt.has(event.data.assistantMessageID)
-    )
-      this.#firstOutputAt.set(event.data.assistantMessageID, Date.now());
+      !this.#meteredMessages.has(event.data.assistantMessageID) &&
+      (!event.type.endsWith(".delta") || ("delta" in event.data && event.data.delta.length > 0))
+    ) {
+      const id = event.data.assistantMessageID;
+      const timing = active.outputTiming.get(id) ?? {
+        firstOutputAtMs: Date.now(),
+        reasoningObserved: false,
+      };
+      if (event.type === "session.reasoning.started" || event.type === "session.reasoning.delta")
+        timing.reasoningObserved = true;
+      active.outputTiming.set(id, timing);
+    }
     if (event.type === "session.step.started") active.assistants.add(event.data.assistantMessageID);
     if (
       (event.type === "session.text.delta" || event.type === "session.reasoning.delta") &&
@@ -401,8 +437,9 @@ export class V2Session implements HarnessSession {
     for (const message of messages) {
       let request;
       try {
-        request = v2UsageRequest(message, historical, this.#firstOutputAt.get(message.id));
+        request = v2UsageRequest(message, historical, this.#active?.outputTiming.get(message.id));
       } catch {
+        this.#active?.outputTiming.delete(message.id);
         this.#cacheHitRatePercent = undefined;
         if (this.#meteredMessages.has(message.id)) continue;
         this.#meteredMessages.add(message.id);
@@ -418,7 +455,7 @@ export class V2Session implements HarnessSession {
           : undefined;
       if (this.#meteredMessages.has(message.id)) continue;
       this.#meteredMessages.add(message.id);
-      this.#firstOutputAt.delete(message.id);
+      this.#active?.outputTiming.delete(message.id);
       this.#emit({ type: "usage.request", request });
     }
     if (this.#cacheHitRatePercent !== previousCacheHitRate)
@@ -464,7 +501,13 @@ export class V2Session implements HarnessSession {
     const active = this.#active;
     if (!active?.admitted) return;
     const info = await this.client.session.get({ sessionID: this.info.id });
-    const { snapshot, messages } = await readHistory(this.client, info, this.limit);
+    const { snapshot, messages } = await readHistory(
+      this.client,
+      info,
+      this.limit,
+      this.models.index,
+      active.baseline,
+    );
     if (this.#active !== active || this.#closed) return;
     this.info = info;
     this.#meterUsage(messages, false);
@@ -528,10 +571,16 @@ export class V2Session implements HarnessSession {
     interrupted = false,
   ) {
     const item = snapshot.item;
+    if (active.completedItems.has(item.itemId)) return;
     const old = active.live.get(item.itemId);
     if (!old) {
       active.live.set(item.itemId, item);
       this.#emit({ type: "item.started", turnId: active.turnId, item });
+      if (isTerminalCompaction(snapshot)) this.#completeItem(active, snapshot);
+      return;
+    }
+    if (isTerminalCompaction(snapshot)) {
+      this.#completeItem(active, snapshot);
       return;
     }
     if ((item.type === "agentMessage" || item.type === "reasoning") && "text" in old) {
@@ -567,6 +616,13 @@ export class V2Session implements HarnessSession {
     active.live.set(item.itemId, item);
   }
 
+  #completeItem(active: ActiveTurn, snapshot: HostItemSnapshot) {
+    if (active.completedItems.has(snapshot.item.itemId)) return;
+    active.completedItems.add(snapshot.item.itemId);
+    active.live.delete(snapshot.item.itemId);
+    this.#emit({ type: "item.completed", turnId: active.turnId, snapshot });
+  }
+
   #finish(active: ActiveTurn, turn: HostTurnSnapshot) {
     if (this.#active !== active || turn.outcome.status === "unknown") return;
     for (const id of active.interactions.keys()) this.#closeInteraction(active, id, "cancelled");
@@ -579,8 +635,9 @@ export class V2Session implements HarnessSession {
     }
     this.#emit({
       type: "session.state.changed",
-      state: v2State(this.info, this.catalog, this.policy),
+      state: v2State(this.info, this.models, this.policy),
     });
+    this.#publishTitle(this.info.title);
     this.#emit({
       type: "session.usage.changed",
       usage: this.#usage(),
@@ -594,6 +651,12 @@ export class V2Session implements HarnessSession {
       outcome: { ...turn.outcome, ...(turn.checkpoint ? { checkpoint: turn.checkpoint } : {}) },
     });
     active.resolve();
+  }
+
+  #publishTitle(value: string | undefined) {
+    const title = sessionImportTitle(value);
+    if (title && !/^New session - \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/u.test(title))
+      this.#emit({ type: "session.title.changed", title });
   }
 
   #closeInteraction(active: ActiveTurn, id: string, reason: "responded" | "cancelled" | "expired") {

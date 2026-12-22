@@ -2,7 +2,12 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { findPiCliEntry, findPiPackageDirectory } from "../src/command.js";
+import {
+  findPiCliEntry,
+  findPiPackageDirectory,
+  resolvePiExecutable,
+  withPiNodeRuntimeOnPath,
+} from "../src/command.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -81,5 +86,186 @@ describe("Pi package discovery", () => {
     );
 
     expect(findPiPackageDirectory(executable)).toBeUndefined();
+  });
+});
+
+describe("Pi managed installation discovery", () => {
+  const HOME = "/home/test";
+  const managedBin = `${HOME}/.pi/agent/bin`;
+
+  function only(...executables: string[]) {
+    return { isExecutable: (candidate: string) => executables.includes(candidate) };
+  }
+
+  it("finds the managed installation when PATH and legacy roots have no pi", () => {
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "" } },
+      { platform: "linux", homeDirectory: HOME, ...only(`${managedBin}/pi`) },
+    );
+    expect(resolution).toBe(`${managedBin}/pi`);
+  });
+
+  it("keeps an npm installation ahead of the managed installation on POSIX", () => {
+    const relocated = "/opt/pi-agent";
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "", PI_CODING_AGENT_DIR: relocated } },
+      {
+        platform: "linux",
+        homeDirectory: HOME,
+        ...only(`${HOME}/.npm-global/bin/pi`, `${relocated}/bin/pi`, `${managedBin}/pi`),
+      },
+    );
+    expect(resolution).toBe(`${HOME}/.npm-global/bin/pi`);
+  });
+
+  it("keeps the npm installation ahead of the managed installation on Windows", () => {
+    const home = "C:\\Users\\test";
+    const appDataNpm = `${home}\\AppData\\Roaming\\npm`;
+    const relocated = "C:\\PiAgent";
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "", PI_CODING_AGENT_DIR: relocated } },
+      {
+        platform: "win32",
+        homeDirectory: home,
+        ...only(
+          `${appDataNpm}\\pi.cmd`,
+          `${relocated}\\bin\\pi.cmd`,
+          `${home}\\.pi\\agent\\bin\\pi.cmd`,
+        ),
+      },
+    );
+    expect(resolution).toBe(`${appDataNpm}\\pi.cmd`);
+  });
+
+  it("finds the Windows managed pi.cmd under the default agent directory", () => {
+    const home = "C:\\Users\\test";
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "" } },
+      {
+        platform: "win32",
+        homeDirectory: home,
+        ...only(`${home}\\.pi\\agent\\bin\\pi.cmd`),
+      },
+    );
+    expect(resolution).toBe(`${home}\\.pi\\agent\\bin\\pi.cmd`);
+  });
+
+  it("prefers PI_CODING_AGENT_DIR over the default agent directory", () => {
+    const relocated = "/opt/pi-agent";
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "", PI_CODING_AGENT_DIR: relocated } },
+      {
+        platform: "linux",
+        homeDirectory: HOME,
+        ...only(`${relocated}/bin/pi`, `${managedBin}/pi`),
+      },
+    );
+    expect(resolution).toBe(`${relocated}/bin/pi`);
+  });
+
+  it("falls back to the default agent directory when PI_CODING_AGENT_DIR has no pi", () => {
+    const relocated = "/opt/pi-agent";
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "", PI_CODING_AGENT_DIR: relocated } },
+      { platform: "linux", homeDirectory: HOME, ...only(`${managedBin}/pi`) },
+    );
+    expect(resolution).toBe(`${managedBin}/pi`);
+  });
+
+  it("keeps PATH ahead of the managed installation", () => {
+    const resolution = resolvePiExecutable(
+      { environment: { PATH: "/usr/bin" } },
+      { platform: "linux", homeDirectory: HOME, ...only("/usr/bin/pi", `${managedBin}/pi`) },
+    );
+    expect(resolution).toBe("/usr/bin/pi");
+  });
+
+  it("does not fall back to install roots for an explicit command or PI_COMMAND", () => {
+    expect(
+      resolvePiExecutable(
+        { environment: { PATH: "", PI_COMMAND: "pi" } },
+        { platform: "linux", homeDirectory: HOME, ...only(`${managedBin}/pi`) },
+      ),
+    ).toBe("pi");
+    expect(
+      resolvePiExecutable(
+        { command: "pi", environment: { PATH: "" } },
+        { platform: "linux", homeDirectory: HOME, ...only(`${managedBin}/pi`) },
+      ),
+    ).toBe("pi");
+  });
+});
+
+describe("Pi Node runtime PATH fallback", () => {
+  it("places a sibling node directory after user PATH and before cua_node", () => {
+    const versionBin = "/Users/test/.nvm/versions/node/v22.19.0/bin";
+    const piExecutable = `${versionBin}/pi`;
+    const siblingNode = `${versionBin}/node`;
+    const cuaNode = "/Applications/Codex.app/Contents/Resources/cua_node/bin/node";
+
+    const environment = withPiNodeRuntimeOnPath(
+      { HOME: "/Users/test", PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+      {
+        command: piExecutable,
+        runtimeExecutable: cuaNode,
+        platform: "darwin",
+        isExecutable: (candidate) => candidate === piExecutable || candidate === siblingNode,
+      },
+    );
+
+    expect(environment.PATH?.split(":")).toEqual([
+      "/usr/bin",
+      "/bin",
+      "/usr/sbin",
+      "/sbin",
+      versionBin,
+      "/Applications/Codex.app/Contents/Resources/cua_node/bin",
+    ]);
+  });
+
+  it("preserves existing user PATH precedence and avoids duplicating the sibling directory", () => {
+    const versionBin = "/Users/test/.nvm/versions/node/v22.19.0/bin";
+    const piExecutable = `${versionBin}/pi`;
+    const siblingNode = `${versionBin}/node`;
+    const cuaNode = "/Applications/Codex.app/Contents/Resources/cua_node/bin/node";
+
+    const environment = withPiNodeRuntimeOnPath(
+      { HOME: "/Users/test", PATH: `/opt/homebrew/bin:${versionBin}:/usr/bin` },
+      {
+        command: piExecutable,
+        runtimeExecutable: cuaNode,
+        platform: "darwin",
+        isExecutable: (candidate) => candidate === piExecutable || candidate === siblingNode,
+      },
+    );
+
+    expect(environment.PATH?.split(":")).toEqual([
+      "/opt/homebrew/bin",
+      versionBin,
+      "/usr/bin",
+      "/Applications/Codex.app/Contents/Resources/cua_node/bin",
+    ]);
+  });
+
+  it("does not add Pi's directory when no sibling node exists beside it", () => {
+    const piDir = "/Users/test/.local/bin";
+    const piExecutable = `${piDir}/pi`;
+    const cuaNode = "/Applications/Codex.app/Contents/Resources/cua_node/bin/node";
+
+    const environment = withPiNodeRuntimeOnPath(
+      { HOME: "/Users/test", PATH: "/usr/bin:/bin" },
+      {
+        command: piExecutable,
+        runtimeExecutable: cuaNode,
+        platform: "darwin",
+        isExecutable: (candidate) => candidate === piExecutable,
+      },
+    );
+
+    expect(environment.PATH?.split(":")).toEqual([
+      "/usr/bin",
+      "/bin",
+      "/Applications/Codex.app/Contents/Resources/cua_node/bin",
+    ]);
   });
 });

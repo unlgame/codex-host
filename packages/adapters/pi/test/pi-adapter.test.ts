@@ -1,10 +1,11 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 import { CodexTurnProjector } from "@codexhost/protocol-core";
 import {
+  harnessModelRefSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
   hostItemIdSchema,
@@ -26,13 +27,19 @@ import {
   type PiAdapterOptions,
   type PiTurnTransport,
 } from "../src/pi-adapter.js";
+import {
+  gotgenesRecord,
+  gotgenesId,
+  type GotgenesRecord,
+  type GotgenesObservationOwner,
+} from "../src/pi-gotgenes-subagents.js";
 import { piWorkflowSubagentId } from "../src/pi-subagent-workflow.js";
 import {
   piSubagentId,
   type PiSubagentInspection,
   type PiSubagentNode,
 } from "../src/pi-subagents.js";
-import type { PiSessionHistory } from "../src/pi-history.js";
+import { mapPiSnapshot, type PiSessionHistory } from "../src/pi-history.js";
 import type { PiUsageObservation } from "../src/pi-usage.js";
 import { encodePiModelRef } from "../src/pi-model-catalog.js";
 import type { PiNativeCommand } from "../src/pi-slash-commands.js";
@@ -65,6 +72,12 @@ class FakePiTransport implements PiTurnTransport {
     thinkingLevel: harnessThinkingOptionIdSchema.parse("high"),
     contextUsage: { contextUsedTokens: 40, contextWindowTokens: 200 },
   };
+  gotgenesHandler: ((runs: GotgenesRecord[], owner: GotgenesObservationOwner) => void) | undefined;
+  readonly setGotgenesStatusHandler = vi.fn(
+    (handler: (runs: GotgenesRecord[], owner: GotgenesObservationOwner) => void) => {
+      this.gotgenesHandler = handler;
+    },
+  );
   subagentHandler: ((runs: PiSubagentNode[]) => void) | undefined;
   readonly setSubagentStatusHandler = vi.fn((handler: (runs: PiSubagentNode[]) => void) => {
     this.subagentHandler = handler;
@@ -168,6 +181,7 @@ class FakePiTransport implements PiTurnTransport {
       return { outcome: "succeeded" };
     },
   );
+  readonly steer = vi.fn(async () => undefined);
   readonly runTurn = vi.fn((text: string, onEvent: (event: PiTurnEvent) => void) => {
     this.text = text;
     this.onEvent = onEvent;
@@ -451,6 +465,206 @@ describe("Pi adapter credential imports wiring", () => {
 });
 
 describe("Pi HarnessAdapter Session", () => {
+  it("publishes native progress as commentary once without making it the Assistant answer", async () => {
+    const { adapter, transports } = fixture();
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute(textTurn("progress-turn"));
+    const projector = new CodexTurnProjector({
+      threadId: "pi-thread",
+      turnId: hostTurnIdSchema.parse("progress-turn"),
+      cwd: "/synthetic",
+      startedAtMs: 0,
+    });
+    const transport = transports[0];
+    if (!transport) throw new Error("Missing transport");
+    transport.delta("Actual answer", "final-message");
+    transport.event({
+      type: "message.completed",
+      messageId: "final-message",
+      phase: "final_answer",
+    });
+    const notice = {
+      type: "progress.message" as const,
+      itemId: hostItemIdSchema.parse("pi-notice-stable"),
+      text: "Pi notification\n\nProcess completed",
+    };
+    transport.event(notice);
+    transport.event(notice);
+    transport.succeed("Actual answer");
+    const completed = [];
+    const projectedCompleted: unknown[] = [];
+    for (;;) {
+      const event = await nextEvent(iterator);
+      if (event.type === "item.completed" && event.snapshot.item.type === "agentMessage")
+        completed.push(event.snapshot.item);
+      if (
+        [
+          "turn.started",
+          "item.started",
+          "item.updated",
+          "item.completed",
+          "turn.completed",
+        ].includes(event.type)
+      ) {
+        for (const frame of projector.project(event as Parameters<CodexTurnProjector["project"]>[0])
+          .messages) {
+          if (frame.method === "item/completed") projectedCompleted.push(frame.params);
+        }
+      }
+      if (event.type === "turn.completed") break;
+    }
+    expect(completed.filter((item) => item.itemId === notice.itemId)).toEqual([
+      { type: "agentMessage", itemId: notice.itemId, text: notice.text, phase: "commentary" },
+    ]);
+    expect(completed.find((item) => item.text === "Actual answer")).toHaveProperty(
+      "phase",
+      "final_answer",
+    );
+    expect(projectedCompleted).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          item: expect.objectContaining({ text: "Actual answer", phase: "final_answer" }),
+        }),
+        expect.objectContaining({
+          item: expect.objectContaining({ text: notice.text, phase: "commentary" }),
+        }),
+      ]),
+    );
+    await session.close();
+  });
+
+  it("routes gotgenes service states to native cards and reads a running child's real transcript", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "pi-gotgenes-live-"));
+    const file = path.join(directory, "child.jsonl");
+    const { adapter, transports } = fixture();
+    try {
+      await writeFile(
+        file,
+        [
+          {
+            type: "session",
+            version: 3,
+            id: "child-session",
+            parentSession: "pi-session-1",
+            cwd: "/synthetic",
+          },
+          {
+            type: "message",
+            id: "child-user",
+            parentId: null,
+            message: { role: "user", content: "Inspect", timestamp: 1 },
+          },
+          {
+            type: "message",
+            id: "child-answer",
+            parentId: "child-user",
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "Live child evidence" }],
+              stopReason: "stop",
+              timestamp: 2,
+            },
+          },
+        ]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n") + "\n",
+      );
+      const session = await openSession(adapter);
+      const output = session.outputs[Symbol.asyncIterator]();
+      await session.execute(textTurn("gotgenes-turn"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Missing transport");
+      transport.event({
+        type: "tool.started",
+        callId: "call",
+        toolName: "subagent",
+        arguments: { description: "Review changes" },
+      });
+      const native = {
+        id: "real-child-id",
+        type: "Explore",
+        description: "Review changes",
+        status: "running",
+        isBackground: true,
+        outputFile: file,
+        toolUses: 2,
+      };
+      const running = gotgenesRecord(native);
+      if (!running) throw new Error("Invalid native fixture");
+      transport.gotgenesHandler?.([running], "requested");
+      transport.event({
+        type: "tool.completed",
+        callId: "call",
+        toolName: "subagent",
+        isError: false,
+        result: {
+          details: {
+            agentId: native.id,
+            displayName: "Explore",
+            subagentType: "Explore",
+            description: native.description,
+            status: "background",
+            modelName: "provider/model",
+          },
+        },
+      });
+      const parent = nativeSessionRefSchema.parse({
+        harnessId: "pi",
+        nativeSessionId: "pi-session-1",
+        formatVersion: 1,
+        locator: { sessionFile: "/synthetic/pi-session.jsonl" },
+      });
+      const read = await adapter.subagents.readSnapshot({
+        parent,
+        nativeSubagentId: gotgenesId(native.id),
+        cwd: "/synthetic",
+        availableOnly: true,
+      });
+      expect(read).toMatchObject({ ok: true });
+      expect(JSON.stringify(read)).toContain("Live child evidence");
+      expect(transport.inspectSubagent).not.toHaveBeenCalled();
+      const completed = gotgenesRecord({ ...native, status: "completed", result: "Done" });
+      if (!completed) throw new Error("Invalid native fixture");
+      transport.gotgenesHandler?.([completed], "requested");
+      transport.succeed("Parent done");
+      const events = [];
+      for (;;) {
+        const event = await nextEvent(output);
+        events.push(event);
+        if (event.type === "turn.completed") break;
+      }
+      expect(
+        events.filter(
+          (event) => event.type === "item.started" && event.item.type === "subagentDelegation",
+        ),
+      ).toHaveLength(1);
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "item.completed",
+          snapshot: {
+            item: expect.objectContaining({
+              type: "subagentDelegation",
+              subagents: [
+                expect.objectContaining({
+                  description: "Review changes",
+                  status: "completed",
+                  model: "provider/model",
+                  resultSummary: "Done",
+                }),
+              ],
+            }),
+            outcome: { status: "succeeded" },
+          },
+        }),
+      );
+      expect(transports).toHaveLength(1);
+    } finally {
+      await adapter.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("maps synchronous workflow partial results and reads the final child through the live parent", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -536,6 +750,7 @@ describe("Pi HarnessAdapter Session", () => {
       parent,
       nativeSubagentId: piWorkflowSubagentId({ workflowRunId: "parent-call", childId: "review" }),
       cwd: "/synthetic",
+      availableOnly: true,
     });
     expect(read).toMatchObject({ ok: true });
     expect(JSON.stringify(read)).toContain("child failed validation");
@@ -601,7 +816,86 @@ describe("Pi HarnessAdapter Session", () => {
     await adapter.close();
   });
 
-  it("reads a live parent's child without opening another Pi process and rejects a different cwd", async () => {
+  it("restores child cards whose status artifact records the parent's session file", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-adapter-subagent-"));
+    const { adapter, transports } = fixture();
+    try {
+      const asyncDir = path.join(dir, "run-1");
+      await mkdir(asyncDir);
+      await writeFile(
+        path.join(asyncDir, "status.json"),
+        JSON.stringify({
+          lifecycleArtifactVersion: 3,
+          runId: "run-1",
+          sessionId: "/synthetic/pi-session.jsonl",
+          mode: "single",
+          state: "complete",
+          steps: [{ agent: "reviewer", status: "completed" }],
+        }),
+      );
+      const session = await openSession(adapter);
+      await session.readSnapshot();
+      const transport = transports[0];
+      if (!transport) throw new Error("Missing transport");
+      transport.history = {
+        leafId: "result",
+        entries: [
+          {
+            id: "user",
+            parentId: null,
+            type: "message",
+            message: { role: "user", content: [{ type: "text", text: "review" }] },
+          },
+          {
+            id: "assistant",
+            parentId: "user",
+            type: "message",
+            message: {
+              role: "assistant",
+              stopReason: "toolUse",
+              content: [
+                {
+                  type: "toolCall",
+                  id: "call",
+                  name: "subagent",
+                  arguments: { agent: "reviewer", task: "review", async: true },
+                },
+              ],
+            },
+          },
+          {
+            id: "result",
+            parentId: "assistant",
+            type: "message",
+            message: {
+              role: "toolResult",
+              toolCallId: "call",
+              toolName: "subagent",
+              isError: false,
+              content: [{ type: "text", text: "launched" }],
+              details: { mode: "single", asyncId: "run-1", asyncDir },
+            },
+          },
+        ],
+      };
+      const snapshot = await session.readSnapshot();
+      expect(snapshot).toMatchObject({ ok: true });
+      if (!snapshot.ok) throw new Error(snapshot.error.message);
+      expect(snapshot.value.turns.flatMap((turn) => turn.items)).toContainEqual(
+        expect.objectContaining({
+          item: expect.objectContaining({
+            type: "subagentDelegation",
+            subagents: [expect.objectContaining({ status: "completed" })],
+          }),
+        }),
+      );
+    } finally {
+      await adapter.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps async child inspection out of available-only reads even with a live parent", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
     await session.readSnapshot();
@@ -612,12 +906,13 @@ describe("Pi HarnessAdapter Session", () => {
       locator: { sessionFile: "/synthetic/pi-session.jsonl" },
     });
     const nativeSubagentId = piSubagentId({ runId: "run-1" });
-    const result = await adapter.subagents.readSnapshot({
-      parent,
-      nativeSubagentId,
-      cwd: "/synthetic",
+    const input = { parent, nativeSubagentId, cwd: "/synthetic" };
+    expect(await adapter.subagents.readSnapshot({ ...input, availableOnly: true })).toMatchObject({
+      ok: false,
+      error: { code: "unsupported" },
     });
-    expect(result).toMatchObject({
+    expect(transports[0]?.inspectSubagent).not.toHaveBeenCalled();
+    expect(await adapter.subagents.readSnapshot(input)).toMatchObject({
       ok: true,
       value: { turns: [{ items: [{ item: { text: "child answer" } }] }] },
     });
@@ -626,6 +921,12 @@ describe("Pi HarnessAdapter Session", () => {
       await adapter.subagents.readSnapshot({ parent, nativeSubagentId, cwd: "/foreign" }),
     ).toMatchObject({ ok: false });
     expect(transports[0]?.inspectSubagent).toHaveBeenCalledTimes(1);
+    await session.close();
+    expect(await adapter.subagents.readSnapshot({ ...input, availableOnly: true })).toMatchObject({
+      ok: false,
+      error: { code: "unsupported" },
+    });
+    expect(transports).toHaveLength(1);
     await adapter.close();
   });
 
@@ -683,6 +984,62 @@ describe("Pi HarnessAdapter Session", () => {
     expect(dependencies.createTransport).toHaveBeenCalledOnce();
     expect(transports[0]?.getAvailableModels).toHaveBeenCalledOnce();
     expect(transports[0]?.getAvailableThinkingLevels).toHaveBeenCalledOnce();
+    expect(transports[0]?.close).toHaveBeenCalledOnce();
+    await adapter.close();
+  });
+
+  it("inspects an effective Model that Pi does not list as available", async () => {
+    const { adapter, dependencies, transports } = fixture();
+    vi.mocked(dependencies.createTransport).mockImplementationOnce(() => {
+      const transport = new FakePiTransport();
+      transport.state = {
+        ...transport.state,
+        provider: "synthetic-provider",
+        modelId: "retired-model",
+        modelReasoning: true,
+      };
+      transports.push(transport);
+      return transport;
+    });
+
+    const inspection = await adapter.inspect({ cwd: "/synthetic", refresh: true });
+    if (inspection.status !== "ready") throw new Error(inspection.error.message);
+    expect(inspection.catalog.models.map(({ label }) => label)).toEqual([
+      "synthetic-provider / alternate-model",
+      "synthetic-provider / retired-model",
+      "synthetic-provider / synthetic-model",
+    ]);
+    expect(inspection.catalog.defaultModel).toEqual(
+      encodePiModelRef({ provider: "synthetic-provider", id: "retired-model" }),
+    );
+    expect(
+      inspection.catalog.models.find((model) => model.label.endsWith("retired-model"))
+        ?.supportedThinkingOptionIds,
+    ).toContain("high");
+    expect(transports[0]?.close).toHaveBeenCalledOnce();
+    await adapter.close();
+  });
+
+  it("infers reasoning for an unlisted effective Model when modelReasoning is omitted but thinking is active", async () => {
+    const { adapter, dependencies, transports } = fixture();
+    vi.mocked(dependencies.createTransport).mockImplementationOnce(() => {
+      const transport = new FakePiTransport();
+      transport.state = {
+        ...transport.state,
+        provider: "synthetic-provider",
+        modelId: "unlisted-model",
+        thinkingLevel: harnessThinkingOptionIdSchema.parse("high"),
+      };
+      transports.push(transport);
+      return transport;
+    });
+
+    const inspection = await adapter.inspect({ cwd: "/synthetic", refresh: true });
+    if (inspection.status !== "ready") throw new Error(inspection.error.message);
+    const unlisted = inspection.catalog.models.find((model) =>
+      model.label.endsWith("unlisted-model"),
+    );
+    expect(unlisted?.supportedThinkingOptionIds).toContain("high");
     expect(transports[0]?.close).toHaveBeenCalledOnce();
     await adapter.close();
   });
@@ -879,6 +1236,35 @@ describe("Pi HarnessAdapter Session", () => {
     await adapter.close();
   });
 
+  it("does not publish Thinking support from an older cwd after a refresh", async () => {
+    const { adapter, dependencies, transports } = fixture();
+    const pending = Promise.withResolvers<null>();
+    const stale = adapter.inspect({ cwd: "/synthetic" });
+    transports[0]?.getAvailableThinkingLevels.mockReturnValueOnce(pending.promise);
+
+    const refreshed = await adapter.inspect({ cwd: "/other", refresh: true });
+    expect(refreshed).toMatchObject({
+      status: "ready",
+      capabilities: { configuration: { selectThinkingOption: true } },
+    });
+    pending.resolve(null);
+    await expect(stale).resolves.toMatchObject({
+      status: "ready",
+      capabilities: { configuration: { selectThinkingOption: false } },
+    });
+    await expect(adapter.inspect({ cwd: "/other" })).resolves.toBe(refreshed);
+    await expect(adapter.open({ kind: "create", cwd: "/other" })).resolves.toMatchObject({
+      ok: true,
+      value: { capabilities: { configuration: { selectThinkingOption: true } } },
+    });
+    await expect(adapter.inspect({ cwd: "/synthetic" })).resolves.toMatchObject({
+      status: "ready",
+      capabilities: { configuration: { selectThinkingOption: true } },
+    });
+    expect(dependencies.createTransport).toHaveBeenCalledTimes(3);
+    await adapter.close();
+  });
+
   it("falls back inspect cwd when Host omits cwd or supplies the filesystem root", async () => {
     const { adapter, dependencies } = fixture();
     const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue("/");
@@ -944,8 +1330,30 @@ describe("Pi HarnessAdapter Session", () => {
     await adapter.close();
   });
 
-  it("assigns unified Draft Thinking options from Model reasoning metadata", async () => {
+  it("assigns per-Model Draft Thinking options from reported and Model metadata", async () => {
     const { adapter, dependencies, transports } = fixture();
+    vi.mocked(dependencies.createTransport).mockImplementationOnce((options) => {
+      const transport = new FakePiTransport();
+      transport.options = options;
+      transport.getAvailableModels.mockResolvedValueOnce([
+        { provider: "synthetic-provider", id: "synthetic-model", reasoning: true },
+        { provider: "synthetic-provider", id: "alternate-model", reasoning: false },
+        {
+          provider: "synthetic-provider",
+          id: "mapped-model",
+          reasoning: true,
+          supportedThinkingOptionIds: [
+            harnessThinkingOptionIdSchema.parse("off"),
+            harnessThinkingOptionIdSchema.parse("low"),
+            harnessThinkingOptionIdSchema.parse("high"),
+            harnessThinkingOptionIdSchema.parse("xhigh"),
+          ],
+        },
+        { provider: "synthetic-provider", id: "unmapped-reasoner", reasoning: true },
+      ]);
+      transports.push(transport);
+      return transport;
+    });
 
     const inspection = await adapter.inspect({ cwd: "/synthetic" });
     if (inspection.status !== "ready") throw new Error(inspection.error.message);
@@ -955,7 +1363,15 @@ describe("Pi HarnessAdapter Session", () => {
         supportedThinkingOptionIds: ["off"],
       }),
       expect.objectContaining({
+        label: "synthetic-provider / mapped-model",
+        supportedThinkingOptionIds: ["off", "low", "high", "xhigh"],
+      }),
+      expect.objectContaining({
         label: "synthetic-provider / synthetic-model",
+        supportedThinkingOptionIds: ["off", "low", "high"],
+      }),
+      expect.objectContaining({
+        label: "synthetic-provider / unmapped-reasoner",
         supportedThinkingOptionIds: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
       }),
     ]);
@@ -1692,6 +2108,99 @@ describe("Pi HarnessAdapter Session", () => {
     await session.close();
   });
 
+  it("publishes a deferred autonomous completion after the prior user Turn finishes its identity read", async () => {
+    const { adapter, transports } = fixture();
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute(textTurn("USER_STEER_MARKER"));
+    const transport = transports[0];
+    if (!transport) throw new Error("Missing transport");
+    let release = (): void => undefined;
+    let reading = false;
+    transport.getEntries.mockImplementationOnce(async () => {
+      reading = true;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return structuredClone(transport.history);
+    });
+    transport.succeed("USER_RESPONSE_MARKER");
+    // RPC replays synchronously before the requested promise's .then can mark settling.
+    const child = gotgenesRecord({
+      id: "next-run-child",
+      type: "Explore",
+      description: "Autonomous child",
+      status: "completed",
+      isBackground: true,
+      toolUses: 1,
+    });
+    if (!child) throw new Error("Invalid child fixture");
+    transport.gotgenesHandler?.([child], "autonomous");
+    await vi.waitFor(() => expect(reading).toBe(true));
+    const autonomous = autonomousTurn("deferred-entry", {
+      status: "succeeded",
+      text: "AUTONOMOUS_MARKER",
+    });
+    transport.autonomous({
+      ...autonomous,
+      events: [
+        {
+          type: "tool.started",
+          callId: "new-call",
+          toolName: "subagent",
+          arguments: { description: "Autonomous child" },
+        },
+        {
+          type: "tool.completed",
+          callId: "new-call",
+          toolName: "subagent",
+          isError: false,
+          result: {
+            details: {
+              agentId: "next-run-child",
+              displayName: "Explore",
+              subagentType: "Explore",
+              description: "Autonomous child",
+              status: "background",
+            },
+          },
+        },
+        ...autonomous.events,
+      ],
+    });
+    release();
+    const events = [];
+    while (events.filter((event) => event.type === "turn.completed").length < 2)
+      events.push(await nextEvent(iterator));
+    const completions = events.filter((event) => event.type === "turn.completed");
+    expect(completions[0]).toMatchObject({
+      turnId: "USER_STEER_MARKER",
+      nativeTurnRef: { nativeTurnKey: "synthetic-user-1" },
+      outcome: { status: "succeeded" },
+    });
+    expect(completions[0]?.outcome).not.toHaveProperty("checkpoint");
+    expect(completions[1]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "deferred-entry" },
+      outcome: { status: "succeeded" },
+    });
+    const userMessages = events.filter(
+      (event) => event.type === "item.completed" && event.turnId === "USER_STEER_MARKER",
+    );
+    expect(JSON.stringify(userMessages)).toContain("USER_RESPONSE_MARKER");
+    expect(JSON.stringify(userMessages)).not.toContain("AUTONOMOUS_MARKER");
+    expect(events.some((event) => event.type === "session.faulted")).toBe(false);
+    const cards = events.filter(
+      (event) => event.type === "item.started" && event.item.type === "subagentDelegation",
+    );
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ turnId: completions[1]?.turnId });
+    expect(cards[0]).not.toMatchObject({ turnId: "USER_STEER_MARKER" });
+    expect(cards[0]).toMatchObject({
+      item: { subagents: [{ description: "Autonomous child", status: "completed" }] },
+    });
+    await adapter.close();
+  });
+
   it("faults instead of merging an autonomous callback with a requested Host Turn", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -1877,6 +2386,247 @@ describe("Pi HarnessAdapter Session", () => {
     await session.close();
   });
 
+  it("keeps native response Item identities across live output, history, and cold replay", async () => {
+    const { adapter, transports } = fixture();
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    const liveIds: string[][] = [];
+    for (const ordinal of [1, 2]) {
+      const turnId = hostTurnIdSchema.parse(`native-identity-${ordinal}`);
+      const projector = new CodexTurnProjector({
+        threadId: "pi-thread",
+        turnId,
+        cwd: "/workspace",
+        startedAtMs: 0,
+      });
+      const visibleMessageIds = new Set<string>();
+      await session.execute(textTurn(turnId));
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake transport was not created");
+      const responseId = `resp-native-${ordinal}`;
+      transport.event({
+        type: "reasoning.delta",
+        messageId: responseId,
+        nativeMessageIdentity: { responseId: responseId },
+        delta: "same reasoning",
+      });
+      transport.event({ type: "reasoning.completed", messageId: responseId });
+      transport.event({
+        type: "text.delta",
+        messageId: responseId,
+        nativeMessageIdentity: { responseId: responseId },
+        delta: "same answer",
+      });
+      transport.succeed("same answer");
+      const entry = transport.history.entries.at(-1);
+      if (!entry) throw new Error("Fake history has no Assistant entry");
+      entry.message = {
+        role: "assistant",
+        responseId,
+        stopReason: "stop",
+        content: [
+          { type: "thinking", thinking: "same reasoning" },
+          { type: "text", text: "same answer" },
+        ],
+      };
+      const ids: string[] = [];
+      for (;;) {
+        const event = await nextEvent(iterator);
+        if (
+          event.type === "turn.started" ||
+          event.type === "item.started" ||
+          event.type === "item.updated" ||
+          event.type === "item.completed" ||
+          event.type === "turn.completed"
+        ) {
+          for (const message of projector.project(event).messages) {
+            const params = message.params;
+            const item =
+              params && typeof params === "object" && !Array.isArray(params) ? params.item : null;
+            if (
+              item &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              item.type === "agentMessage" &&
+              typeof item.id === "string"
+            )
+              visibleMessageIds.add(item.id);
+          }
+        }
+        if (
+          event.type === "item.completed" &&
+          (event.snapshot.item.type === "agentMessage" ||
+            event.snapshot.item.type === "reasoning") &&
+          event.snapshot.item.text.length > 0
+        )
+          ids.push(event.snapshot.item.itemId);
+        if (event.type === "turn.completed") break;
+      }
+      expect(visibleMessageIds.size).toBe(1);
+      liveIds.push(ids);
+    }
+    const snapshot = await session.readSnapshot();
+    if (!snapshot.ok) throw new Error(snapshot.error.message);
+    const projectedIds = snapshot.value.turns.map((turn) =>
+      turn.items.map(({ item }) => item.itemId),
+    );
+    expect(projectedIds).toEqual(liveIds);
+    expect(new Set(liveIds.flat()).size).toBe(4);
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake transport was not created");
+    const cold = mapPiSnapshot(JSON.parse(JSON.stringify(transport.history)), {
+      sessionId: transport.state.sessionId,
+      model: null,
+    });
+    expect(cold.turns.map((turn) => turn.items.map(({ item }) => item.itemId))).toEqual(liveIds);
+    await session.close();
+  });
+
+  it.each(["text", "reasoning"] as const)(
+    "keeps native response lifecycles distinct after a %s-only preceding message",
+    async (firstKind) => {
+      const { adapter, transports } = fixture();
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      const turnId = hostTurnIdSchema.parse("native-boundaries");
+      const projector = new CodexTurnProjector({
+        threadId: "pi-thread",
+        turnId,
+        cwd: "/workspace",
+        startedAtMs: 0,
+      });
+      await session.execute(textTurn(turnId));
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake transport was not created");
+      transport.event({
+        type: firstKind === "text" ? "text.delta" : "reasoning.delta",
+        messageId: "response-a",
+        nativeMessageIdentity: { responseId: "response-a" },
+        delta: "first",
+      });
+      for (const [type, delta] of [
+        ["reasoning.delta", "think "],
+        ["text.delta", "answer"],
+        ["reasoning.delta", "more"],
+      ] as const) {
+        transport.event({
+          type,
+          messageId: "response-b",
+          nativeMessageIdentity: { responseId: "response-b" },
+          delta,
+        });
+      }
+      transport.succeed("answer");
+      const startedIds: string[] = [];
+      const completed: { type: string; text: string }[] = [];
+      const visibleIds = new Set<string>();
+      for (;;) {
+        const event = await nextEvent(iterator);
+        if (event.type === "item.started") startedIds.push(event.item.itemId);
+        if (
+          event.type === "item.completed" &&
+          (event.snapshot.item.type === "agentMessage" ||
+            event.snapshot.item.type === "reasoning") &&
+          event.snapshot.item.text.length > 0
+        )
+          completed.push({ type: event.snapshot.item.type, text: event.snapshot.item.text });
+        if (
+          event.type === "turn.started" ||
+          event.type === "item.started" ||
+          event.type === "item.updated" ||
+          event.type === "item.completed" ||
+          event.type === "turn.completed"
+        ) {
+          for (const message of projector.project(event).messages) {
+            const params = message.params;
+            const item =
+              params && typeof params === "object" && !Array.isArray(params) ? params.item : null;
+            if (
+              item &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              item.type === "agentMessage" &&
+              typeof item.id === "string"
+            )
+              visibleIds.add(item.id);
+          }
+        }
+        if (event.type === "turn.completed") break;
+      }
+      expect(new Set(startedIds).size).toBe(startedIds.length);
+      expect(completed).toEqual([
+        { type: firstKind === "text" ? "agentMessage" : "reasoning", text: "first" },
+        { type: "reasoning", text: "think more" },
+        { type: "agentMessage", text: "answer" },
+      ]);
+      expect(visibleIds.size).toBe(firstKind === "text" ? 2 : 1);
+      await session.close();
+    },
+  );
+
+  it.each(["succeeded", "cancelled", "failed"] as const)(
+    "closes a native reasoning-only response when the Turn is %s without an empty wire message",
+    async (status) => {
+      const { adapter, transports } = fixture();
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      const turnId = hostTurnIdSchema.parse("native-reasoning-terminal");
+      const projector = new CodexTurnProjector({
+        threadId: "pi-thread",
+        turnId,
+        cwd: "/workspace",
+        startedAtMs: 0,
+      });
+      await session.execute(textTurn(turnId));
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake transport was not created");
+      transport.event({
+        type: "reasoning.delta",
+        messageId: "response",
+        nativeMessageIdentity: { responseId: "response" },
+        delta: "thinking",
+      });
+      if (status === "failed") transport.fail(new Error("native failure"));
+      else transport.succeed("", status === "cancelled");
+      let reasoningOutcome: string | undefined;
+      const wireMessageIds: string[] = [];
+      for (;;) {
+        const event = await nextEvent(iterator);
+        if (event.type === "item.completed" && event.snapshot.item.type === "reasoning") {
+          reasoningOutcome = event.snapshot.outcome.status;
+        }
+        if (
+          event.type === "turn.started" ||
+          event.type === "item.started" ||
+          event.type === "item.updated" ||
+          event.type === "item.completed" ||
+          event.type === "turn.completed"
+        ) {
+          for (const message of projector.project(event).messages) {
+            const params = message.params;
+            const item =
+              params && typeof params === "object" && !Array.isArray(params) ? params.item : null;
+            if (
+              item &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              item.type === "agentMessage" &&
+              typeof item.id === "string"
+            )
+              wireMessageIds.push(item.id);
+          }
+        }
+        if (event.type === "turn.completed") {
+          expect(event.outcome.status).toBe(status);
+          break;
+        }
+      }
+      expect(reasoningOutcome).toBe(status);
+      expect(wireMessageIds).toEqual([]);
+      await session.close();
+    },
+  );
+
   it("keeps Assistant messages separate across interleaved Tool calls", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -1987,6 +2737,14 @@ describe("Pi HarnessAdapter Session", () => {
       type: "reasoning.delta",
       messageId: "reasoning-2",
       delta: "second analysis",
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: { item: { type: "agentMessage", text: "" } },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "agentMessage", text: "" },
     });
     const secondStarted = await nextEvent(iterator);
     expect(secondStarted).toMatchObject({ type: "item.started", item: { type: "reasoning" } });
@@ -2324,38 +3082,56 @@ describe("Pi HarnessAdapter Session", () => {
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
   });
 
-  it("applies a create Model before publishing state and starting the first Turn", async () => {
-    const { adapter, transports } = fixture();
-    const model = encodePiModelRef({
-      provider: "synthetic-provider",
-      id: "alternate-model",
-    });
-    const opened = await adapter.open({ kind: "create", cwd: "/synthetic", model });
-    if (!opened.ok) throw new Error(opened.error.message);
-    const session = opened.value;
-    const iterator = session.outputs[Symbol.asyncIterator]();
+  it.each([false, true])(
+    "applies a create Model before the first Turn (collision: %s)",
+    async (collision) => {
+      const native = { provider: "synthetic-provider/project", id: "alternate-model" };
+      const transport = new FakePiTransport();
+      transport.getAvailableModels.mockResolvedValue([
+        { ...native, reasoning: true, api: "openai-responses" },
+        ...(collision
+          ? [
+              {
+                provider: "synthetic-provider",
+                id: "project/alternate-model",
+                reasoning: true,
+                api: "openai-responses",
+              },
+            ]
+          : []),
+      ]);
+      const adapter = new PiAdapter({}, { createTransport: () => transport });
+      const model = harnessModelRefSchema.parse({
+        id: collision
+          ? `pi-model-v1.${Buffer.from(JSON.stringify([native.provider, native.id])).toString("base64url")}`
+          : "synthetic-provider/project/alternate-model",
+      });
+      const opened = await adapter.open({ kind: "create", cwd: "/synthetic", model });
+      if (!opened.ok) throw new Error(opened.error.message);
+      const session = opened.value;
+      const iterator = session.outputs[Symbol.asyncIterator]();
 
-    await expect(session.execute(textTurn("selected-first"))).resolves.toMatchObject({ ok: true });
-    expect(transports[0]?.selectModel).toHaveBeenCalledWith({
-      provider: "synthetic-provider",
-      id: "alternate-model",
-    });
-    expect(await nextEvent(iterator)).toMatchObject({
-      type: "session.state.changed",
-      state: {
-        effectiveModel: model,
-        effectiveThinkingOptionId: "low",
-        availableThinkingOptions: [
-          { id: "off", label: "Off" },
-          { id: "low", label: "Low" },
-        ],
-      },
-    });
-    expect((await nextEvent(iterator)).type).toBe("turn.started");
-    expect((await nextEvent(iterator)).type).toBe("item.started");
-    transports[0]?.succeed("done");
-    await session.close();
-  });
+      await expect(session.execute(textTurn("selected-first"))).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(transport.selectModel).toHaveBeenCalledWith(native);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.state.changed",
+        state: {
+          effectiveModel: model,
+          effectiveThinkingOptionId: "low",
+          availableThinkingOptions: [
+            { id: "off", label: "Off" },
+            { id: "low", label: "Low" },
+          ],
+        },
+      });
+      expect((await nextEvent(iterator)).type).toBe("turn.started");
+      expect((await nextEvent(iterator)).type).toBe("item.started");
+      transport.succeed("done");
+      await adapter.close();
+    },
+  );
 
   it("applies create Thinking and publishes Pi-corrected readback before the first Turn", async () => {
     const { adapter, transports } = fixture();
@@ -2599,6 +3375,405 @@ describe("Pi HarnessAdapter Session", () => {
       error: { code: "protocolError" },
     });
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
+  it("restarts an idle Pi Session on the same sessionFile to pick up newly configured Models, preserves busy Turns, and avoids retry loops on invalid Models", async () => {
+    const sessionDir = await mkdtemp(path.join(os.tmpdir(), "codexhost-pi-reload-"));
+    const persistedSessionFile = path.join(sessionDir, "pi-session.jsonl");
+    await writeFile(
+      persistedSessionFile,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "pi-session-1",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd: "/synthetic",
+      })}\n${JSON.stringify({
+        id: "user-1",
+        parentId: null,
+        type: "message",
+        message: { role: "user", content: [{ type: "text", text: "before-config-edit" }] },
+      })}\n`,
+      "utf8",
+    );
+    const transports: FakePiTransport[] = [];
+    const addedModel = {
+      provider: "cpa",
+      id: "gpt-6.3-astra",
+      reasoning: true,
+      api: "openai-codex-responses",
+    };
+    let configUpdated = false;
+    const dependencies: PiAdapterDependencies = {
+      createTransport: vi.fn((options: PiRpcSessionOptions) => {
+        const transport = new FakePiTransport();
+        transport.options = options;
+        transport.state = { ...transport.state, sessionFile: persistedSessionFile };
+        const hasNewModel = configUpdated;
+        transport.getAvailableModels.mockImplementation(async () =>
+          hasNewModel
+            ? [
+                {
+                  provider: "synthetic-provider",
+                  id: "synthetic-model",
+                  reasoning: true,
+                  api: "openai-codex-responses",
+                },
+                {
+                  provider: "synthetic-provider",
+                  id: "alternate-model",
+                  reasoning: false,
+                  api: "openai-codex-responses",
+                },
+                addedModel,
+              ]
+            : [
+                {
+                  provider: "synthetic-provider",
+                  id: "synthetic-model",
+                  reasoning: true,
+                  api: "openai-codex-responses",
+                },
+                {
+                  provider: "synthetic-provider",
+                  id: "alternate-model",
+                  reasoning: false,
+                  api: "openai-codex-responses",
+                },
+              ],
+        );
+        transport.getAvailableThinkingLevels.mockImplementation(async () =>
+          transport.state.modelId === "gpt-6.3-astra"
+            ? [
+                harnessThinkingOptionIdSchema.parse("off"),
+                harnessThinkingOptionIdSchema.parse("medium"),
+                harnessThinkingOptionIdSchema.parse("high"),
+              ]
+            : [
+                harnessThinkingOptionIdSchema.parse("off"),
+                harnessThinkingOptionIdSchema.parse("low"),
+                harnessThinkingOptionIdSchema.parse("high"),
+              ],
+        );
+        transport.selectModel.mockImplementation(async (model) => {
+          transport.state = {
+            ...transport.state,
+            fast: false,
+            provider: model.provider,
+            modelId: model.id,
+            thinkingLevel: harnessThinkingOptionIdSchema.parse(
+              model.id === "gpt-6.3-astra" ? "medium" : "high",
+            ),
+          };
+          return transport.state;
+        });
+        transport.usage = { totalTokens: hasNewModel ? 45 : 30 };
+        transports.push(transport);
+        return transport;
+      }),
+    };
+    const adapter = new PiAdapter({}, dependencies);
+    try {
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+
+      // Start the old session before models.json is updated.
+      await session.execute(textTurn("before-config-edit"));
+      await nextEvent(iterator); // session.state.changed
+      await nextEvent(iterator); // turn.started
+      await nextEvent(iterator); // item.started
+      transports[0]?.succeed("before-config-edit");
+      await nextEvent(iterator); // item.completed
+      await nextEvent(iterator); // turn.completed
+      await nextEvent(iterator); // session.usage.changed
+
+      // User adds cpa/gpt-6.3-astra and clicks Refresh in the UI.
+      configUpdated = true;
+      const refreshed = await adapter.inspect({ cwd: "/synthetic", refresh: true });
+      expect(refreshed.status).toBe("ready");
+      const newModelRef = encodePiModelRef(addedModel);
+
+      // Selecting the new Model while a Turn is active must NOT kill the running transport.
+      await session.execute(textTurn("busy-turn"));
+      await nextEvent(iterator); // turn.started
+      await nextEvent(iterator); // item.started
+      await expect(
+        session.execute({ type: "model.select", model: newModelRef }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: { code: "sessionBusy", retryable: true },
+      });
+      expect(transports[0]?.close).not.toHaveBeenCalled();
+      transports[0]?.succeed("busy-turn");
+      await nextEvent(iterator); // item.completed
+      await nextEvent(iterator); // turn.completed
+
+      // Once idle, switching to the newly added Model restarts on the same sessionFile and succeeds.
+      const transportCountBeforeSwitch = transports.length;
+      const selecting = session.execute({ type: "model.select", model: newModelRef });
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.state.changed",
+        state: {
+          effectiveModel: newModelRef,
+          effectiveThinkingOptionId: "medium",
+          availableThinkingOptions: [
+            { id: "off", label: "Off" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+          ],
+        },
+      });
+      await expect(selecting).resolves.toEqual({ ok: true, value: { completed: true } });
+      expect(await nextEvent(iterator)).toEqual({ type: "session.usage.changed", usage: null });
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { totalTokens: 45 },
+      });
+      expect(transports[0]?.close).toHaveBeenCalledTimes(1);
+      const restarted = transports[transportCountBeforeSwitch];
+      expect(restarted?.options?.sessionFile).toBe(persistedSessionFile);
+      expect(restarted?.options?.cwd).toBe("/synthetic");
+      expect(restarted?.selectModel).toHaveBeenCalledWith({
+        provider: "cpa",
+        id: "gpt-6.3-astra",
+      });
+
+      // A genuinely invalid Model restarts at most once, fails cleanly, and keeps the Session healthy.
+      const countBeforeInvalid = transports.length;
+      const invalidModelRef = encodePiModelRef({ provider: "cpa", id: "does-not-exist" });
+      await expect(
+        session.execute({ type: "model.select", model: invalidModelRef }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: { code: "invalidRequest" },
+      });
+      expect(transports.length).toBe(countBeforeInvalid + 1);
+      // Session remains usable on the restarted transport.
+      const afterInvalid = transports.at(-1);
+      expect(afterInvalid?.options?.sessionFile).toBe(persistedSessionFile);
+      await expect(
+        session.execute({
+          type: "model.select",
+          model: encodePiModelRef({ provider: "synthetic-provider", id: "alternate-model" }),
+        }),
+      ).resolves.toEqual({ ok: true, value: { completed: true } });
+
+      await session.close();
+    } finally {
+      await adapter.close();
+      await rm(sessionDir, { recursive: true, force: true });
+    }
+  });
+
+  it("guards Pi Model catalog reload against missing sessionFile, candidate faults, concurrent close failures, and unrecoverable Fast", async () => {
+    const sessionDir = await mkdtemp(path.join(os.tmpdir(), "codexhost-pi-reload-edge-"));
+    const existingFile = path.join(sessionDir, "persisted.jsonl");
+    const missingFile = path.join(sessionDir, "unflushed.jsonl");
+    await writeFile(
+      existingFile,
+      `${JSON.stringify({
+        type: "session",
+        version: 3,
+        id: "pi-session-1",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd: "/synthetic",
+      })}\n${JSON.stringify({
+        id: "user-1",
+        parentId: null,
+        type: "message",
+        message: { role: "user", content: [{ type: "text", text: "hi" }] },
+      })}\n`,
+      "utf8",
+    );
+    try {
+      // 1. Missing sessionFile on disk keeps baseline invalidRequest without closing or faulting.
+      const unpersistedTransports: FakePiTransport[] = [];
+      const unpersistedAdapter = new PiAdapter(
+        {},
+        {
+          createTransport: (options) => {
+            const transport = new FakePiTransport();
+            transport.options = options;
+            transport.state = { ...transport.state, sessionFile: missingFile };
+            unpersistedTransports.push(transport);
+            return transport;
+          },
+        },
+      );
+      const unpersistedSession = await openSession(unpersistedAdapter);
+      await unpersistedSession.readSnapshot();
+      await expect(
+        unpersistedSession.execute({
+          type: "model.select",
+          model: encodePiModelRef({ provider: "cpa", id: "unlisted" }),
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+      expect(unpersistedTransports).toHaveLength(1);
+      expect(unpersistedTransports[0]?.close).not.toHaveBeenCalled();
+      await expect(unpersistedSession.readSnapshot()).resolves.toMatchObject({ ok: true });
+      await unpersistedAdapter.close();
+
+      // 2. Candidate fault arriving right after getAvailableModels() must not install a faulted process.
+      const faultTransports: FakePiTransport[] = [];
+      const faultAdapter = new PiAdapter(
+        {},
+        {
+          createTransport: (options) => {
+            const transport = new FakePiTransport();
+            transport.options = options;
+            transport.state = { ...transport.state, sessionFile: existingFile };
+            if (faultTransports.length === 1) {
+              transport.getAvailableModels.mockImplementationOnce(async () => {
+                options.onFault?.(new PiRpcFaultError("protocolError", "candidate crashed"));
+                return [
+                  {
+                    provider: "synthetic-provider",
+                    id: "synthetic-model",
+                    reasoning: true,
+                    api: "openai-codex-responses",
+                  },
+                ];
+              });
+            }
+            faultTransports.push(transport);
+            return transport;
+          },
+        },
+      );
+      const faultSession = await openSession(faultAdapter);
+      const faultIterator = faultSession.outputs[Symbol.asyncIterator]();
+      await faultSession.readSnapshot();
+      await nextEvent(faultIterator); // session.state.changed
+      await expect(
+        faultSession.execute({
+          type: "model.select",
+          model: encodePiModelRef({ provider: "cpa", id: "missing" }),
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "protocolError" } });
+      expect(await nextEvent(faultIterator)).toMatchObject({
+        type: "session.faulted",
+        error: { code: "protocolError" },
+      });
+      expect(faultTransports[1]?.close).toHaveBeenCalled();
+      await faultAdapter.close();
+
+      // 3. Unrecoverable Fast after restart on an invalid selection publishes actual standard state.
+      const fastTransports: FakePiTransport[] = [];
+      const fastModel = {
+        provider: "openai-codex",
+        id: "gpt-5.4",
+        reasoning: true,
+        api: "openai-codex-responses",
+      };
+      const fastAdapter = new PiAdapter(
+        {},
+        {
+          createTransport: (options) => {
+            const transport = new FakePiTransport();
+            transport.options = options;
+            const fastSupported = fastTransports.length === 0;
+            transport.state = {
+              ...transport.state,
+              sessionFile: existingFile,
+              provider: fastModel.provider,
+              modelId: fastModel.id,
+              fast: false,
+            };
+            transport.supportsFastMode.mockResolvedValue(fastSupported);
+            transport.getAvailableModels.mockResolvedValue([fastModel]);
+            fastTransports.push(transport);
+            return transport;
+          },
+        },
+      );
+      const fastSession = await openSession(fastAdapter);
+      const fastIterator = fastSession.outputs[Symbol.asyncIterator]();
+      await fastSession.readSnapshot();
+      await nextEvent(fastIterator); // initial session.state.changed
+      const fastRef = encodePiModelRef({ ...fastModel, fast: true });
+      const baseRef = encodePiModelRef(fastModel);
+      await expect(fastSession.execute({ type: "model.select", model: fastRef })).resolves.toEqual({
+        ok: true,
+        value: { completed: true },
+      });
+      await nextEvent(fastIterator); // session.state.changed (fast)
+      await expect(
+        fastSession.execute({
+          type: "model.select",
+          model: encodePiModelRef({ provider: "cpa", id: "still-missing" }),
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+      let nextFastEvent = await nextEvent(fastIterator);
+      while (nextFastEvent.type === "session.usage.changed") {
+        nextFastEvent = await nextEvent(fastIterator);
+      }
+      expect(nextFastEvent).toMatchObject({
+        type: "session.state.changed",
+        state: { effectiveModel: baseRef },
+      });
+      await expect(fastSession.readSnapshot()).resolves.toMatchObject({
+        ok: true,
+        value: { state: { effectiveModel: baseRef } },
+      });
+      await fastAdapter.close();
+
+      // 4. Concurrent session.close() propagates old transport close failure instead of succeeding.
+      const closeTransports: FakePiTransport[] = [];
+      let failClose!: (error: Error) => void;
+      const closeAdapter = new PiAdapter(
+        {},
+        {
+          createTransport: (options) => {
+            const transport = new FakePiTransport();
+            transport.options = options;
+            transport.state = { ...transport.state, sessionFile: existingFile };
+            if (closeTransports.length === 0) {
+              transport.close.mockImplementationOnce(
+                () =>
+                  new Promise<void>((_resolve, reject) => {
+                    failClose = reject;
+                  }),
+              );
+            }
+            closeTransports.push(transport);
+            return transport;
+          },
+        },
+      );
+      const closeSession = await openSession(closeAdapter);
+      await closeSession.readSnapshot();
+      const selecting = closeSession.execute({
+        type: "model.select",
+        model: encodePiModelRef({ provider: "cpa", id: "unlisted" }),
+      });
+      await vi.waitFor(() => expect(failClose).toBeDefined());
+      // During restart, parent ownership remains intact (no duplicate cold-start Pi process).
+      const availableOnlyRead = await closeAdapter.subagents.readSnapshot({
+        parent: nativeSessionRefSchema.parse({
+          harnessId: "pi",
+          nativeSessionId: "pi-session-1",
+          locator: { sessionFile: existingFile },
+          formatVersion: 1,
+        }),
+        nativeSubagentId: piSubagentId({ runId: "run-1" }),
+        cwd: "/synthetic",
+        availableOnly: true,
+      });
+      expect(availableOnlyRead).toMatchObject({
+        ok: false,
+        error: {
+          code: "unsupported",
+          message: "Pi async Subagent inspection may update native state",
+        },
+      });
+      const closing = closeSession.close();
+      failClose(new Error("old pi process did not exit"));
+      await expect(closing).rejects.toThrow("old pi process did not exit");
+      await expect(selecting).resolves.toMatchObject({ ok: false });
+      expect(closeTransports).toHaveLength(1);
+    } finally {
+      await rm(sessionDir, { recursive: true, force: true });
+    }
   });
 
   it("rejects startup before Turn acceptance without lifecycle events", async () => {
@@ -3437,6 +4612,41 @@ describe("Pi HarnessAdapter Session", () => {
     await session.close();
   });
 
+  it("treats a rejected native Turn as cancelled after Abort was accepted", async () => {
+    const { adapter, transports } = fixture();
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute(textTurn("cancelled rejection"));
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    const transport = transports[0];
+
+    await expect(session.execute(cancelTurn("cancelled rejection"))).resolves.toEqual({
+      ok: true,
+      value: { cancellationRequested: true },
+    });
+    transport?.fail(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }));
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: { outcome: { status: "cancelled" } },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "turn.completed",
+      outcome: { status: "cancelled" },
+    });
+
+    await expect(session.execute(textTurn("continued after cancellation"))).resolves.toMatchObject({
+      ok: true,
+    });
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    transport?.succeed("continued");
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    await session.close();
+  });
+
   it("fails the Turn and faults the Session when Abort is rejected", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -3560,10 +4770,15 @@ describe("Pi HarnessAdapter Session", () => {
     expect(dependencies.createTransport).not.toHaveBeenCalled();
 
     await session.execute(textTurn("native-capabilities-only"));
-    expect(transports[0]?.options).toMatchObject({ cwd: "/synthetic" });
-    expect(transports[0]?.options).not.toHaveProperty("extensionPath");
-    transports[0]?.succeed("done");
-    await session.close();
+    const transport = transports[0];
+    if (!transport) throw new Error("Missing transport");
+    expect(transport.options).toMatchObject({ cwd: "/synthetic" });
+    expect(transport.options).not.toHaveProperty("extensionPath");
+    transport.succeed("done");
+    transport.close.mockRejectedValueOnce(new Error("synthetic close failure"));
+    await expect(session.close()).rejects.toThrow("synthetic close failure");
+    await expect(session.close()).resolves.toBeUndefined();
+    expect(transport.close).toHaveBeenCalledTimes(2);
   });
 
   it("does not create a transport for unused prewarm and closes idempotently", async () => {
@@ -3579,5 +4794,77 @@ describe("Pi HarnessAdapter Session", () => {
       undefined,
       undefined,
     ]);
+  });
+
+  it("reads a persisted Pi Session snapshot cold from disk without creating a transport", async () => {
+    const cwd = await realpath(await mkdtemp(path.join(os.tmpdir(), "codexhost-pi-cold-read-")));
+    const sessionFile = path.join(cwd, "cold.jsonl");
+    const history = sourceHistory();
+    const { adapter, dependencies } = fixture();
+    try {
+      await writeFile(
+        sessionFile,
+        [{ type: "session", version: 3, id: "cold-session", cwd }, ...history.entries]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n") + "\n",
+      );
+      const nativeRef = nativeSessionRefSchema.parse({
+        harnessId: "pi",
+        nativeSessionId: "cold-session",
+        locator: { sessionFile },
+        formatVersion: 1,
+      });
+      await expect(adapter.readSnapshot({ nativeRef, cwd })).resolves.toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            { nativeTurnRef: { nativeTurnKey: "source-user-1" } },
+            { nativeTurnRef: { nativeTurnKey: "source-user-2" } },
+          ],
+        },
+      });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "pi",
+            nativeSessionId: "wrong-session",
+            locator: { sessionFile },
+            formatVersion: 1,
+          }),
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "sessionNotFound" } });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "pi",
+            nativeSessionId: "missing",
+            locator: { sessionFile: path.join(cwd, "missing.jsonl") },
+            formatVersion: 1,
+          }),
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "sessionNotFound" } });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "pi",
+            nativeSessionId: "no-locator",
+            formatVersion: 1,
+          }),
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "unsupported" } });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: { harnessId: "pi", nativeSessionId: "" } as never,
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+      expect(dependencies.createTransport).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

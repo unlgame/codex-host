@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  FileDiffInfo,
   ModelInfo,
   OpenCodeClient,
   OpenCodeEvent,
@@ -14,11 +17,13 @@ import {
   type HostEvent,
 } from "@codexhost/harness-adapter";
 import { CodexTurnProjector } from "@codexhost/protocol-core";
-import { harnessModelCatalogSchema, hostTurnIdSchema } from "@codexhost/shared-contracts";
-import { encodeOpenCodeVariant } from "../src/model-catalog.js";
-import { openCodeMajor } from "../src/version.js";
-import { assistantItems, projectHistory, readMessages } from "../src/v2/history.js";
+import { hostTurnIdSchema, nativeCheckpointRefSchema } from "@codexhost/shared-contracts";
+import { encodeOpenCodeModelRef, encodeOpenCodeVariant } from "../src/model-catalog.js";
+import { openCodeMajor, openCodeVersion } from "../src/version.js";
+import { assistantItems, projectHistory, readHistory, readMessages } from "../src/v2/history.js";
 import { v2Catalog, v2Locator, v2Permissions, v2Ref, v2State } from "../src/v2/state.js";
+import { V2Adapter } from "../src/v2/adapter.js";
+import { V2Connection } from "../src/v2/connection.js";
 import { V2Session } from "../src/v2/session.js";
 import { v2UsageRequest } from "../src/v2/usage.js";
 import { formInteraction, replyInteraction } from "../src/v2/interactions.js";
@@ -32,11 +37,11 @@ const info: SessionInfo = {
   cost: 0,
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
 };
-const user = (id = "user"): SessionMessageInfo => ({
+const user = (id = "user", turnId: string | null = "host-turn"): SessionMessageInfo => ({
   id,
   type: "user",
   text: id,
-  metadata: { "codexhost.turnId": "host-turn" },
+  ...(turnId !== null ? { metadata: { "codexhost.turnId": turnId } } : {}),
   time: { created: 1 },
 });
 const assistant = (text: string): SessionMessageAssistant => ({
@@ -49,11 +54,13 @@ const assistant = (text: string): SessionMessageAssistant => ({
 });
 const idle = (
   outcome: "succeeded" | "failed" | "interrupted" = "succeeded",
-): SessionMessageInfo => ({ id: "idle", type: "idle", time: { created: 3 }, outcome });
-const catalog = harnessModelCatalogSchema.parse({ models: [], thinkingOptions: [] });
+  id = "idle",
+): SessionMessageInfo => ({ id, type: "idle", time: { created: 3 }, outcome });
+const models = v2Catalog([], null);
 const sessions: V2Session[] = [];
 afterEach(async () => {
   await Promise.all(sessions.splice(0).map((s) => s.close()));
+  vi.restoreAllMocks();
 });
 
 function fixture() {
@@ -66,6 +73,7 @@ function fixture() {
     messages.push(user());
     return { id: "inbox" };
   });
+  const compact = vi.fn(async () => ({ id: "compact" }));
   const interrupt = vi.fn(async () => ({ interrupted: true }));
   const client = {
     event: {
@@ -79,9 +87,10 @@ function fixture() {
       get: vi.fn(async () => structuredClone(info)),
       active: vi.fn(async () => ({})),
       prompt,
+      compact,
       interrupt,
       form: { list: vi.fn(async () => []) },
-      diff: vi.fn(async () => []),
+      diff: vi.fn(async (): Promise<FileDiffInfo[]> => []),
     },
     permission: { list: vi.fn(async (): Promise<PermissionRequest[]> => []), reply: vi.fn() },
   };
@@ -90,7 +99,7 @@ function fixture() {
     client as unknown as OpenCodeClient,
     connection,
     info,
-    catalog,
+    models,
     "default",
     64_000,
     () => {},
@@ -130,6 +139,7 @@ function fixture() {
     events,
     usage,
     prompt,
+    compact,
     interrupt,
     emit,
     start,
@@ -139,14 +149,23 @@ function fixture() {
 }
 
 describe("OpenCode protocol versions", () => {
+  it("keeps the reported version when the CLI prefixes it", () => {
+    expect(openCodeVersion("opencode v2.4.1")).toBe("2.4.1");
+    expect(openCodeVersion("CLI 2.4.1")).toBe("2.4.1");
+    expect(openCodeVersion("1.19.6")).toBe("1.19.6");
+    expect(openCodeVersion("0.15.0")).toBe("0.15.0");
+    expect(openCodeVersion("3.0.0")).toBe("3.0.0");
+  });
   it.each([
     ["1.18.25\n", 1],
     ["opencode v2.0.16\n", 2],
     ["2.0.0-beta.1", 2],
+    ["CLI 2.4.1", 2],
+    ["cli 2.4.1\n", 2],
   ])("identifies %s", (text, major) => {
     expect(openCodeMajor(String(text))).toBe(major);
   });
-  it.each(["3.0.0", "0.9.0", "opencode v2", "warning\n2.0.16"])(
+  it.each(["3.0.0", "0.9.0", "opencode v2", "warning\n2.0.16", "CLI 3.0.0"])(
     "rejects unknown version %s",
     (text) => {
       expect(() => openCodeMajor(text)).toThrow("Unsupported");
@@ -273,9 +292,144 @@ describe("OpenCode v2 native history", () => {
     list.mockResolvedValue({ data: [], cursor: { next: "page" } });
     await expect(readMessages(client, "session")).rejects.toThrow("did not advance");
   });
+  it("starts a new turn on distinct codexhost.turnId or manual compaction after an incomplete turn", () => {
+    const snapshot = projectHistory(
+      info,
+      [
+        user("u1", "turn-1"),
+        { ...assistant("cut off"), id: "a1" },
+        user("u2", "turn-2"),
+        {
+          id: "c-auto",
+          type: "compaction",
+          reason: "auto",
+          status: "completed",
+          summary: "",
+          recent: "",
+          time: { created: 2 },
+        },
+        { ...assistant("recovered"), id: "a2" },
+        idle("succeeded", "idle-2"),
+        user("native-1", null),
+        user("native-steered", null),
+        { ...assistant("native cut off"), id: "a3" },
+        {
+          id: "c-manual",
+          type: "compaction",
+          reason: "manual",
+          status: "completed",
+          summary: "",
+          recent: "",
+          time: { created: 4 },
+        },
+        idle("succeeded", "idle-4"),
+        user("native-2", null),
+        { ...assistant("native cut off 2"), id: "a4" },
+        user("u3", "turn-3"),
+        { ...assistant("host after native"), id: "a5" },
+        idle("succeeded", "idle-5"),
+      ],
+      100,
+    );
+    expect(snapshot.turns).toHaveLength(6);
+    expect(snapshot.turns[0]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "u1" },
+      input: [{ text: "u1" }],
+      outcome: { status: "unknown" },
+    });
+    expect(snapshot.turns[0]?.checkpoint).toBeUndefined();
+    expect(snapshot.turns[1]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "u2" },
+      input: [{ text: "u2" }],
+      outcome: { status: "succeeded" },
+      checkpoint: { checkpointId: "idle-2" },
+    });
+    expect(snapshot.turns[1]?.items.map(({ item }) => item.type)).toEqual([
+      "contextCompaction",
+      "agentMessage",
+    ]);
+    expect(snapshot.turns[2]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "native-1" },
+      input: [{ text: "native-1" }, { text: "native-steered" }],
+      outcome: { status: "unknown" },
+    });
+    expect(snapshot.turns[3]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "c-manual" },
+      input: [],
+      outcome: { status: "succeeded" },
+      checkpoint: { checkpointId: "idle-4" },
+    });
+    expect(snapshot.turns[3]?.items.map(({ item }) => item.type)).toEqual(["contextCompaction"]);
+    expect(snapshot.turns[4]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "native-2" },
+      input: [{ text: "native-2" }],
+      outcome: { status: "unknown" },
+    });
+    expect(snapshot.turns[5]).toMatchObject({
+      nativeTurnRef: { nativeTurnKey: "u3" },
+      input: [{ text: "u3" }],
+      outcome: { status: "succeeded" },
+      checkpoint: { checkpointId: "idle-5" },
+    });
+  });
+  it("skips session.diff for turns in skipDiffTurnKeys while loading diffs for other completed turns", async () => {
+    const messages: SessionMessageInfo[] = [
+      user("u1", "turn-1"),
+      { ...assistant("first"), id: "a1", snapshot: { files: ["old.ts"] } },
+      idle("succeeded", "idle-1"),
+      user("u2", "turn-2"),
+      { ...assistant("second"), id: "a2", snapshot: { files: ["new.ts"] } },
+      idle("succeeded", "idle-2"),
+    ];
+    const diff = vi.fn(async (): Promise<FileDiffInfo[]> => [
+      {
+        file: "new.ts",
+        patch: "@@ -0,0 +1 @@\n+x\n",
+        additions: 1,
+        deletions: 0,
+        status: "added",
+      },
+    ]);
+    const client = {
+      message: { list: vi.fn(async () => ({ data: messages, cursor: {} })) },
+      session: { diff },
+    } as unknown as OpenCodeClient;
+    const { snapshot } = await readHistory(client, info, 100, models.index, new Set(["u1"]));
+    expect(diff).toHaveBeenCalledTimes(1);
+    expect(diff).toHaveBeenCalledWith({ sessionID: info.id, from: "u2" });
+    expect(snapshot.turns[0]?.items.some(({ item }) => item.type === "fileChange")).toBe(false);
+    expect(snapshot.turns[1]?.items.some(({ item }) => item.type === "fileChange")).toBe(true);
+  });
 });
 
 describe("OpenCode v2 Session lifecycle", () => {
+  it.each(["at completion", "after completion"])("publishes the native title %s", async (when) => {
+    const f = fixture();
+    const placeholder = "New session - 2026-11-21T12:00:00.000Z";
+    const title = "Explain the host protocol";
+    f.client.session.get.mockResolvedValue({ ...info, title: placeholder });
+    await f.start();
+    expect(f.session.capabilities.nativeAutoTitle).toBe(true);
+    expect((await f.turn()).ok).toBe(true);
+    if (when === "at completion") f.client.session.get.mockResolvedValue({ ...info, title });
+    f.messages.push(assistant("Done."), idle());
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+
+    if (when === "after completion") {
+      f.emit("session.renamed", { title: placeholder });
+      f.emit("session.renamed", { sessionID: "other", title: "Other Session" });
+      f.emit("session.renamed", { title });
+    }
+    await vi.waitFor(() =>
+      expect(
+        f.events.filter(
+          (output) => output.kind === "event" && output.event.type === "session.title.changed",
+        ),
+      ).toEqual([{ kind: "event", event: { type: "session.title.changed", title } }]),
+    );
+  });
+
   it.each([false, true])(
     "completes reasoning and text with independent ordinals (before admission: %s)",
     async (beforeAdmission) => {
@@ -504,6 +658,128 @@ describe("OpenCode v2 Session lifecycle", () => {
     expect(started).toBeGreaterThanOrEqual(beforeOutput);
     expect(started).toBeLessThan(streamed);
   });
+  it.each([
+    [
+      "hidden body with reasoning start",
+      "session.reasoning.started",
+      800,
+      400,
+      1000,
+      21000,
+      31000,
+      "think",
+    ],
+    [
+      "sample-like observed reasoning",
+      "session.reasoning.delta",
+      477,
+      423,
+      1794764248416,
+      1794764252308,
+      1794764256401,
+      "think",
+    ],
+    ["unobserved positive reasoning", undefined, 800, 400, 1000, 21000, 31000, "think"],
+    ["known-zero text", undefined, 0, 400, 1000, 21000, 31000, "think"],
+    ["empty reasoning delta", "session.reasoning.delta", 800, 400, 1000, 21000, 31000, ""],
+  ] as const)(
+    "only times a reliable reasoning-inclusive boundary: %s",
+    async (_name, reasoningEvent, reasoning, output, first, text, streamed, delta) => {
+      const f = fixture();
+      await f.start();
+      await f.turn();
+      const now = vi.spyOn(Date, "now").mockReturnValue(first);
+      try {
+        f.emit("session.step.started", { assistantMessageID: "assistant" });
+        if (reasoningEvent)
+          f.emit(reasoningEvent, {
+            assistantMessageID: "assistant",
+            ordinal: 0,
+            ...(reasoningEvent === "session.reasoning.delta" ? { delta } : {}),
+          });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        now.mockReturnValue(text);
+        f.emit("session.text.delta", {
+          assistantMessageID: "assistant",
+          ordinal: 0,
+          delta: "answer",
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        f.messages.push({
+          ...assistant("answer"),
+          time: { created: first - 500, streamed, completed: streamed + 68000 },
+          tokens: { input: 1, output, reasoning, cache: { read: 0, write: 0 } },
+        });
+        f.emit("session.step.ended", { assistantMessageID: "assistant" });
+      } finally {
+        now.mockRestore();
+      }
+      const requests = () => f.usage.filter((e) => e.type === "usage.request");
+      await vi.waitFor(() => expect(requests()).toHaveLength(1));
+      const request = requests()[0];
+      expect(request).toMatchObject({
+        request: { outputTokens: output + reasoning, reasoningOutputTokens: reasoning },
+      });
+      if (reasoning === 0 || (reasoningEvent && delta))
+        expect(request).toMatchObject({
+          request: { startedAtMs: reasoningEvent ? first : text, completedAtMs: streamed },
+        });
+      else {
+        expect(request).not.toHaveProperty("request.startedAtMs");
+        expect(request).not.toHaveProperty("request.completedAtMs");
+      }
+      // Reconciliation and repeated completion notifications must not publish the step twice.
+      f.messages.push(idle());
+      f.emit("session.step.ended", { assistantMessageID: "assistant" });
+      f.emit("session.execution.succeeded");
+      await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+      expect(requests()).toHaveLength(1);
+    },
+  );
+
+  it("does not reuse reasoning provenance across steps or poison later known-zero text", async () => {
+    const f = fixture();
+    await f.start();
+    await f.turn();
+    const requests = () => f.usage.filter((e) => e.type === "usage.request");
+    for (const [index, reasoning] of [800, 800, 0].entries()) {
+      const id = `step-${index}`;
+      const first = 1000 + index * 40000;
+      const now = vi.spyOn(Date, "now").mockReturnValue(first);
+      try {
+        f.emit("session.step.started", { assistantMessageID: id });
+        if (index === 0)
+          f.emit("session.reasoning.started", { assistantMessageID: id, ordinal: 0 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        now.mockReturnValue(first + 20000);
+        f.emit("session.text.delta", { assistantMessageID: id, ordinal: 0, delta: "answer" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        f.messages.push({
+          ...assistant("answer"),
+          id,
+          time: { created: first - 500, streamed: first + 30000 },
+          tokens: { input: 1, output: 400, reasoning, cache: { read: 0, write: 0 } },
+        });
+        f.emit("session.step.ended", { assistantMessageID: id });
+      } finally {
+        now.mockRestore();
+      }
+      await vi.waitFor(() => expect(requests()).toHaveLength(index + 1));
+    }
+    expect(requests()[0]).toMatchObject({
+      request: { outputTokens: 1200, startedAtMs: 1000, completedAtMs: 31000 },
+    });
+    expect(requests()[1]).toMatchObject({ request: { outputTokens: 1200 } });
+    expect(requests()[1]).not.toHaveProperty("request.startedAtMs");
+    expect(requests()[1]).not.toHaveProperty("request.completedAtMs");
+    expect(requests()[2]).toMatchObject({
+      request: { outputTokens: 400, startedAtMs: 101000, completedAtMs: 111000 },
+    });
+    f.messages.push(idle());
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+  });
+
   it("restores recent CH and updates it before tool waits end, retaining it at Turn completion", async () => {
     const f = fixture();
     f.messages.push(
@@ -617,12 +893,25 @@ describe("OpenCode v2 Session lifecycle", () => {
         tokens: { input: 1, output: 8, reasoning: 0, cache: { read: 0, write: 0 } },
       },
       false,
-      1_000,
+      { firstOutputAtMs: 1_000, reasoningObserved: false },
     );
     expect(request).toMatchObject({ outputTokens: 8 });
     expect(request).not.toHaveProperty("startedAtMs");
     expect(request).not.toHaveProperty("completedAtMs");
   });
+  it("does not treat a missing native reasoning count as known zero", () => {
+    const message = {
+      ...assistant("answer"),
+      time: { created: 1, streamed: 31000 },
+      tokens: { input: 1, output: 400, reasoning: 0, cache: { read: 0, write: 0 } },
+    };
+    // OpenCode requires reasoning in its token schema; a malformed response stays unusable.
+    Reflect.deleteProperty(message.tokens, "reasoning");
+    expect(() =>
+      v2UsageRequest(message, false, { firstOutputAtMs: 21000, reasoningObserved: false }),
+    ).toThrow();
+  });
+
   it("rejects concurrent starts and emits no lifecycle for rejected admission", async () => {
     const f = fixture();
     await f.start();
@@ -687,6 +976,421 @@ describe("OpenCode v2 Session lifecycle", () => {
     await vi.waitFor(() => expect(f.client.permission.list).toHaveBeenCalled());
     expect(f.events.filter((e) => e.kind === "interaction")).toHaveLength(1);
   });
+
+  it("continues after an incomplete turn and skips baseline diffs during start and reconciliation", async () => {
+    const f = fixture();
+    f.messages.push(
+      user("u0", "turn-0"),
+      { ...assistant("old edit"), id: "a0", snapshot: { files: ["old.ts"] } },
+      idle("succeeded", "idle-0"),
+      user("u1", "turn-1"),
+      { ...assistant("cut off"), id: "a1" },
+    );
+    f.client.session.diff.mockResolvedValue([
+      {
+        file: "new.ts",
+        patch: "@@ -0,0 +1 @@\n+ok\n",
+        additions: 1,
+        deletions: 0,
+        status: "added",
+      },
+    ]);
+    await f.start();
+    expect((await f.turn()).ok).toBe(true);
+    expect(f.client.session.diff).not.toHaveBeenCalled();
+
+    f.messages.push({ ...assistant("recovered"), id: "a2", snapshot: { files: ["new.ts"] } });
+    f.emit("session.updated");
+    await vi.waitFor(() =>
+      expect(f.events).toContainEqual(
+        expect.objectContaining({
+          kind: "event",
+          event: expect.objectContaining({ type: "item.started" }),
+        }),
+      ),
+    );
+    expect(f.client.session.diff).not.toHaveBeenCalled();
+
+    f.messages.push(idle("succeeded", "idle-2"));
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(f.completed()[0]).toMatchObject({ event: { outcome: { status: "succeeded" } } });
+    expect(f.client.session.diff).toHaveBeenCalledTimes(1);
+    expect(f.client.session.diff).toHaveBeenCalledWith({ sessionID: info.id, from: "user" });
+
+    const snapshot = await f.session.readSnapshot();
+    expect(snapshot.ok).toBe(true);
+    if (!snapshot.ok) throw new Error("Expected snapshot");
+    expect(snapshot.value.turns.map((t) => t.outcome.status)).toEqual([
+      "succeeded",
+      "unknown",
+      "succeeded",
+    ]);
+    expect(snapshot.value.turns[1]?.checkpoint).toBeUndefined();
+    expect(snapshot.value.turns[2]?.checkpoint?.checkpointId).toBe("idle-2");
+  });
+
+  it("allows manual /compact after an incomplete turn", async () => {
+    const f = fixture();
+    f.messages.push(user("u1", "turn-1"), { ...assistant("cut off"), id: "a1" });
+    f.compact.mockImplementationOnce(async () => {
+      f.messages.push({
+        id: "compact-1",
+        type: "compaction",
+        reason: "manual",
+        status: "completed",
+        summary: "",
+        recent: "",
+        time: { created: 4 },
+      });
+      return { id: "compact" };
+    });
+    await f.start();
+    const result = await f.session.commands.execute({
+      commandId: "opencode.compact",
+      turnId: hostTurnIdSchema.parse("compact-turn"),
+    });
+    expect(result).toEqual({ ok: true, value: { turnId: "compact-turn" } });
+    f.messages.push(idle("succeeded", "idle-compact"));
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(f.completed()[0]).toMatchObject({ event: { outcome: { status: "succeeded" } } });
+    const snapshot = await f.session.readSnapshot();
+    expect(snapshot.ok && snapshot.value.turns.map((t) => t.outcome.status)).toEqual([
+      "unknown",
+      "succeeded",
+    ]);
+  });
+
+  it("completes contextCompaction live once completed or failed while keeping running compactions open", async () => {
+    const f = fixture();
+    await f.start();
+    expect((await f.turn()).ok).toBe(true);
+
+    const runningCompaction: SessionMessageInfo = {
+      id: "compact-auto",
+      type: "compaction",
+      reason: "auto",
+      status: "running",
+      summary: "",
+      recent: "",
+      time: { created: 2 },
+    };
+    f.messages.push(runningCompaction);
+    f.emit("session.compaction.started");
+
+    const compactionEvents = (itemId: string) =>
+      f.events.filter(
+        (output) =>
+          output.kind === "event" &&
+          ((output.event.type === "item.started" && output.event.item.itemId === itemId) ||
+            (output.event.type === "item.completed" &&
+              output.event.snapshot.item.itemId === itemId)),
+      );
+
+    await vi.waitFor(() => expect(compactionEvents("compact-auto")).toHaveLength(1));
+    expect(compactionEvents("compact-auto")[0]).toMatchObject({
+      event: {
+        type: "item.started",
+        item: { type: "contextCompaction", itemId: "compact-auto" },
+      },
+    });
+    // Cold history projection still classifies an unfinished running compaction as cancelled.
+    expect(projectHistory(info, [user(), runningCompaction], 100).turns[0]?.items[0]).toMatchObject(
+      {
+        item: { type: "contextCompaction", itemId: "compact-auto" },
+        outcome: { status: "cancelled", reason: "Compaction is incomplete" },
+      },
+    );
+
+    // Compaction finishes and the turn proceeds to editing a file before idle.
+    f.messages[f.messages.length - 1] = {
+      ...runningCompaction,
+      status: "completed",
+    };
+    f.messages.push({
+      ...assistant("Editing now"),
+      id: "assistant-after-compact",
+      content: [
+        {
+          type: "tool",
+          id: "call-edit",
+          name: "edit",
+          time: { created: 3 },
+          state: { status: "running", input: { path: "a.ts" } },
+        },
+        { type: "text", text: "Editing now" },
+      ],
+    });
+    f.emit("session.compaction.ended");
+
+    await vi.waitFor(() => expect(compactionEvents("compact-auto")).toHaveLength(2));
+    expect(f.completed()).toHaveLength(0);
+    expect(compactionEvents("compact-auto")[1]).toMatchObject({
+      event: {
+        type: "item.completed",
+        snapshot: {
+          item: { type: "contextCompaction", itemId: "compact-auto" },
+          outcome: { status: "succeeded" },
+        },
+      },
+    });
+
+    // A compaction that is already failed when observed completes immediately with its error.
+    f.messages.push({
+      id: "compact-fail",
+      type: "compaction",
+      reason: "auto",
+      status: "failed",
+      error: { type: "provider", message: "compaction failed" },
+      time: { created: 4 },
+    });
+    f.emit("session.compaction.failed");
+    await vi.waitFor(() => expect(compactionEvents("compact-fail")).toHaveLength(2));
+    expect(f.completed()).toHaveLength(0);
+    expect(compactionEvents("compact-fail")[1]).toMatchObject({
+      event: {
+        type: "item.completed",
+        snapshot: {
+          item: { type: "contextCompaction", itemId: "compact-fail" },
+          outcome: { status: "failed", error: { message: "compaction failed" } },
+        },
+      },
+    });
+
+    // Turn completion must not duplicate item.completed for already-settled compactions.
+    f.messages.push(idle());
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(compactionEvents("compact-auto")).toHaveLength(2);
+    expect(compactionEvents("compact-fail")).toHaveLength(2);
+  });
+});
+
+describe("OpenCode v2 Adapter open", () => {
+  function adapterClient(sessionInfo: SessionInfo, messages: SessionMessageInfo[]) {
+    const forkedInfo: SessionInfo = { ...sessionInfo, id: "forked" };
+    const forkedMessages: SessionMessageInfo[] = [];
+    const client = {
+      plugin: {
+        list: vi.fn(async () => ({
+          data: ["provider", "agent", "policy"].map((name) => ({
+            id: `opencode.config.${name}`,
+            state: { status: "active" },
+          })),
+        })),
+      },
+      model: {
+        list: vi.fn(async () => ({ data: [] })),
+        default: vi.fn(async () => ({ data: null })),
+      },
+      event: {
+        subscribe: ({ signal }: { signal: AbortSignal }) => {
+          const channel = new HarnessOutputChannel<OpenCodeEvent>();
+          signal.addEventListener("abort", () => channel.end(), { once: true });
+          channel.emit({ type: "server.connected", data: {} } as OpenCodeEvent);
+          return channel.outputs;
+        },
+      },
+      message: {
+        list: vi.fn(async ({ sessionID }: { sessionID: string }) => ({
+          data: structuredClone(sessionID === forkedInfo.id ? forkedMessages : messages),
+          cursor: {},
+        })),
+      },
+      session: {
+        get: vi.fn(async ({ sessionID }: { sessionID: string }) =>
+          structuredClone(sessionID === forkedInfo.id ? forkedInfo : sessionInfo),
+        ),
+        active: vi.fn(async () => ({})),
+        diff: vi.fn(async () => []),
+        fork: vi.fn(async ({ before }: { sessionID: string; before?: string }) => {
+          const cut = before ? messages.findIndex((m) => m.id === before) : messages.length;
+          forkedMessages.splice(
+            0,
+            forkedMessages.length,
+            ...structuredClone(messages.slice(0, cut)),
+          );
+          return structuredClone(forkedInfo);
+        }),
+        update: vi.fn(async () => structuredClone(forkedInfo)),
+        switchModel: vi.fn(async () => structuredClone(forkedInfo)),
+        remove: vi.fn(async () => undefined),
+      },
+      permission: { list: vi.fn(async () => []) },
+    };
+    vi.spyOn(V2Connection.prototype, "client").mockResolvedValue(
+      client as unknown as OpenCodeClient,
+    );
+    vi.spyOn(V2Connection.prototype, "close").mockResolvedValue(undefined);
+    return client;
+  }
+
+  it("resumes a session with an incomplete turn without loading diffs and still rejects staged revert", async () => {
+    const cwd = fs.realpathSync(os.tmpdir());
+    const sessionInfo: SessionInfo = { ...info, location: { directory: cwd } };
+    const client = adapterClient(sessionInfo, [
+      user("u0", "turn-0"),
+      { ...assistant("done"), id: "a0", snapshot: { files: ["a.ts"] } },
+      idle("succeeded", "idle-0"),
+      user("u1", "turn-1"),
+      { ...assistant("cut off"), id: "a1" },
+    ]);
+    const adapter = new V2Adapter({});
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd,
+        nativeRef: v2Ref(sessionInfo, "default"),
+      });
+      expect(resumed.ok).toBe(true);
+      if (!resumed.ok) throw new Error("Expected resume to succeed");
+      expect(client.session.diff).not.toHaveBeenCalled();
+
+      const snapshot = await resumed.value.readSnapshot();
+      expect(snapshot.ok).toBe(true);
+      if (!snapshot.ok) throw new Error("Expected snapshot");
+      expect(snapshot.value.turns.map((t) => t.outcome.status)).toEqual(["succeeded", "unknown"]);
+      await resumed.value.close();
+
+      sessionInfo.revert = { messageID: "u1" };
+      const reverted = await adapter.open({
+        kind: "resume",
+        cwd,
+        nativeRef: v2Ref(sessionInfo, "default"),
+      });
+      expect(reverted).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("staged OpenCode v2 revert") },
+      });
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("rejects rollbackLastTurn and fork when source history contains an incomplete turn", async () => {
+    const cwd = fs.realpathSync(os.tmpdir());
+    const sessionInfo: SessionInfo = { ...info, location: { directory: cwd } };
+    const client = adapterClient(sessionInfo, [
+      user("u0", "turn-0"),
+      { ...assistant("done"), id: "a0" },
+      idle("succeeded", "idle-0"),
+      user("u1", "turn-1"),
+      { ...assistant("cut off"), id: "a1" },
+    ]);
+    const sourceRef = v2Ref(sessionInfo, "default");
+    const checkpoint = nativeCheckpointRefSchema.parse({
+      harnessId: "opencode",
+      nativeSessionId: sessionInfo.id,
+      checkpointId: "idle-0",
+      locator: { protocol: 2, userMessageID: "u0" },
+      formatVersion: 1,
+    });
+    const adapter = new V2Adapter({});
+    try {
+      const rolled = await adapter.open({
+        kind: "rollbackLastTurn",
+        cwd,
+        sourceRef,
+      });
+      expect(rolled).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("incomplete execution") },
+      });
+
+      const forked = await adapter.open({
+        kind: "fork",
+        cwd,
+        sourceRef,
+        checkpoint,
+      });
+      expect(forked).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("incomplete execution") },
+      });
+      expect(client.session.fork).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("refreshes the v2 model catalog once when selecting a model added after open", async () => {
+    const cwd = fs.realpathSync(os.tmpdir());
+    const initialModel = {
+      id: "model-1",
+      providerID: "provider-1",
+      name: "Model 1",
+      enabled: true,
+      variants: [],
+    };
+    const addedModel = {
+      id: "model-added",
+      providerID: "provider-1",
+      name: "Added Model",
+      enabled: true,
+      variants: [{ id: "high" }],
+    };
+    const currentModels = [initialModel];
+    const sessionInfo: SessionInfo = {
+      ...info,
+      location: { directory: cwd },
+      model: { providerID: "provider-1", id: "model-1" },
+    };
+    const client = adapterClient(sessionInfo, []);
+    client.model.list = vi.fn(async () => ({ data: structuredClone(currentModels) }));
+    client.session.switchModel = vi.fn(
+      async ({ model }: { sessionID: string; model: { providerID: string; id: string } }) => {
+        sessionInfo.model = model;
+        return structuredClone(sessionInfo);
+      },
+    );
+    const adapter = new V2Adapter({});
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd,
+        nativeRef: v2Ref(sessionInfo, "default"),
+      });
+      expect(resumed.ok).toBe(true);
+      if (!resumed.ok) throw new Error("Expected resume to succeed");
+
+      // Add a new model after the v2 session is already open.
+      currentModels.push(addedModel);
+      const addedRef = encodeOpenCodeModelRef({
+        providerID: "provider-1",
+        modelID: "model-added",
+      });
+      await expect(
+        resumed.value.execute({ type: "model.select", model: addedRef }),
+      ).resolves.toEqual({ ok: true, value: { completed: true } });
+      expect(client.model.list).toHaveBeenCalledTimes(2);
+      expect(client.session.switchModel).toHaveBeenCalledWith({
+        sessionID: sessionInfo.id,
+        model: { providerID: "provider-1", id: "model-added" },
+      });
+      // Selecting Thinking on the newly added variant-capable model works even though open saw no variants.
+      expect(resumed.value.capabilities.configuration.selectThinkingOption).toBe(true);
+      await expect(
+        resumed.value.execute({
+          type: "thinking.select",
+          thinkingOptionId: encodeOpenCodeVariant("high"),
+        }),
+      ).resolves.toEqual({ ok: true, value: { completed: true } });
+
+      // Unknown model refreshes at most once and returns invalidRequest.
+      const missingRef = encodeOpenCodeModelRef({
+        providerID: "provider-1",
+        modelID: "missing-model",
+      });
+      await expect(
+        resumed.value.execute({ type: "model.select", model: missingRef }),
+      ).resolves.toMatchObject({ ok: false });
+      expect(client.model.list).toHaveBeenCalledTimes(3);
+      await resumed.value.close();
+    } finally {
+      await adapter.close();
+    }
+  });
 });
 
 describe("OpenCode v2 catalog readiness", () => {
@@ -707,7 +1411,7 @@ describe("OpenCode v2 catalog readiness", () => {
     } as unknown as OpenCodeClient;
     const reading = readCatalog(client, "/workspace", 1000);
     expect(models).not.toHaveBeenCalled();
-    await expect(reading).resolves.toMatchObject({ models: [] });
+    await expect(reading).resolves.toMatchObject({ catalog: { models: [] } });
     expect(list).toHaveBeenCalledTimes(2);
     expect(models).toHaveBeenCalledTimes(1);
   });

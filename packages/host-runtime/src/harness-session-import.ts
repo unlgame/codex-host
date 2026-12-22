@@ -1,5 +1,15 @@
-import type { HarnessAdapter, HarnessSessionImportCapability } from "@codexhost/harness-adapter";
-import { MappingStoreError, type StoredThreadRecordV1 } from "@codexhost/mapping-store";
+import { createHash } from "node:crypto";
+import type {
+  HarnessAdapter,
+  HarnessSession,
+  HarnessSessionImportCapability,
+  HarnessSessionImportSource,
+} from "@codexhost/harness-adapter";
+import {
+  MappingStoreError,
+  type StoredThreadRecordV1,
+  type StoredThreadSummaryV1,
+} from "@codexhost/mapping-store";
 import {
   mapExternalThreadHarnessError,
   transportModelIdForHarness,
@@ -21,6 +31,7 @@ import {
   externalThreadValue,
   type ExternalThreadRepository,
 } from "./external-thread-repository.js";
+import { threadDelegationEnvironment } from "./bearer-token.js";
 
 export type HarnessSessionListOutcome =
   | { ok: true; candidates: HarnessSessionImportCandidate[]; total: number }
@@ -29,12 +40,17 @@ export type HarnessSessionImportOutcome =
   | { ok: true; threadId: HostThreadId; thread: JsonObject }
   | { ok: false; error: ExternalThreadRpcError };
 
+export interface PreparedSessionImportOptions {
+  environment?: Record<string, string | undefined>;
+  adoptPreparedSession?: (record: StoredThreadRecordV1, session: HarnessSession) => Promise<void>;
+}
+
 function fixedError(code: number, message: string): ExternalThreadRpcError {
   return { code, message };
 }
 
 function importedThread(
-  record: StoredThreadRecordV1,
+  record: StoredThreadSummaryV1,
 ): Extract<HarnessSessionImportOutcome, { ok: true }> {
   return {
     ok: true,
@@ -56,31 +72,47 @@ export class HarnessSessionImporter {
   readonly #diagnose: (error: unknown) => void;
   readonly #imports = new Map<string, Promise<HarnessSessionImportOutcome>>();
   readonly #repository: ExternalThreadRepository;
+  readonly #preparedOptions: PreparedSessionImportOptions;
 
-  constructor(input: {
-    harnessId: HarnessId;
-    adapter?: HarnessAdapter | undefined;
-    diagnose?: (error: unknown) => void;
-    repository: ExternalThreadRepository;
-  }) {
+  constructor(
+    input: {
+      harnessId: HarnessId;
+      adapter?: HarnessAdapter | undefined;
+      diagnose?: (error: unknown) => void;
+      repository: ExternalThreadRepository;
+    } & PreparedSessionImportOptions,
+  ) {
     this.#harnessId = input.harnessId;
     this.#adapterRegistered = input.adapter?.harnessId === input.harnessId;
     this.#capability = this.#adapterRegistered ? input.adapter?.sessionImport : undefined;
     this.#diagnose = input.diagnose ?? (() => undefined);
     this.#repository = input.repository;
+    this.#preparedOptions = input;
   }
 
   #mappedRecord(
-    records: readonly StoredThreadRecordV1[],
+    records: readonly StoredThreadSummaryV1[],
     nativeSessionId: string,
-  ): StoredThreadRecordV1 | undefined {
+  ): StoredThreadSummaryV1 | undefined {
     return records.find(
       (record) =>
         !record.subagent &&
-        record.state === "ready" &&
-        record.nativeSessionRef?.harnessId === this.#harnessId &&
-        record.nativeSessionRef.nativeSessionId === nativeSessionId,
+        [record.nativeSessionRef, record.importSourceRef].some(
+          (ref) => ref?.harnessId === this.#harnessId && ref.nativeSessionId === nativeSessionId,
+        ),
     );
+  }
+
+  #existing(record: StoredThreadSummaryV1): HarnessSessionImportOutcome {
+    return record.state === "ready"
+      ? importedThread(record)
+      : {
+          ok: false,
+          error: fixedError(
+            -32081,
+            "Session import outcome is unconfirmed. No new import will be attempted; check the native Session before recovery.",
+          ),
+        };
   }
 
   #unavailable(): ExternalThreadRpcError {
@@ -108,11 +140,11 @@ export class HarnessSessionImporter {
         return { ok: false, error: fixedError(-32082, "Harness Session list is invalid") };
       }
       const mapped = new Set(
-        (await this.#repository.list()).flatMap((record) =>
-          !record.subagent &&
-          record.state === "ready" &&
-          record.nativeSessionRef?.harnessId === this.#harnessId
-            ? [record.nativeSessionRef.nativeSessionId]
+        (await this.#repository.listSummaries()).flatMap((record) =>
+          !record.subagent && record.state === "ready"
+            ? [record.nativeSessionRef, record.importSourceRef].flatMap((ref) =>
+                ref?.harnessId === this.#harnessId ? [ref.nativeSessionId] : [],
+              )
             : [],
         ),
       );
@@ -162,14 +194,14 @@ export class HarnessSessionImporter {
   }
 
   async #import(nativeSessionId: string): Promise<HarnessSessionImportOutcome> {
-    let records: StoredThreadRecordV1[];
+    let records: StoredThreadSummaryV1[];
     try {
-      records = await this.#repository.list();
+      records = await this.#repository.listSummaries();
     } catch {
       return { ok: false, error: fixedError(-32081, "Session mappings could not be read") };
     }
     const existing = this.#mappedRecord(records, nativeSessionId);
-    if (existing) return importedThread(existing);
+    if (existing) return this.#existing(existing);
     // A stale page or a direct request must not turn a replaced Session into a second Thread.
     if (this.#repository.supersededNativeSessionIds(this.#harnessId).has(nativeSessionId))
       return { ok: false, error: fixedError(-32079, "Native Session is no longer available") };
@@ -184,12 +216,12 @@ export class HarnessSessionImporter {
     }
     // Another request may have committed while native discovery was in flight.
     try {
-      records = await this.#repository.list();
+      records = await this.#repository.listSummaries();
     } catch {
       return { ok: false, error: fixedError(-32081, "Session mappings could not be read") };
     }
     const winner = this.#mappedRecord(records, nativeSessionId);
-    if (winner) return importedThread(winner);
+    if (winner) return this.#existing(winner);
     if (!source.ok)
       return {
         ok: false,
@@ -210,6 +242,12 @@ export class HarnessSessionImporter {
       return { ok: false, error: fixedError(-32076, "Harness Session import identity is invalid") };
     }
     const candidate = metadata.data;
+    if (capability.prepareImport) {
+      return this.#prepareImport(
+        { candidate, nativeRef: ref.data },
+        capability.prepareImport.bind(capability),
+      );
+    }
     if (candidate.running === true)
       return { ok: false, error: fixedError(-32072, "Native Session is busy") };
 
@@ -237,7 +275,10 @@ export class HarnessSessionImporter {
         .catch((cleanupError) => this.#diagnose(cleanupError));
       if (error instanceof MappingStoreError && error.code === "DUPLICATE_NATIVE_SESSION") {
         try {
-          const winner = this.#mappedRecord(await this.#repository.list(), nativeSessionId);
+          const winner = this.#mappedRecord(
+            await this.#repository.listSummaries(),
+            nativeSessionId,
+          );
           if (winner) return importedThread(winner);
         } catch (readError) {
           this.#diagnose(readError);
@@ -245,5 +286,93 @@ export class HarnessSessionImporter {
       }
       return { ok: false, error: fixedError(-32081, "Session import could not be persisted") };
     }
+  }
+
+  async #prepareImport(
+    source: HarnessSessionImportSource,
+    prepare: NonNullable<HarnessSessionImportCapability["prepareImport"]>,
+  ): Promise<HarnessSessionImportOutcome> {
+    const input = createExternalThreadRecordInput({
+      harnessId: this.#harnessId,
+      cwd: source.candidate.cwd,
+      ...(source.candidate.title ? { title: source.candidate.title } : {}),
+      transportModelId: transportModelIdForHarness(this.#harnessId),
+      ephemeral: false,
+      historyMode: "paginated",
+      importSourceRef: source.nativeRef,
+      createRequestId: `session-import:${this.#harnessId}:${createHash("sha256").update(source.nativeRef.nativeSessionId).digest("hex")}`,
+    });
+    let provisional: StoredThreadRecordV1;
+    try {
+      provisional = await this.#repository.createProvisional(input);
+    } catch {
+      return { ok: false, error: fixedError(-32081, "Session import could not be persisted") };
+    }
+    // The persisted request also excludes concurrent importers and survives Host restarts.
+    if (provisional.hostThreadId !== input.hostThreadId) return this.#existing(provisional);
+    let prepared;
+    try {
+      prepared = await prepare({
+        source,
+        environment: threadDelegationEnvironment(
+          this.#preparedOptions.environment ?? {},
+          provisional.hostThreadId,
+        ),
+      });
+    } catch (error) {
+      this.#diagnose(error);
+      return this.#existing(provisional);
+    }
+    if (!prepared.ok) {
+      await this.#repository.removeProvisional(provisional.hostThreadId).catch(this.#diagnose);
+      return { ok: false, error: mapExternalThreadHarnessError(prepared.error, "resume") };
+    }
+    const { session } = prepared.value;
+    const close = async () => {
+      await session?.close().catch(this.#diagnose);
+    };
+    const ref = nativeSessionRefSchema.safeParse(prepared.value.nativeRef);
+    if (!ref.success || ref.data.harnessId !== this.#harnessId) {
+      await close();
+      return this.#existing(provisional);
+    }
+    let record: StoredThreadRecordV1;
+    try {
+      record = await this.#repository.commitNative(provisional.hostThreadId, ref.data, []);
+    } catch (error) {
+      this.#diagnose(error);
+      await close();
+      return this.#existing(provisional);
+    }
+    // Once the native ID is durable, even hydration failure must never create another branch.
+    if (session && this.#preparedOptions.adoptPreparedSession) {
+      const actualRef = session.initialState.nativeRef;
+      if (
+        actualRef?.harnessId !== ref.data.harnessId ||
+        actualRef.nativeSessionId !== ref.data.nativeSessionId
+      ) {
+        await close();
+        return {
+          ok: false,
+          error: fixedError(-32076, "Harness Session import identity is invalid"),
+        };
+      }
+      try {
+        await this.#preparedOptions.adoptPreparedSession(record, session);
+      } catch (error) {
+        this.#diagnose(error);
+        await close();
+        return {
+          ok: false,
+          error: fixedError(
+            -32082,
+            "Session was imported but could not be opened. Reopen the imported Thread to retry.",
+          ),
+        };
+      }
+    } else {
+      await close();
+    }
+    return importedThread(record);
   }
 }

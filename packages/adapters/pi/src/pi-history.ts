@@ -1,5 +1,7 @@
 import type {
   HostAgentMessageItem,
+  HostContextCompactionItem,
+  HostCommandExecutionItem,
   HostFileChangeItem,
   HostItemOutcome,
   HostItemSnapshot,
@@ -22,8 +24,16 @@ import {
 } from "@codexhost/shared-contracts";
 
 import { piNestedCallFileChanges, piToolFileChanges } from "./pi-file-change.js";
+import {
+  piHistoryMessageIdentities,
+  piMessageItemId,
+  type PiMessageIdentity,
+} from "./pi-message-item-id.js";
+import { piAssistantPhase, piAssistantWasAborted } from "./pi-assistant-outcome.js";
 import { PiSubagents } from "./pi-subagents.js";
-import { encodePiModelRef, type PiNativeModelRef } from "./pi-model-catalog.js";
+import { createPiModelIndex, type PiNativeModelRef } from "./pi-model-catalog.js";
+import { piHistoryNotices, type PiProgressMessage } from "./pi-progress.js";
+import { piToolCommand } from "./pi-tool-command.js";
 
 export interface PiSessionHistory {
   entries: JsonObject[];
@@ -33,6 +43,7 @@ export interface PiSessionHistory {
 export interface PiHistoryState {
   sessionId: string;
   model: PiNativeModelRef | null;
+  models?: readonly PiNativeModelRef[];
   /** Session cwd for file change paths; snapshots used only for Turn identity omit it. */
   cwd?: string;
 }
@@ -115,6 +126,35 @@ function messageRole(entry: PiEntry): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined;
+  }
+  return undefined;
+}
+
+function entryTimestampRange(
+  entries: readonly PiEntry[],
+): { startedAtMs: number; completedAtMs: number } | undefined {
+  const lastAssistantIndex = entries.findLastIndex((entry) => messageRole(entry) === "assistant");
+  const bounded = lastAssistantIndex >= 0 ? entries.slice(0, lastAssistantIndex + 1) : entries;
+  let startedAtMs: number | undefined;
+  let completedAtMs: number | undefined;
+  for (const entry of bounded) {
+    const ts = parseTimestampMs(message(entry)?.timestamp) ?? parseTimestampMs(entry.timestamp);
+    if (ts === undefined) continue;
+    startedAtMs ??= ts;
+    completedAtMs = Math.max(completedAtMs ?? startedAtMs, startedAtMs, ts);
+  }
+  return startedAtMs !== undefined && completedAtMs !== undefined
+    ? { startedAtMs, completedAtMs }
+    : undefined;
+}
+
 function itemId(entryId: string, kind: string, ordinal: number) {
   return hostItemIdSchema.parse(`pi-item-v1-${entryId}-${kind}-${ordinal}`);
 }
@@ -126,7 +166,7 @@ function assistantOutcome(entries: PiEntry[]): HistoricalTurnOutcome {
   const final = assistants.at(-1);
   if (!final) return { status: "unknown", reason: "Pi history has no Assistant terminal" };
   const stopReason = final.stopReason;
-  if (stopReason === "aborted") {
+  if (piAssistantWasAborted(final)) {
     return { status: "cancelled", reason: "Pi Assistant was aborted" };
   }
   if (stopReason === "error") {
@@ -197,6 +237,8 @@ function historicalFileChanges(
 
 function snapshotItems(
   entries: PiEntry[],
+  messageIdentities: Map<string, PiMessageIdentity>,
+  notices: Map<string, PiProgressMessage>,
   outcome: HistoricalTurnOutcome,
   subagents?: PiSubagents,
   cwd?: string,
@@ -207,6 +249,30 @@ function snapshotItems(
     { entryId: string; ordinal: number; name: string; arguments: JsonValue }
   >();
   for (const entry of entries) {
+    if (entry.type === "compaction") {
+      const item: HostContextCompactionItem = {
+        type: "contextCompaction",
+        itemId: itemId(entry.id, "compaction", 0),
+      };
+      // Pi writes this Entry only after the native summary has landed. Both
+      // manual and automatic compaction use the same durable Entry shape, so
+      // history recovery preserves the confirmed event without guessing its source.
+      snapshots.push({ item, outcome: { status: "succeeded" } });
+      continue;
+    }
+    const notice = notices.get(entry.id);
+    if (notice) {
+      snapshots.push({
+        item: {
+          type: "agentMessage",
+          itemId: notice.itemId,
+          text: notice.text,
+          phase: "commentary",
+        },
+        outcome: { status: "succeeded" },
+      });
+      continue;
+    }
     const nativeMessage = message(entry);
     if (!nativeMessage) continue;
     const content = Array.isArray(nativeMessage.content) ? nativeMessage.content : [];
@@ -220,7 +286,9 @@ function snapshotItems(
         if (part.type === "thinking" && !projectedReasoning && reasoning.length > 0) {
           const item: HostReasoningItem = {
             type: "reasoning",
-            itemId: itemId(entry.id, "reasoning", 0),
+            itemId:
+              piMessageItemId(messageIdentities.get(entry.id), "reasoning") ??
+              itemId(entry.id, "reasoning", 0),
             text: reasoning,
           };
           snapshots.push({ item, outcome: itemOutcome(outcome) });
@@ -228,10 +296,14 @@ function snapshotItems(
           continue;
         }
         if (part.type === "text" && !projectedText && text.length > 0) {
+          const phase = piAssistantPhase(nativeMessage);
           const item: HostAgentMessageItem = {
             type: "agentMessage",
-            itemId: itemId(entry.id, "assistant", 0),
+            itemId:
+              piMessageItemId(messageIdentities.get(entry.id), "assistant") ??
+              itemId(entry.id, "assistant", 0),
             text,
+            ...(phase ? { phase } : {}),
           };
           snapshots.push({ item, outcome: itemOutcome(outcome) });
           projectedText = true;
@@ -265,13 +337,38 @@ function snapshotItems(
     const call = toolCalls.get(nativeMessage.toolCallId);
     if (!call || call.name !== nativeMessage.toolName) continue;
     const output = toolOutput(nativeMessage.content);
-    const item: HostToolExecutionItem = {
-      type: "toolExecution",
+    const shell = piToolCommand(call.name, call.arguments);
+    const commandCwd = shell?.cwd ?? cwd;
+    const durationMs =
+      typeof nativeMessage.durationMs === "number" &&
+      Number.isFinite(nativeMessage.durationMs) &&
+      nativeMessage.durationMs >= 0
+        ? nativeMessage.durationMs
+        : undefined;
+    const base = {
       itemId: itemId(call.entryId, "tool", call.ordinal),
-      toolName: call.name,
-      arguments: call.arguments,
-      ...(output ? { output } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
     };
+    const exitCode =
+      typeof nativeMessage.exitCode === "number" && Number.isInteger(nativeMessage.exitCode)
+        ? nativeMessage.exitCode
+        : undefined;
+    const item: HostToolExecutionItem | HostCommandExecutionItem = shell
+      ? {
+          ...base,
+          type: "commandExecution",
+          command: shell.command,
+          ...(commandCwd ? { cwd: commandCwd } : {}),
+          ...(output ? { output: textContent(nativeMessage.content) } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+        }
+      : {
+          ...base,
+          type: "toolExecution",
+          toolName: call.name,
+          arguments: call.arguments,
+          ...(output ? { output } : {}),
+        };
     const toolSucceeded = nativeMessage.isError === false;
     const delegation = subagents?.project(
       call.name,
@@ -310,6 +407,16 @@ function modelChange(entry: PiEntry): PiNativeModelRef | null {
     : null;
 }
 
+/** Extensions may wake an idle model with an empty user message after their custom notice. */
+function isEmptyWakeup(entry: PiEntry): boolean {
+  const content = message(entry)?.content;
+  return (
+    content === "" ||
+    (Array.isArray(content) &&
+      content.every((part) => isRecord(part) && part.type === "text" && part.text === ""))
+  );
+}
+
 function turnStarts(active: PiEntry[]): { entry: PiEntry; index: number }[] {
   const starts: { entry: PiEntry; index: number }[] = [];
   let terminal = true;
@@ -317,6 +424,7 @@ function turnStarts(active: PiEntry[]): { entry: PiEntry; index: number }[] {
   for (const [index, entry] of active.entries()) {
     const role = messageRole(entry);
     if (role === "user") {
+      if (pending && isEmptyWakeup(entry)) continue;
       starts.push({ entry, index });
       pending = null;
       terminal = false;
@@ -339,9 +447,16 @@ export function mapPiSnapshot(
   subagents: PiSubagents = new PiSubagents(() => undefined),
 ): HostThreadSnapshot {
   const active = activePiEntries(history);
+  const { identities } = piHistoryMessageIdentities(state.sessionId, active);
+  const { notices } = piHistoryNotices(state.sessionId, active);
   const turns: HostThreadSnapshot["turns"] = [];
   const starts = turnStarts(active);
   const byIndex = new Map(starts.map((start, ordinal) => [start.index, ordinal]));
+  const models = createPiModelIndex([
+    ...(state.models ?? []),
+    ...(state.model ? [state.model] : []),
+    ...active.map(modelChange).filter((model) => model !== null),
+  ]);
   let effectiveModel = state.model;
   for (let index = 0; index < active.length;) {
     const model = modelChange(active[index] as PiEntry);
@@ -373,13 +488,15 @@ export function mapPiSnapshot(
       checkpointId: user.id,
       formatVersion: 1,
     }) as NativeCheckpointRef;
+    const timing = entryTimestampRange(entries);
     turns.push({
       nativeTurnRef,
       ...(!next || messageRole(next.entry) === "user" ? { checkpoint } : {}),
+      ...(timing ? timing : {}),
       input: messageRole(user) === "user" ? [{ type: "text", text: userText }] : [],
-      items: snapshotItems(entries, outcome, subagents, state.cwd),
+      items: snapshotItems(entries, identities, notices, outcome, subagents, state.cwd),
       outcome,
-      ...(effectiveModel ? { model: encodePiModelRef(effectiveModel) } : {}),
+      ...(effectiveModel ? { model: models.ref(effectiveModel) } : {}),
     });
     for (const entry of entries) {
       const changed = modelChange(entry);

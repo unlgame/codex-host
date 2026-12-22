@@ -12,6 +12,7 @@ import {
 } from "@codexhost/protocol-core";
 import {
   permissionModeFixedAtCreate,
+  sameHarnessModelRef,
   type HarnessPermissionModeId,
   type NativeCheckpointRef,
   type NativeSessionRef,
@@ -22,8 +23,9 @@ import {
   externalThreadValue,
   type ExternalThreadRepository,
 } from "./external-thread-repository.js";
-import { DELEGATION_THREAD_ID_ENV } from "./delegation-types.js";
+import { threadDelegationEnvironment } from "./bearer-token.js";
 import type { ExternalThread, ExternalThreadRuntime } from "./external-thread-runtime.js";
+import { ownTurns } from "./external-thread-side-chat.js";
 
 export type ExternalThreadForkResult =
   | { ok: false; error: ExternalThreadRpcError }
@@ -33,6 +35,40 @@ export type ExternalThreadForkResult =
       thread: JsonObject;
       responseThread: JsonObject;
     };
+
+function hasPendingIdentityInForkRange(
+  source: ExternalThread,
+  fork: DecodedThreadForkRequest,
+): boolean {
+  if (source.pendingIdentityTurns.length === 0) return false;
+  const mappingIndex = new Map<string, number>(
+    source.record.turnMappings.map(({ hostTurnId }, index) => [hostTurnId, index]),
+  );
+  const pendingById = new Map(
+    source.pendingIdentityTurns
+      .filter(({ hostTurnId }) => !mappingIndex.has(hostTurnId))
+      .map((entry) => [entry.hostTurnId as string, entry]),
+  );
+  if (pendingById.size === 0) return false;
+  const targetTurnId = fork.lastTurnId ?? fork.beforeTurnId;
+  if (!targetTurnId || pendingById.has(targetTurnId)) return true;
+  const cutoffIndex = mappingIndex.get(targetTurnId);
+  if (cutoffIndex === undefined) return false;
+  const anchorIndex = (turnId: string | undefined): number => {
+    const seen = new Set<string>();
+    let current = turnId;
+    while (current !== undefined && !seen.has(current)) {
+      seen.add(current);
+      const mapped = mappingIndex.get(current);
+      if (mapped !== undefined) return mapped;
+      current = pendingById.get(current)?.afterHostTurnId;
+    }
+    return -1;
+  };
+  return [...pendingById.values()].some(
+    (entry) => anchorIndex(entry.afterHostTurnId) < cutoffIndex,
+  );
+}
 
 export async function executeExternalThreadFork(input: {
   source: ExternalThread;
@@ -67,6 +103,19 @@ export async function executeExternalThreadFork(input: {
       error: { code: -32602, message: "External Fork target cwd is invalid" },
     };
   }
+  if (fork.attachToSource && source.record.historyMode !== "paginated") {
+    return {
+      ok: false,
+      error: { code: -32602, message: "attachToSource requires a paginated parent" },
+    };
+  }
+  // A persistent Side Chat cannot outlive an ephemeral source it is listed under.
+  if (fork.attachToSource && source.record.ephemeral) {
+    return {
+      ok: false,
+      error: { code: -32602, message: "attachToSource requires a persistent parent" },
+    };
+  }
   if (!source.session.capabilities.history.fork) {
     return {
       ok: false,
@@ -79,12 +128,32 @@ export async function executeExternalThreadFork(input: {
       error: { code: -32076, message: "External Harness cannot fork into another cwd" },
     };
   }
-  if (!source.running) {
+  if (!source.running && !source.admittingTurnId) {
     const refreshError = await runtime.refresh(source);
     if (refreshError) return { ok: false, error: refreshError };
   }
+  if (hasPendingIdentityInForkRange(source, fork)) {
+    return {
+      ok: false,
+      error: {
+        code: -32080,
+        message: "External Fork includes a Turn without a confirmed Native identity",
+      },
+    };
+  }
 
   const mappings = source.record.turnMappings;
+  // Desktop opens a Side Chat as an attached or ephemeral fork without a boundary Turn. As in
+  // native Codex it carries completed history only, so before the source completes a Turn it
+  // starts a new Native Session. Other forks still need a completed Turn's Native Checkpoint.
+  if (
+    (fork.attachToSource || fork.ephemeral) &&
+    mappings.length === 0 &&
+    !fork.lastTurnId &&
+    !fork.beforeTurnId
+  ) {
+    return forkWithoutHistory({ ...input, cwd: targetCwd });
+  }
   let boundaryIndex: number;
   if (fork.lastTurnId) {
     boundaryIndex = mappings.findIndex(({ hostTurnId }) => hostTurnId === fork.lastTurnId);
@@ -133,6 +202,10 @@ export async function executeExternalThreadFork(input: {
           hostThreadId: source.id,
           hostTurnId: boundary.hostTurnId,
         },
+        // A persistent Side Chat: the source's history up to the boundary stays as context only.
+        ...(fork.attachToSource
+          ? { attachedToThreadId: source.id, inheritedTurnCount: boundaryIndex + 1 }
+          : {}),
       }),
     );
   } catch {
@@ -147,10 +220,10 @@ export async function executeExternalThreadFork(input: {
     opened = await adapter.open({
       kind: "fork",
       cwd: targetCwd,
-      environment: {
-        ...(input.environment ?? process.env),
-        [DELEGATION_THREAD_ID_ENV]: provisional.hostThreadId,
-      },
+      environment: threadDelegationEnvironment(
+        input.environment ?? process.env,
+        provisional.hostThreadId,
+      ),
       sourceRef: nativeSessionRef as NativeSessionRef,
       checkpoint: boundary.nativeCheckpointRef as NativeCheckpointRef,
     });
@@ -187,7 +260,7 @@ export async function executeExternalThreadFork(input: {
       source.harnessId,
       provisional.transportModelId,
     );
-    if (effectiveModel && selection && selection.model?.id !== effectiveModel.id) {
+    if (effectiveModel && selection && !sameHarnessModelRef(selection.model, effectiveModel)) {
       const transportModelId = encodeExternalTransportSelection(source.harnessId, {
         ...selection,
         model: effectiveModel,
@@ -202,9 +275,10 @@ export async function executeExternalThreadFork(input: {
       derivedNativeRef as NativeSessionRef,
       snapshot.value,
     );
+    // A Side Chat lists only its own Turns; the runtime keeps the inherited ones as context.
     const thread = externalThreadValue({
       record: aligned.record,
-      turns: aligned.turns,
+      turns: ownTurns(aligned.record, aligned.turns),
       sessionId: source.sessionId,
     });
     const derived = runtime.register({
@@ -213,6 +287,7 @@ export async function executeExternalThreadFork(input: {
       sessionId: source.sessionId,
       thread,
       turns: aligned.turns,
+      historicalPlans: aligned.historicalPlans,
       ...(snapshot.value.state ? { restoredState: snapshot.value.state } : {}),
       ...(inheritedPermissionModeId
         ? { requestedPermissionModeId: inheritedPermissionModeId }
@@ -228,6 +303,111 @@ export async function executeExternalThreadFork(input: {
     runtime.remove(provisional.hostThreadId);
     await session.close().catch(() => undefined);
     await repository.removeProvisional(provisional.hostThreadId).catch(() => undefined);
+    return {
+      ok: false,
+      error: { code: -32081, message: "External Fork could not be persisted" },
+    };
+  }
+}
+
+/**
+ * A Side Chat opened before its source completes a Turn, such as during the source's first
+ * Turn: a new Native Session of the source Harness, with the source's current Model, Thinking
+ * and Permission Mode.
+ */
+async function forkWithoutHistory(input: {
+  source: ExternalThread;
+  fork: DecodedThreadForkRequest;
+  cwd: string;
+  adapters: Map<ExternalHarnessId, HarnessAdapter>;
+  repository: ExternalThreadRepository;
+  runtime: ExternalThreadRuntime;
+  environment?: NodeJS.ProcessEnv;
+}): Promise<ExternalThreadForkResult> {
+  const { source, fork, cwd, repository, runtime } = input;
+  const adapter = input.adapters.get(source.harnessId);
+  if (!adapter) {
+    return {
+      ok: false,
+      error: { code: -32070, message: `External Harness '${source.harnessId}' is unavailable` },
+    };
+  }
+  let record;
+  try {
+    record = await repository.createProvisional(
+      createExternalThreadRecordInput({
+        harnessId: source.record.harnessId,
+        cwd,
+        transportModelId: source.transportModelId,
+        ephemeral: fork.ephemeral ?? source.record.ephemeral,
+        historyMode: source.record.historyMode,
+        ...(fork.attachToSource ? { attachedToThreadId: source.id, inheritedTurnCount: 0 } : {}),
+      }),
+    );
+  } catch {
+    return {
+      ok: false,
+      error: { code: -32081, message: "External Fork could not be persisted" },
+    };
+  }
+  let persisted;
+  try {
+    persisted = decodeExternalTransportSelection(source.harnessId, source.transportModelId);
+  } catch {
+    persisted = null;
+  }
+  const state = source.stateObserver.state;
+  const model = state.effectiveModel ?? source.requestedModel ?? persisted?.model;
+  const thinkingOptionId =
+    state.effectiveThinkingOptionId ??
+    source.requestedThinkingOptionId ??
+    persisted?.thinkingOptionId;
+  const permissionModeId =
+    state.effectivePermissionModeId ??
+    source.requestedPermissionModeId ??
+    persisted?.permissionModeId;
+  let opened: Awaited<ReturnType<HarnessAdapter["open"]>>;
+  try {
+    opened = await adapter.open({
+      kind: "create",
+      cwd,
+      environment: threadDelegationEnvironment(
+        input.environment ?? process.env,
+        record.hostThreadId,
+      ),
+      ...(model ? { model } : {}),
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      ...(permissionModeId ? { permissionModeId } : {}),
+    });
+  } catch {
+    await repository.removeProvisional(record.hostThreadId).catch(() => undefined);
+    return { ok: false, error: { code: -32076, message: "External Thread fork failed" } };
+  }
+  if (!opened.ok) {
+    await repository.removeProvisional(record.hostThreadId).catch(() => undefined);
+    return { ok: false, error: mapExternalThreadHarnessError(opened.error, "create") };
+  }
+  const session = opened.value;
+  try {
+    if (session.initialState.nativeRef) {
+      record = await repository.commitNative(record.hostThreadId, session.initialState.nativeRef);
+    }
+    const thread = externalThreadValue({ record, turns: [], sessionId: record.hostThreadId });
+    const derived = runtime.register({
+      record,
+      session,
+      sessionId: record.hostThreadId,
+      thread,
+      turns: [],
+      ...(model ? { requestedModel: model } : {}),
+      ...(thinkingOptionId ? { requestedThinkingOptionId: thinkingOptionId } : {}),
+      ...(permissionModeId ? { requestedPermissionModeId: permissionModeId } : {}),
+    });
+    return { ok: true, derived, thread, responseThread: thread };
+  } catch {
+    runtime.remove(record.hostThreadId);
+    await session.close().catch(() => undefined);
+    await repository.removeProvisional(record.hostThreadId).catch(() => undefined);
     return {
       ok: false,
       error: { code: -32081, message: "External Fork could not be persisted" },

@@ -49,11 +49,34 @@ export type {
 };
 
 export interface QoderContextUsage {
+  model?: string;
+  summary?: {
+    model?: string;
+    window?: {
+      usedPercentage?: number;
+      sizeTokens?: number;
+      usedTokens?: number;
+      maxTokens?: number;
+      totalTokens?: number;
+    };
+  };
+  window?: {
+    usedPercentage?: number;
+    sizeTokens?: number;
+    usedTokens?: number;
+    maxTokens?: number;
+    totalTokens?: number;
+  };
   contextWindow?: {
     usedPercentage?: number;
+    sizeTokens?: number;
+    usedTokens?: number;
     totalTokens?: number;
     maxTokens?: number;
   };
+  usedPercentage?: number;
+  sizeTokens?: number;
+  usedTokens?: number;
   totalTokens?: number;
   maxTokens?: number;
 }
@@ -61,6 +84,7 @@ export interface QoderContextUsage {
 export interface QoderQuery extends AsyncIterable<SDKMessage> {
   interrupt(): Promise<unknown>;
   close(): void | Promise<void>;
+  initializationResult?(): Promise<unknown>;
   getAvailableModels?(options?: {
     fetchStrategy?: "live" | "cache";
     uid?: string;
@@ -70,6 +94,7 @@ export interface QoderQuery extends AsyncIterable<SDKMessage> {
   accountInfo?(): Promise<unknown>;
   setModel?(model?: string): Promise<void>;
   setPermissionMode?(mode: QoderPermissionMode): Promise<void>;
+  setPlanMode?(active: boolean): Promise<unknown>;
   request?(request: Record<string, unknown>): Promise<unknown>;
   supportedCommands?(): Promise<QoderSlashCommand[]>;
 }

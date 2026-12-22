@@ -1,32 +1,44 @@
 /**
  * `#` menu for the Codex Composer.
  *
- * Typing `#` opens a floating list with the delegation targets (Harnesses)
- * first, then the current Harness's native commands and skills (the same
+ * Typing `#` opens a floating list with Roles first, then the delegation targets (Harnesses),
+ * the current Harness's native commands, and the Skill Library (the same
  * catalog and selection path as the Composer ⌘ button). Picking a command removes `#query` and runs
- * or claims it exactly like the button. Picking
- * one replaces `#query` with Codex Desktop's native `agentMention` chip, so
+ * or claims it exactly like the button. Picking a Role or Harness
+ * replaces `#query` with Codex Desktop's native `agentMention` chip, so
  * deletion, cursor movement, serialization and history rendering stay native.
  * The chip is inserted through Desktop's Composer controller when available;
- * otherwise the Markdown carrier `[@Label](subagent://codexhost.<id>)` is
- * pasted for Desktop to restore. When Desktop keeps it as text (plain-text
- * editor setting), the Host still rewrites the literal carrier the same way.
+ * otherwise the Markdown carrier (`[@Label](subagent://codexhost-role/<slug>)` or
+ * `[@Label](subagent://codexhost.<id>)`) is pasted for Desktop to restore.
+ * When Desktop keeps it as text (plain-text editor setting), the Host still
+ * rewrites the literal carrier the same way.
  */
 import {
   DELEGATION_MENTION_PATH_PREFIX,
   HARNESS_COMMAND_MENTION_PATH_PREFIX,
+  ROLE_DELEGATION_MENTION_PATH_PREFIX,
   delegationMentionPath,
   formatDelegationMentionLink,
   harnessCommandMentionPath,
+  roleDelegationMentionPath,
 } from "@codexhost/shared-contracts";
 
 import type {
   HarnessCommandDescriptor,
   HarnessPluginDescriptor,
+  LibrarySkill,
 } from "@codexhost/shared-contracts";
 
 import type { RendererAgent } from "./agent-selection-state.js";
 import { createRendererAgentIcon } from "./renderer-agent-icon.js";
+import {
+  ROLE_BADGE_CHIP_ICON_DATA_URL,
+  createRoleMentionAvatar,
+  filterDelegationRoles,
+  resolveRoleMentionAvatarUrl,
+  sanitizeRoleMentionLabel,
+  type RendererDelegationRoleTarget,
+} from "./renderer-delegation-role-mention.js";
 import { rendererHarnessCommandExecutesDirectly } from "./renderer-harness-command-claim.js";
 import { createHarnessCommandIcon } from "./renderer-harness-command-control.js";
 import { rendererHarnessCommandPresentation } from "./renderer-harness-localization.js";
@@ -37,9 +49,15 @@ import {
   type NativeTextRange,
 } from "./renderer-native-composer-controller.js";
 import type { RendererSettingsLocale } from "./settings/localization.js";
+import { HASH_BOUNDARY, insideMarkdownCode } from "./renderer-reference-trigger.js";
+import { createSkillIcon, skillMention } from "./renderer-skill-reference.js";
+
+export { filterDelegationRoles, type RendererDelegationRoleTarget };
 
 const MENU_ATTRIBUTE = "data-codexhost-delegation-mention-menu";
 const STYLE_ATTRIBUTE = "data-codexhost-delegation-mention-style";
+export const DELEGATION_MENTION_MENU_SELECTOR = `[${MENU_ATTRIBUTE}]`;
+export const DELEGATION_MENTION_STYLE_SELECTOR = `style[${STYLE_ATTRIBUTE}]`;
 const MENU_MAX_HEIGHT = 320;
 const SOURCE_TAG = "codexhost";
 // Class lists mirror Desktop's composer suggestion menu (measured from the
@@ -62,7 +80,11 @@ const ROW_IDLE_CLASS = "menu-row-opacity";
 const VIEWPORT_MARGIN = 8;
 const MENU_GAP = 4;
 const MAX_QUERY_LENGTH = 32;
-const TRIGGER_PATTERN = /(?:^|\s)#([^\s#]*)$/u;
+// `#` or fullwidth `＃` after the start, whitespace or CJK text and punctuation.
+const TRIGGER_PATTERN = new RegExp(
+  String.raw`(?:^|${HASH_BOUNDARY})[#\uFF03]([^\s#\uFF03]*)$`,
+  "u",
+);
 
 export interface RendererDelegationTarget {
   agent: RendererAgent;
@@ -71,22 +93,26 @@ export interface RendererDelegationTarget {
 }
 
 export interface RendererDelegationTrigger {
-  /** Text typed after `#`. */
+  /** Text typed after `#` or `＃`. */
   query: string;
-  /** Offset of `#` within the text before the caret. */
+  /** Offset of `#` or `＃` within the text before the caret. */
   start: number;
 }
 
 /**
- * Detect an active `#query` token ending at the caret. `#` must start a word,
- * and a leading digit (`#123`) is treated as an ordinary reference.
+ * Detect an active `#query` (or fullwidth `＃query`) token ending at the caret.
+ * The trigger must follow the start, whitespace, or CJK text and punctuation
+ * (see {@link HASH_BOUNDARY}). A leading digit (`#123`) is treated as an
+ * ordinary reference, and a trigger inside Markdown code stays text.
  */
 export function findDelegationTrigger(textBeforeCaret: string): RendererDelegationTrigger | null {
   const match = TRIGGER_PATTERN.exec(textBeforeCaret);
   if (!match) return null;
   const query = match[1] ?? "";
   if (query.length > MAX_QUERY_LENGTH || /^\d/u.test(query)) return null;
-  return { query, start: textBeforeCaret.length - query.length - 1 };
+  const start = textBeforeCaret.length - query.length - 1;
+  if (insideMarkdownCode(textBeforeCaret.slice(0, start))) return null;
+  return { query, start };
 }
 
 export function filterDelegationTargets(
@@ -140,14 +166,11 @@ export function filterDelegationCommands(
  * `/skill:code-review`). Labels that are already readable are kept.
  */
 export function harnessCommandDisplayName(label: string): string {
-  const slug = label
-    .trim()
-    .replace(/^\//u, "")
-    .replace(/^skill:/u, "");
+  const slug = label.trim().replace(/^\//u, "");
   if (!slug || /\s/u.test(slug) || /[A-Z]/u.test(slug) || /[^\x00-\x7F]/u.test(slug)) {
     return slug || label;
   }
-  // Plugin-namespaced names (`plugin:skill`) show the skill part.
+  // Namespaced commands show the command part.
   const name = slug.split(":").filter(Boolean).at(-1) ?? slug;
   return name
     .split(/[-_.]+/u)
@@ -156,21 +179,8 @@ export function harnessCommandDisplayName(label: string): string {
     .join(" ");
 }
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-/** Outline cube for skills, drawn in the row's text color. */
-function createSkillIcon(ownerDocument: Document): SVGSVGElement {
-  const svg = ownerDocument.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.7");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  const path = ownerDocument.createElementNS(SVG_NS, "path");
-  path.setAttribute("d", "M12 3 20 7.5v9L12 21l-8-4.5v-9ZM4 7.5 12 12l8-4.5M12 12v9");
-  svg.append(path);
-  return svg;
+function rolesTitle(locale: RendererSettingsLocale): string {
+  return locale === "zh-CN" ? "角色" : "Roles";
 }
 
 function agentsTitle(locale: RendererSettingsLocale): string {
@@ -214,6 +224,7 @@ function cssString(value: string): string {
 function syncChipStyle(
   ownerDocument: Document,
   targets: readonly RendererDelegationTarget[],
+  roles: readonly { slug: string; avatarUrl: string }[],
   cache: Map<RendererAgent, string | null>,
 ): void {
   let style = ownerDocument.querySelector<HTMLStyleElement>(`style[${STYLE_ATTRIBUTE}]`);
@@ -222,7 +233,11 @@ function syncChipStyle(
     style.setAttribute(STYLE_ATTRIBUTE, "true");
     (ownerDocument.head ?? ownerDocument.documentElement).append(style);
   }
-  const chip = [DELEGATION_MENTION_PATH_PREFIX, HARNESS_COMMAND_MENTION_PATH_PREFIX]
+  const chip = [
+    ROLE_DELEGATION_MENTION_PATH_PREFIX,
+    DELEGATION_MENTION_PATH_PREFIX,
+    HARNESS_COMMAND_MENTION_PATH_PREFIX,
+  ]
     .map((prefix) => `[agent-mention-path^=${cssString(prefix)}][agent-mention-display-name]`)
     .join(",");
   const withPseudo = (pseudo: string): string =>
@@ -230,9 +245,29 @@ function syncChipStyle(
       .split(",")
       .map((selector) => `${selector}${pseudo}`)
       .join(",");
+  const roleDefaultSelector = `[agent-mention-path^=${cssString(
+    ROLE_DELEGATION_MENTION_PATH_PREFIX,
+  )}][agent-mention-display-name]::before`;
   const rules = [
     withPseudo(" > span:last-child") + "{display:none;}",
     withPseudo("::after") + "{content:attr(agent-mention-display-name);}",
+    `${roleDefaultSelector}{content:"";display:inline-block;width:16px;height:16px;` +
+      `margin-inline-end:3px;vertical-align:-3px;` +
+      `background:url(${cssString(ROLE_BADGE_CHIP_ICON_DATA_URL)}) center/contain no-repeat;}`,
+    ...roles.flatMap(({ slug, avatarUrl }) => {
+      if (!avatarUrl) return [];
+      let path: string;
+      try {
+        path = roleDelegationMentionPath(slug);
+      } catch {
+        return [];
+      }
+      const selector = `[agent-mention-path=${cssString(path)}][agent-mention-display-name]::before`;
+      return [
+        `${selector}{background:url(${cssString(avatarUrl)}) center/cover no-repeat;` +
+          `border-radius:9999px;}`,
+      ];
+    }),
     ...targets.flatMap(({ agent, plugin }) => {
       const key = JSON.stringify([plugin?.icon ?? agent, plugin?.iconStyle]);
       if (!cache.has(key)) cache.set(key, iconUrl(agent, ownerDocument, plugin));
@@ -256,9 +291,12 @@ interface ActiveTrigger {
   start: number;
   end: number;
   query: string;
+  /** The typed trigger character, `#` or fullwidth `＃`. */
+  char: string;
 }
 
 export interface RendererDelegationMentionOptions {
+  readRoles?(editor?: HTMLElement): readonly RendererDelegationRoleTarget[];
   readTargets(editor: HTMLElement): readonly RendererDelegationTarget[];
   /** Whether the editable element belongs to a Composer we manage. */
   isComposerEditor(editor: HTMLElement): boolean;
@@ -267,13 +305,17 @@ export interface RendererDelegationMentionOptions {
   anchorForEditor(editor: HTMLElement): Element | null;
   /** Native commands of the Composer's current Harness, if it has any. */
   readCommands(editor: HTMLElement): RendererDelegationCommandSource | null;
-  /** Called when the menu opens for an editor, e.g. to refresh live commands. */
+  readSkills?(editor: HTMLElement): RendererDelegationSkillSource | null;
+  /** Called when the menu opens for an editor, e.g. to refresh live catalogs. */
   onOpen?(editor: HTMLElement): void;
+  onClose?(): void;
 }
 
 export interface RendererDelegationMentionControl {
   /** Re-render the open menu after its data sources changed. */
   refresh(): void;
+  /** Synchronize chip avatar/icon `<style>` rules even while the menu is closed. */
+  syncStyles(): void;
   /** Type `#` at the editor caret (spaced from a preceding word) to open the menu. */
   openFor(editor: HTMLElement): void;
   dispose(): void;
@@ -283,7 +325,7 @@ export interface RendererDelegationMentionControl {
 export interface RendererDelegationCommandSource {
   commands: readonly HarnessCommandDescriptor[];
   /**
-   * Shown below the commands while the workspace's live commands and skills
+   * Shown below the commands while the workspace's live commands
    * are not loaded yet (a draft whose native Session has not run).
    */
   pendingNotice?: string | null;
@@ -292,9 +334,30 @@ export interface RendererDelegationCommandSource {
   select(command: HarnessCommandDescriptor): void;
 }
 
+export interface RendererDelegationSkillSource {
+  skills: readonly LibrarySkill[];
+  notice?: string;
+  warning?: string;
+  error?: string;
+  retry(): void;
+}
+
+export function filterDelegationSkills(
+  skills: readonly LibrarySkill[],
+  query: string,
+): LibrarySkill[] {
+  const needle = query.trim().toLowerCase();
+  return skills.filter((skill) =>
+    `${skill.name}\n${skill.description ?? ""}`.toLowerCase().includes(needle),
+  );
+}
+
 type MenuEntry =
+  | { kind: "role"; role: RendererDelegationRoleTarget }
   | { kind: "command"; command: HarnessCommandDescriptor; source: RendererDelegationCommandSource }
-  | { kind: "agent"; target: RendererDelegationTarget };
+  | { kind: "agent"; target: RendererDelegationTarget }
+  | { kind: "librarySkill"; skill: LibrarySkill }
+  | { kind: "retrySkills"; retry(): void };
 
 export function installRendererDelegationMention(
   ownerDocument: Document,
@@ -302,7 +365,12 @@ export function installRendererDelegationMention(
 ): RendererDelegationMentionControl {
   const view = ownerDocument.defaultView;
   if (!view) {
-    return { refresh: () => undefined, openFor: () => undefined, dispose: () => undefined };
+    return {
+      refresh: () => undefined,
+      syncStyles: () => undefined,
+      openFor: () => undefined,
+      dispose: () => undefined,
+    };
   }
   const iconCache = new Map<RendererAgent, string | null>();
 
@@ -335,45 +403,100 @@ export function installRendererDelegationMention(
   let active: ActiveTrigger | null = null;
   /** Selectable entries in display order; disabled commands are not included. */
   let entries: MenuEntry[] = [];
+  let optionElements: HTMLElement[] = [];
   let activeIndex = 0;
+  let highlightedIndex = -1;
   let composing = false;
   let inserting = false;
   let openedFor: { node: Text; start: number } | null = null;
   let rowsRendered = 0;
+  let lastRenderKey: string | null = null;
+  let lastChipStyleKey: string | null = null;
+  let lastTargets: readonly RendererDelegationTarget[] = [];
+  let refreshFrame: number | null = null;
+  let refreshPending = false;
+
+  const syncChipStylesFor = (
+    targets: readonly RendererDelegationTarget[],
+    roles: readonly { role: RendererDelegationRoleTarget; avatarUrl: string }[],
+  ): void => {
+    const chipStyleKey = [
+      targets
+        .map(
+          ({ agent, plugin }) => `${agent}\x1f${plugin?.icon ?? ""}\x1f${plugin?.iconStyle ?? ""}`,
+        )
+        .join("\x1e"),
+      roles.map(({ role, avatarUrl }) => `${role.slug}\x1f${avatarUrl}`).join("\x1e"),
+    ].join("\x1d");
+    if (chipStyleKey === lastChipStyleKey) return;
+    lastChipStyleKey = chipStyleKey;
+    syncChipStyle(
+      ownerDocument,
+      targets,
+      roles.map(({ role, avatarUrl }) => ({ slug: role.slug, avatarUrl })),
+      iconCache,
+    );
+  };
 
   const close = (): void => {
+    const wasActive =
+      isMenuOpen() ||
+      active !== null ||
+      openedFor !== null ||
+      entries.length > 0 ||
+      lastRenderKey !== null;
     active = null;
+    openedFor = null;
     entries = [];
+    optionElements = [];
+    highlightedIndex = -1;
+    lastRenderKey = null;
+    if (!wasActive) return;
     setMenuOpen(false);
-    list.replaceChildren();
+    if (list.childNodes.length > 0) list.replaceChildren();
+    options.onClose?.();
   };
 
-  const highlight = (): void => {
-    [...list.querySelectorAll<HTMLElement>("[role=option]")].forEach((item, index) => {
-      const selected = index === activeIndex;
-      item.setAttribute("aria-selected", String(selected));
-      for (const name of ROW_HIGHLIGHT_CLASSES) item.classList.toggle(name, selected);
-      item.classList.toggle(ROW_IDLE_CLASS, !selected);
-      if (selected) item.scrollIntoView({ block: "nearest" });
-    });
+  const applyOptionSelection = (item: HTMLElement, selected: boolean): void => {
+    item.setAttribute("aria-selected", String(selected));
+    for (const name of ROW_HIGHLIGHT_CLASSES) item.classList.toggle(name, selected);
+    item.classList.toggle(ROW_IDLE_CLASS, !selected);
   };
 
-  /** Match Desktop: span the Composer and sit just above it. */
+  const highlight = (scrollToActive: boolean): void => {
+    if (highlightedIndex >= 0 && highlightedIndex < optionElements.length) {
+      const prev = optionElements[highlightedIndex];
+      if (prev && highlightedIndex !== activeIndex) applyOptionSelection(prev, false);
+    }
+    const next = optionElements[activeIndex];
+    if (next) {
+      applyOptionSelection(next, true);
+      if (scrollToActive) next.scrollIntoView({ block: "nearest" });
+    }
+    highlightedIndex = next ? activeIndex : -1;
+  };
+
+  /** Match Desktop: span the Composer and sit just above it (reads batched before writes). */
   const position = (trigger: ActiveTrigger): void => {
     const anchor = options.anchorForEditor(trigger.editor) ?? trigger.editor;
     const rect = anchor.getBoundingClientRect();
-    const width = Math.min(rect.width, view.innerWidth - VIEWPORT_MARGIN * 2);
+    const viewportWidth = view.innerWidth;
+    const viewportHeight = view.innerHeight;
+    const width = Math.min(rect.width, viewportWidth - VIEWPORT_MARGIN * 2);
     const left = Math.max(
       VIEWPORT_MARGIN,
-      Math.min(rect.left, view.innerWidth - width - VIEWPORT_MARGIN),
+      Math.min(rect.left, viewportWidth - width - VIEWPORT_MARGIN),
     );
-    menu.style.width = `${width}px`;
+    const nextWidth = `${width}px`;
+    const widthChanged = menu.style.width !== nextWidth;
+    const measuredHeight = widthChanged ? null : menu.getBoundingClientRect().height;
+    if (widthChanged) menu.style.width = nextWidth;
     menu.style.left = `${left}px`;
-    const height = menu.getBoundingClientRect().height;
+    const height = measuredHeight ?? menu.getBoundingClientRect().height;
     const above = rect.top >= height + MENU_GAP + VIEWPORT_MARGIN;
     menu.style.top = above
       ? `${rect.top - height - MENU_GAP}px`
-      : `${Math.min(view.innerHeight - height - VIEWPORT_MARGIN, rect.bottom + MENU_GAP)}px`;
+      : `${Math.min(viewportHeight - height - VIEWPORT_MARGIN, rect.bottom + MENU_GAP)}px`;
   };
 
   /** Every section carries a quiet source tag, like Desktop's "Personal". */
@@ -425,25 +548,88 @@ export function installRendererDelegationMention(
     item.addEventListener("pointermove", () => {
       if (activeIndex === index) return;
       activeIndex = index;
-      highlight();
+      highlight(false);
     });
     // Keep editor focus and selection while choosing with the pointer.
     item.addEventListener("mousedown", (event) => event.preventDefault());
     item.addEventListener("click", () => void choose(entry));
+    optionElements.push(item);
     return item;
+  };
+
+  const roleRowContent = (role: RendererDelegationRoleTarget, avatarUrl: string): HTMLElement => {
+    const content = ownerDocument.createElement("div");
+    content.className = ROW_CONTENT_CLASS;
+    content.setAttribute("data-role-slug", role.slug);
+    const avatar = createRoleMentionAvatar(ownerDocument, avatarUrl);
+    avatar.classList.add("shrink-0");
+    content.append(avatar);
+
+    const label = ownerDocument.createElement("span");
+    label.className = "min-w-0 shrink truncate";
+    label.style.flex = "0 1 auto";
+    label.textContent = role.name;
+    content.append(label);
+
+    const description = role.description.trim();
+    if (description) {
+      const detail = ownerDocument.createElement("span");
+      detail.className = "min-w-0 truncate text-codex-description";
+      detail.setAttribute("data-role-description", "");
+      Object.assign(detail.style, {
+        flex: "1 1 0%",
+        textAlign: "right",
+        paddingInlineStart: "8px",
+      } satisfies Partial<CSSStyleDeclaration>);
+      detail.textContent = description;
+      content.append(detail);
+    }
+
+    const harnessLabel = role.harnessLabel.trim();
+    if (harnessLabel) {
+      const harness = ownerDocument.createElement("span");
+      harness.className = "shrink-0 truncate text-codex-description";
+      harness.setAttribute("data-role-harness", "");
+      Object.assign(harness.style, {
+        maxWidth: "35%",
+        marginInlineStart: description ? "6px" : "auto",
+      } satisfies Partial<CSSStyleDeclaration>);
+      harness.textContent = harnessLabel;
+      content.append(harness);
+    }
+
+    content.title = [
+      role.name,
+      ...(description ? [`— ${description}`] : []),
+      ...(harnessLabel ? [`(${harnessLabel})`] : []),
+    ].join(" ");
+    return content;
   };
 
   const render = (
     trigger: ActiveTrigger,
+    locale: RendererSettingsLocale,
+    roles: readonly { role: RendererDelegationRoleTarget; avatarUrl: string }[],
     commands: {
       source: RendererDelegationCommandSource;
-      matches: HarnessCommandDescriptor[];
+      matches: readonly { command: HarnessCommandDescriptor; reason: string | null }[];
     } | null,
-    targets: RendererDelegationTarget[],
+    targets: readonly RendererDelegationTarget[],
+    skills: {
+      source: RendererDelegationSkillSource;
+      matches: readonly LibrarySkill[];
+    } | null,
+    prevActiveIndex: number,
   ): void => {
-    const locale = options.readLocale();
     const rows: HTMLElement[] = [];
     entries = [];
+    optionElements = [];
+    if (roles.length > 0) {
+      rows.push(sectionHeader(rolesTitle(locale)));
+      for (const { role, avatarUrl } of roles) {
+        rows.push(optionRow({ kind: "role", role }, roleRowContent(role, avatarUrl)));
+      }
+    }
     if (targets.length > 0) {
       rows.push(sectionHeader(agentsTitle(locale)));
       for (const target of targets) {
@@ -460,22 +646,12 @@ export function installRendererDelegationMention(
       }
     }
     if (commands) {
-      // Harnesses that report the distinction get separate Skills; everything
-      // else is a command, like Desktop's own `/` vs `$` split.
-      const groups: [string, HarnessCommandDescriptor[]][] = [
-        [commandsTitle(locale), commands.matches.filter(({ kind }) => kind !== "skill")],
-        [skillsTitle(locale), commands.matches.filter(({ kind }) => kind === "skill")],
-      ];
-      for (const [title, group] of groups) {
-        if (group.length === 0) continue;
-        rows.push(sectionHeader(title));
-        for (const command of group) {
-          const reason = commands.source.disabledReason(command);
+      if (commands.matches.length) {
+        rows.push(sectionHeader(commandsTitle(locale)));
+        for (const { command, reason } of commands.matches) {
           const presentation = rendererHarnessCommandPresentation(command, locale);
           const content = rowContent(
-            command.kind === "skill"
-              ? createSkillIcon(ownerDocument)
-              : createHarnessCommandIcon(ownerDocument),
+            createHarnessCommandIcon(ownerDocument),
             harnessCommandDisplayName(presentation.label),
             reason ?? presentation.description,
           );
@@ -503,12 +679,83 @@ export function installRendererDelegationMention(
       hint.textContent = notice;
       rows.push(hint);
     }
+    if (skills) {
+      rows.push(sectionHeader(skillsTitle(locale)));
+      const { source: skillSource, matches } = skills;
+      for (const skill of matches) {
+        const scope =
+          locale === "zh-CN"
+            ? skill.scope === "project"
+              ? "项目"
+              : "全局"
+            : skill.scope === "project"
+              ? "Project"
+              : "Global";
+        const detail = `${scope} · ${skill.source} · ${skill.path}${skill.description ? ` — ${skill.description}` : ""}`;
+        const content = rowContent(createSkillIcon(ownerDocument), skill.name, detail);
+        content.setAttribute("data-skill-path", skill.path);
+        content.title = detail;
+        rows.push(optionRow({ kind: "librarySkill", skill }, content));
+      }
+      const hint = (label: string, detail = ""): void => {
+        const row = ownerDocument.createElement("div");
+        row.className = `${ROW_CLASS} opacity-50`;
+        row.setAttribute("aria-disabled", "true");
+        row.title = detail;
+        row.append(rowContent(null, label, detail));
+        rows.push(row);
+      };
+      if (skillSource.error) {
+        rows.push(
+          optionRow(
+            { kind: "retrySkills", retry: skillSource.retry },
+            rowContent(
+              null,
+              locale === "zh-CN" ? "重试 Skill 库" : "Retry Skill Library",
+              skillSource.error,
+            ),
+          ),
+        );
+      } else if (skillSource.notice) hint(skillSource.notice);
+      else if (!matches.length) hint(locale === "zh-CN" ? "未找到 Skill" : "No Skills found");
+      if (skillSource.warning)
+        hint(
+          locale === "zh-CN" ? "部分 Skill 无法读取" : "Some Skills could not be read",
+          skillSource.warning,
+        );
+    }
     rowsRendered = rows.length;
-    list.replaceChildren(...rows);
     activeIndex = Math.min(activeIndex, Math.max(0, entries.length - 1));
+    for (let index = 0; index < optionElements.length; index += 1) {
+      const item = optionElements[index];
+      if (item) applyOptionSelection(item, index === activeIndex);
+    }
+    highlightedIndex = optionElements[activeIndex] ? activeIndex : -1;
+
+    // Batch layout reads before DOM/style writes to avoid layout thrashing.
+    const anchor = options.anchorForEditor(trigger.editor) ?? trigger.editor;
+    const rect = anchor.getBoundingClientRect();
+    const viewportWidth = view.innerWidth;
+    const viewportHeight = view.innerHeight;
+    const width = Math.min(rect.width, viewportWidth - VIEWPORT_MARGIN * 2);
+    const left = Math.max(
+      VIEWPORT_MARGIN,
+      Math.min(rect.left, viewportWidth - width - VIEWPORT_MARGIN),
+    );
+
+    list.replaceChildren(...rows);
+    menu.style.width = `${width}px`;
+    menu.style.left = `${left}px`;
     setMenuOpen(true);
-    highlight();
-    position(trigger);
+
+    const height = menu.getBoundingClientRect().height;
+    const above = rect.top >= height + MENU_GAP + VIEWPORT_MARGIN;
+    menu.style.top = above
+      ? `${rect.top - height - MENU_GAP}px`
+      : `${Math.min(viewportHeight - height - VIEWPORT_MARGIN, rect.bottom + MENU_GAP)}px`;
+    if (activeIndex !== prevActiveIndex) {
+      optionElements[activeIndex]?.scrollIntoView({ block: "nearest" });
+    }
   };
 
   const readTrigger = (): ActiveTrigger | null => {
@@ -516,9 +763,12 @@ export function installRendererDelegationMention(
     if (!selection?.isCollapsed || selection.rangeCount === 0) return null;
     const node = selection.anchorNode;
     if (!node || node.nodeType !== node.TEXT_NODE) return null;
+    const text = node as Text;
+    if (!text.data.includes("#") && !text.data.includes("\uFF03")) return null;
     const editor = node.parentElement?.closest<HTMLElement>('[contenteditable="true"]');
     if (!editor || !options.isComposerEditor(editor)) return null;
-    const text = node as Text;
+    // Rich-text inline code and code blocks keep `#` as text.
+    if (node.parentElement?.closest("code, pre")) return null;
     const found = findDelegationTrigger(text.data.slice(0, selection.anchorOffset));
     if (!found) return null;
     return {
@@ -527,6 +777,7 @@ export function installRendererDelegationMention(
       start: found.start,
       end: selection.anchorOffset,
       query: found.query,
+      char: text.data.charAt(found.start),
     };
   };
 
@@ -544,21 +795,128 @@ export function installRendererDelegationMention(
       options.onOpen?.(trigger.editor);
     }
     const allTargets = options.readTargets(trigger.editor);
-    syncChipStyle(ownerDocument, allTargets, iconCache);
+    lastTargets = allTargets;
+    const allRoles = (options.readRoles?.(trigger.editor) ?? []).map((role) => ({
+      role,
+      avatarUrl: resolveRoleMentionAvatarUrl(role, view),
+    }));
+    syncChipStylesFor(allTargets, allRoles);
+    const roleAvatarBySlug = new Map(
+      allRoles.map(({ role, avatarUrl }) => [role.slug, avatarUrl] as const),
+    );
+    const roles = filterDelegationRoles(
+      allRoles.map(({ role }) => role),
+      trigger.query,
+    ).map((role) => ({ role, avatarUrl: roleAvatarBySlug.get(role.slug) ?? "" }));
     const targets = filterDelegationTargets(allTargets, trigger.query);
     const source = options.readCommands(trigger.editor);
-    const commandMatches = source ? filterDelegationCommands(source.commands, trigger.query) : [];
+    const commandMatches = source
+      ? filterDelegationCommands(source.commands, trigger.query).map((command) => ({
+          command,
+          reason: source.disabledReason(command),
+        }))
+      : [];
+    const skills = options.readSkills?.(trigger.editor) ?? null;
+    const skillMatches = skills ? filterDelegationSkills(skills.skills, trigger.query) : [];
     const showsNotice = Boolean(source?.pendingNotice) && trigger.query === "";
-    if (targets.length === 0 && commandMatches.length === 0 && !showsNotice) {
+    if (
+      roles.length === 0 &&
+      targets.length === 0 &&
+      commandMatches.length === 0 &&
+      !showsNotice &&
+      !skills
+    ) {
       close();
       return;
     }
-    const sameQuery = active?.query === trigger.query && active.node === trigger.node;
+    const locale = options.readLocale();
+    const renderKey = [
+      locale,
+      roles
+        .map(
+          ({ role, avatarUrl }) =>
+            `${role.slug}\x1f${role.name}\x1f${role.description}\x1f${role.harnessLabel}\x1f${avatarUrl}`,
+        )
+        .join("\x1e"),
+      targets
+        .map(
+          ({ agent, label, plugin }) =>
+            `${agent}\x1f${label}\x1f${plugin?.icon ?? ""}\x1f${plugin?.iconStyle ?? ""}`,
+        )
+        .join("\x1e"),
+      source
+        ? `${source.pendingNotice ?? ""}\x1f${commandMatches
+            .map(
+              ({ command, reason }) =>
+                `${command.id}\x1f${command.label}\x1f${command.description ?? ""}\x1f${reason ?? ""}`,
+            )
+            .join("\x1e")}`
+        : "",
+      skills
+        ? `${skills.error ?? ""}\x1f${skills.notice ?? ""}\x1f${skills.warning ?? ""}\x1f${skillMatches
+            .map(
+              (skill) =>
+                `${skill.path}\x1f${skill.name}\x1f${skill.scope}\x1f${skill.source}\x1f${skill.description ?? ""}`,
+            )
+            .join("\x1e")}`
+        : "",
+    ].join("\x1d");
+    const sameQuery =
+      active !== null &&
+      active.query === trigger.query &&
+      active.node === trigger.node &&
+      active.start === trigger.start &&
+      active.editor === trigger.editor;
     active = trigger;
+    if (sameQuery && isMenuOpen() && lastRenderKey === renderKey) return;
+    const prevActiveIndex = isMenuOpen() ? activeIndex : 0;
     if (!sameQuery) activeIndex = 0;
-    render(trigger, source ? { source, matches: commandMatches } : null, targets);
+    lastRenderKey = renderKey;
+    render(
+      trigger,
+      locale,
+      roles,
+      source ? { source, matches: commandMatches } : null,
+      targets,
+      skills ? { source: skills, matches: skillMatches } : null,
+      prevActiveIndex,
+    );
     // Keep a menu of only disabled rows open so their explanation stays visible.
     if (rowsRendered === 0) close();
+  };
+
+  const cancelScheduledRefresh = (): void => {
+    if (refreshFrame !== null) {
+      view.cancelAnimationFrame(refreshFrame);
+      refreshFrame = null;
+    }
+    refreshPending = false;
+  };
+
+  const flushScheduledRefresh = (): void => {
+    cancelScheduledRefresh();
+    refresh();
+  };
+
+  const scheduleRefresh = (leading: boolean): void => {
+    if (leading && refreshFrame === null) {
+      refresh();
+      refreshFrame = view.requestAnimationFrame(() => {
+        refreshFrame = null;
+        if (!refreshPending) return;
+        refreshPending = false;
+        refresh();
+      });
+      return;
+    }
+    refreshPending = true;
+    if (refreshFrame !== null) return;
+    refreshFrame = view.requestAnimationFrame(() => {
+      refreshFrame = null;
+      if (!refreshPending) return;
+      refreshPending = false;
+      refresh();
+    });
   };
 
   const waitForSelectionSync = (): Promise<void> =>
@@ -576,6 +934,33 @@ export function installRendererDelegationMention(
     // ProseMirror adopts DOM selection changes asynchronously.
     await waitForSelectionSync();
     return true;
+  };
+
+  const insertRole = async (
+    trigger: ActiveTrigger,
+    range: NativeTextRange,
+    role: RendererDelegationRoleTarget,
+  ): Promise<void> => {
+    let path: string;
+    try {
+      path = roleDelegationMentionPath(role.slug);
+    } catch {
+      return;
+    }
+    const chipLabel = sanitizeRoleMentionLabel(role.name, role.slug);
+    if (
+      insertNativeAgentMention(trigger.editor, range, {
+        name: chipLabel,
+        displayName: chipLabel,
+        path,
+      })
+    ) {
+      return;
+    }
+    if (!(await selectTriggerText(trigger))) return;
+    const carrier = `${formatDelegationMentionLink({ roleSlug: role.slug, label: role.name })} `;
+    const pasted = dispatchPlainTextPaste(trigger.editor, carrier);
+    if (!pasted) ownerDocument.execCommand("insertText", false, carrier);
   };
 
   const insertAgent = async (
@@ -637,25 +1022,51 @@ export function installRendererDelegationMention(
   };
 
   const choose = async (entry: MenuEntry): Promise<void> => {
+    if (entry.kind === "retrySkills") {
+      entry.retry();
+      return;
+    }
     const trigger = active;
+    if (entry.kind === "librarySkill" && trigger && !options.readSkills?.(trigger.editor)) return;
     close();
     if (!trigger || !trigger.node.isConnected) return;
-    const expected = `#${trigger.query}`;
+    const expected = `${trigger.char}${trigger.query}`;
     if (trigger.node.data.slice(trigger.start, trigger.end) !== expected) return;
     const range = { node: trigger.node, start: trigger.start, end: trigger.end, expected };
     inserting = true;
     try {
-      if (entry.kind === "agent") await insertAgent(trigger, range, entry.target);
-      else await runCommand(trigger, range, entry);
+      if (entry.kind === "role") await insertRole(trigger, range, entry.role);
+      else if (entry.kind === "agent") await insertAgent(trigger, range, entry.target);
+      else if (entry.kind === "librarySkill") {
+        const mention = skillMention(entry.skill);
+        if (!insertNativeAgentMention(trigger.editor, range, mention)) {
+          if (!(await selectTriggerText(trigger))) return;
+          const carrier = `[@${mention.name}](${mention.path}) `;
+          if (!dispatchPlainTextPaste(trigger.editor, carrier))
+            ownerDocument.execCommand("insertText", false, carrier);
+        }
+      } else await runCommand(trigger, range, entry);
     } finally {
       inserting = false;
     }
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (!isMenuOpen() || !active || event.isComposing) return;
+    if (event.isComposing) return;
+    if (
+      refreshPending &&
+      (event.key === "ArrowDown" ||
+        event.key === "ArrowUp" ||
+        event.key === "Enter" ||
+        event.key === "Tab" ||
+        event.key === "Escape")
+    ) {
+      flushScheduledRefresh();
+    }
+    if (!isMenuOpen() || !active) return;
     // With nothing selectable, only Escape belongs to the menu.
     if (entries.length === 0 && event.key !== "Escape") return;
+    const prevActiveIndex = activeIndex;
     let handled = true;
     if (event.key === "ArrowDown") activeIndex = (activeIndex + 1) % entries.length;
     else if (event.key === "ArrowUp") {
@@ -668,15 +1079,21 @@ export function installRendererDelegationMention(
     if (!handled) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (isMenuOpen()) highlight();
+    if (isMenuOpen()) highlight(activeIndex !== prevActiveIndex);
   };
 
+  const onInput = (): void => {
+    scheduleRefresh(true);
+  };
+  const onSelectionChange = (): void => {
+    scheduleRefresh(false);
+  };
   const onCompositionStart = (): void => {
     composing = true;
   };
   const onCompositionEnd = (): void => {
     composing = false;
-    refresh();
+    flushScheduledRefresh();
   };
   const onPointerDown = (event: PointerEvent): void => {
     if (isMenuOpen() && !menu.contains(event.target as Node)) close();
@@ -688,8 +1105,8 @@ export function installRendererDelegationMention(
   // Window capture runs before the Composer submit handlers registered on the
   // document, so Enter picks a target instead of sending the prompt.
   view.addEventListener("keydown", onKeyDown, true);
-  ownerDocument.addEventListener("input", refresh, true);
-  ownerDocument.addEventListener("selectionchange", refresh);
+  ownerDocument.addEventListener("input", onInput, true);
+  ownerDocument.addEventListener("selectionchange", onSelectionChange);
   ownerDocument.addEventListener("compositionstart", onCompositionStart, true);
   ownerDocument.addEventListener("compositionend", onCompositionEnd, true);
   ownerDocument.addEventListener("pointerdown", onPointerDown, true);
@@ -697,14 +1114,16 @@ export function installRendererDelegationMention(
   view.addEventListener("scroll", onViewportChange, true);
 
   const dispose = (): void => {
+    cancelScheduledRefresh();
     view.removeEventListener("keydown", onKeyDown, true);
-    ownerDocument.removeEventListener("input", refresh, true);
-    ownerDocument.removeEventListener("selectionchange", refresh);
+    ownerDocument.removeEventListener("input", onInput, true);
+    ownerDocument.removeEventListener("selectionchange", onSelectionChange);
     ownerDocument.removeEventListener("compositionstart", onCompositionStart, true);
     ownerDocument.removeEventListener("compositionend", onCompositionEnd, true);
     ownerDocument.removeEventListener("pointerdown", onPointerDown, true);
     view.removeEventListener("resize", onViewportChange);
     view.removeEventListener("scroll", onViewportChange, true);
+    options.onClose?.();
     menu.remove();
     ownerDocument.querySelector(`style[${STYLE_ATTRIBUTE}]`)?.remove();
   };
@@ -722,11 +1141,21 @@ export function installRendererDelegationMention(
     ownerDocument.execCommand("insertText", false, trigger(previous));
   };
 
+  const syncStyles = (): void => {
+    const allRoles = (options.readRoles?.() ?? []).map((role) => ({
+      role,
+      avatarUrl: resolveRoleMentionAvatarUrl(role, view),
+    }));
+    if (allRoles.length === 0 && lastTargets.length === 0) return;
+    syncChipStylesFor(lastTargets, allRoles);
+  };
+
   return {
     openFor,
     refresh: () => {
-      if (openedFor) refresh();
+      if (openedFor) flushScheduledRefresh();
     },
+    syncStyles,
     dispose,
   };
 }

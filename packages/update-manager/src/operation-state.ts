@@ -4,17 +4,27 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
+  rename,
   rm,
   writeFile,
   type FileHandle,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-import { parseUpdateStatus, type BackgroundUpdateStatus } from "./status.js";
+import {
+  buildInterruptedUpdateStatus,
+  isInterruptedUpdatePhase,
+  parseUpdateStatus,
+  type BackgroundUpdateStatus,
+} from "./status.js";
 
 const LOCK_FILE = "active-update-v1.lock";
 const STATUS_FILE = "status-v1.json";
+const UPDATER_LOG_FILE = "updater.log";
 const TERMINAL_PHASES = new Set(["succeeded", "failed"]);
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [10, 30, 70, 150, 300] as const;
 
 export interface DiscoveredUpdateStatus {
   statusPath: string;
@@ -24,6 +34,7 @@ export interface DiscoveredUpdateStatus {
 export interface UpdateOperationLock {
   readonly path: string;
   setStatusPath(statusPath: string): Promise<void>;
+  transferTo(ownerPid: number): Promise<void>;
   release(): Promise<void>;
 }
 
@@ -91,6 +102,20 @@ export async function discoverLatestUpdateStatus(
   return candidates[0] ?? null;
 }
 
+/** Restore the latest completed operation for 24 hours, including failures before service stop. */
+export async function discoverRecentCompletedUpdateStatus(
+  stateDirectory: string,
+): Promise<DiscoveredUpdateStatus | null> {
+  const latest = await discoverLatestUpdateStatus(stateDirectory);
+  if (
+    !latest ||
+    !TERMINAL_PHASES.has(latest.status.phase) ||
+    latest.status.updatedAt < Math.floor(Date.now() / 1000) - 24 * 60 * 60
+  )
+    return null;
+  return latest;
+}
+
 export async function cleanupTerminalUpdateState(
   stateDirectory: string,
   options: { now?: number; retentionSeconds?: number } = {},
@@ -140,6 +165,7 @@ export async function acquireUpdateOperationLock(
   await handle.sync();
   await handle.close();
   let released = false;
+  let operationStatusPath: string | null = null;
   return {
     path: lockPath,
     async setStatusPath(statusPath: string) {
@@ -150,6 +176,27 @@ export async function acquireUpdateOperationLock(
         `${JSON.stringify({ ownerPid: process.pid, statusPath: path.normalize(statusPath) })}\n`,
         { encoding: "utf8", mode: 0o600 },
       );
+      operationStatusPath = path.normalize(statusPath);
+    },
+    async transferTo(ownerPid: number) {
+      if (released || !operationStatusPath) throw new Error("Update operation is not prepared");
+      if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)
+        throw new Error("Invalid update owner PID");
+      const temporary = `${lockPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(
+          temporary,
+          `${JSON.stringify({ ownerPid, statusPath: operationStatusPath })}\n`,
+          {
+            encoding: "utf8",
+            mode: 0o600,
+            flag: "wx",
+          },
+        );
+        await rename(temporary, lockPath);
+      } finally {
+        await rm(temporary, { force: true });
+      }
     },
     async release() {
       if (released) return;
@@ -169,41 +216,140 @@ function processIsAlive(processId: number): boolean {
   }
 }
 
+async function replaceFileAtomically(filePath: string, content: string): Promise<void> {
+  const temporary = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    let retryIndex = 0;
+    for (;;) {
+      try {
+        await rename(temporary, filePath);
+        return;
+      } catch (error) {
+        const retryDelay = WINDOWS_RENAME_RETRY_DELAYS_MS[retryIndex];
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          process.platform !== "win32" ||
+          retryDelay === undefined ||
+          (code !== "EACCES" && code !== "EBUSY" && code !== "EPERM")
+        ) {
+          throw error;
+        }
+        retryIndex += 1;
+        await new Promise((resolve) => setTimeout(resolve, retryDelay));
+      }
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function isOperationStatusPath(stateDirectory: string, statusPath: string): Promise<boolean> {
+  if (path.basename(statusPath) !== STATUS_FILE) return false;
+  if (!(await regularFile(statusPath))) return false;
+  try {
+    const resolvedState = await realpath(stateDirectory);
+    const resolvedOperation = await realpath(path.dirname(statusPath));
+    return (
+      path.dirname(resolvedOperation) === resolvedState &&
+      path.basename(resolvedOperation).startsWith("update-")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function finalizeInterruptedStatus(
+  stateDirectory: string,
+  statusPath: string,
+  status: BackgroundUpdateStatus,
+): Promise<void> {
+  if (!isInterruptedUpdatePhase(status.phase)) return;
+  if (!(await isOperationStatusPath(stateDirectory, statusPath))) return;
+  const updaterLogPath = path.join(path.dirname(statusPath), UPDATER_LOG_FILE);
+  const hasUpdaterLog = await regularFile(updaterLogPath);
+  const failed = buildInterruptedUpdateStatus(
+    status,
+    hasUpdaterLog ? { updaterLogPath } : undefined,
+  );
+  await replaceFileAtomically(statusPath, `${JSON.stringify(failed)}\n`);
+}
+
+async function recoverOrphanedInterruptedStatuses(
+  stateDirectory: string,
+  lockPath: string,
+): Promise<void> {
+  if (!path.isAbsolute(stateDirectory)) return;
+  let entries;
+  try {
+    entries = await readdir(stateDirectory, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.startsWith("update-"))
+      continue;
+    if (await regularFile(lockPath)) return;
+    const statusPath = path.join(stateDirectory, entry.name, STATUS_FILE);
+    if (!(await regularFile(statusPath))) continue;
+    try {
+      const status = parseUpdateStatus(JSON.parse(await readFile(statusPath, "utf8")));
+      if (!isInterruptedUpdatePhase(status.phase)) continue;
+      if (await regularFile(lockPath)) return;
+      await finalizeInterruptedStatus(stateDirectory, statusPath, status);
+    } catch {
+      // Preserve malformed local state for diagnostics.
+    }
+  }
+}
+
 export async function recoverUpdateOperationLock(stateDirectory: string): Promise<void> {
   const lockPath = path.join(stateDirectory, LOCK_FILE);
-  if (!(await regularFile(lockPath))) return;
-  let ownerPid: unknown;
-  let statusPath: unknown;
-  let remoteUpdate = false;
-  try {
-    const value = JSON.parse(await readFile(lockPath, "utf8")) as Record<string, unknown>;
-    ownerPid = value.ownerPid;
-    statusPath = value.statusPath;
-    remoteUpdate = value.remoteUpdate === true;
-  } catch {
-    return;
-  }
-  if (
-    remoteUpdate &&
-    typeof ownerPid === "number" &&
-    Number.isSafeInteger(ownerPid) &&
-    ownerPid > 0 &&
-    !processIsAlive(ownerPid)
-  ) {
-    await rm(lockPath, { force: true });
-    return;
-  }
-  if (typeof statusPath !== "string" || !path.isAbsolute(statusPath)) return;
-  try {
-    const status = parseUpdateStatus(JSON.parse(await readFile(statusPath, "utf8")));
+  if (await regularFile(lockPath)) {
+    let ownerPid: unknown;
+    let statusPath: unknown;
+    let remoteUpdate = false;
+    try {
+      const value = JSON.parse(await readFile(lockPath, "utf8")) as Record<string, unknown>;
+      ownerPid = value.ownerPid;
+      statusPath = value.statusPath;
+      remoteUpdate = value.remoteUpdate === true;
+    } catch {
+      return;
+    }
     if (
-      TERMINAL_PHASES.has(status.phase) ||
-      typeof ownerPid !== "number" ||
+      remoteUpdate &&
+      typeof ownerPid === "number" &&
+      Number.isSafeInteger(ownerPid) &&
+      ownerPid > 0 &&
       !processIsAlive(ownerPid)
     ) {
       await rm(lockPath, { force: true });
+    } else {
+      if (typeof statusPath !== "string" || !path.isAbsolute(statusPath)) return;
+      try {
+        const status = parseUpdateStatus(JSON.parse(await readFile(statusPath, "utf8")));
+        const ownerDead = typeof ownerPid !== "number" || !processIsAlive(ownerPid);
+        if (TERMINAL_PHASES.has(status.phase)) {
+          await rm(lockPath, { force: true });
+        } else if (ownerDead) {
+          try {
+            await finalizeInterruptedStatus(stateDirectory, statusPath, status);
+          } catch {
+            // Diagnostic status finalization is best-effort and must not block unlocking.
+          }
+          await rm(lockPath, { force: true });
+        } else {
+          return;
+        }
+      } catch {
+        // Keep an ambiguous active lock fail-closed.
+        return;
+      }
     }
-  } catch {
-    // Keep an ambiguous active lock fail-closed.
+  }
+  if (!(await regularFile(lockPath))) {
+    await recoverOrphanedInterruptedStatuses(stateDirectory, lockPath);
   }
 }

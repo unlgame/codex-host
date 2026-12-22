@@ -2,19 +2,30 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { HarnessOutput } from "@codexhost/harness-adapter";
+import {
+  parseHostUsage,
+  type HarnessOutput,
+  type HarnessSession,
+} from "@codexhost/harness-adapter";
+import type { SessionNotification } from "@agentclientprotocol/sdk";
 import {
   codeBuddyProjectSlug,
+  CodeBuddyAdapter,
   CodeBuddyError,
   modelRef,
   type CodeBuddyClient,
   type CodeBuddyClientFactory,
 } from "@codexhost/adapter-codebuddy";
-import { hostTurnIdSchema, nativeSessionRefSchema } from "@codexhost/shared-contracts";
+import {
+  harnessPermissionModeIdSchema,
+  harnessThinkingOptionIdSchema,
+  hostTurnIdSchema,
+  nativeSessionRefSchema,
+} from "@codexhost/shared-contracts";
 import { WorkBuddyAdapter } from "../src/workbuddy-adapter.js";
 import { WORKBUDDY_RUNTIME_PROFILE } from "../src/common.js";
 
-const adapters: WorkBuddyAdapter[] = [];
+const adapters: CodeBuddyAdapter[] = [];
 afterEach(async () => {
   await Promise.all(adapters.splice(0).map((adapter) => adapter.close()));
 });
@@ -57,6 +68,198 @@ function fakeFactory(): CodeBuddyClientFactory {
       close: async () => {},
     }) satisfies CodeBuddyClient;
 }
+
+async function contextFixture(Adapter: typeof CodeBuddyAdapter, history = "") {
+  let handlers: Parameters<CodeBuddyClientFactory>[0]["handlers"] | undefined;
+  const options = (model = "native/model") =>
+    configOptions.map((option) => ({
+      ...option,
+      type: "select" as const,
+      name: option.id,
+      ...(option.id === "model"
+        ? {
+            currentValue: model,
+            options: [...option.options, { value: "other", name: "Other Model" }],
+          }
+        : {}),
+    }));
+  const configure = vi.fn<CodeBuddyClient["configure"]>(async (_sessionId, id, value) => ({
+    configOptions: options().map((option) => ({
+      ...option,
+      currentValue: option.id === id ? value : option.currentValue,
+    })),
+  }));
+  const adapter = new Adapter({
+    environment: {},
+    readHistory: async () => history,
+    clientFactory: (context) => {
+      handlers = context.handlers;
+      return {
+        ...fakeFactory()(context),
+        open: async () => ({ sessionId: "context-session", configOptions: options() }),
+        configure,
+      };
+    },
+  });
+  adapters.push(adapter);
+  const opened = await adapter.open({ kind: "create", cwd: process.cwd() });
+  if (!opened.ok) throw Error(opened.error.message);
+  const session = opened.value;
+  const outputs: HarnessOutput[] = [];
+  const collected = (async () => {
+    for await (const output of session.outputs) outputs.push(output);
+  })();
+  return {
+    session,
+    outputs,
+    configure,
+    options,
+    update(update: SessionNotification["update"]) {
+      if (!handlers) throw Error("No native client");
+      handlers.update({ sessionId: "context-session", update });
+    },
+    async usage() {
+      await session.close();
+      await collected;
+      return outputs.flatMap((output) =>
+        output.kind === "event" && output.event.type === "session.usage.changed"
+          ? [output.event.usage === null ? null : parseHostUsage(output.event.usage)]
+          : [],
+      );
+    },
+  };
+}
+
+describe.each([
+  { name: "CodeBuddy", Adapter: CodeBuddyAdapter },
+  { name: "WorkBuddy", Adapter: WorkBuddyAdapter },
+])("$name context ownership", ({ Adapter }) => {
+  it("clears the previous context when a Model selection has no new usage", async () => {
+    const f = await contextFixture(Adapter);
+    f.update({ sessionUpdate: "usage_update", used: 30000, size: 300000 });
+    expect(
+      await f.session.execute({ type: "model.select", model: modelRef("other") }),
+    ).toMatchObject({
+      ok: true,
+    });
+    await f.session.refreshUsage?.();
+    expect((await f.usage()).at(-1)).toBeNull();
+    const cleared = f.outputs.findIndex(
+      (output) =>
+        output.kind === "event" &&
+        output.event.type === "session.usage.changed" &&
+        output.event.usage === null,
+    );
+    const changed = f.outputs.findIndex(
+      (output) =>
+        output.kind === "event" &&
+        output.event.type === "session.state.changed" &&
+        output.event.state.effectiveModel?.id === modelRef("other").id,
+    );
+    expect(cleared).toBeGreaterThanOrEqual(0);
+    expect(changed).toBeGreaterThan(cleared);
+  });
+
+  it.each(["selection", "native update"])(
+    "keeps cumulative usage when %s invalidates the context",
+    async (trigger) => {
+      const history = JSON.stringify({
+        id: "assistant",
+        type: "message",
+        role: "assistant",
+        content: "reply",
+        providerData: {
+          messageId: "request",
+          model: "native/model",
+          rawUsage: {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            credit: 2,
+          },
+        },
+      });
+      const f = await contextFixture(Adapter, history);
+      await f.session.refreshUsage?.();
+      f.update({ sessionUpdate: "usage_update", used: 30000, size: 300000 });
+      if (trigger === "selection")
+        expect(
+          await f.session.execute({ type: "model.select", model: modelRef("other") }),
+        ).toMatchObject({ ok: true });
+      else f.update({ sessionUpdate: "config_option_update", configOptions: f.options("other") });
+      await f.session.refreshUsage?.();
+      const usage = (await f.usage()).at(-1);
+      expect(usage).toEqual({
+        inputTokens: 100,
+        outputTokens: 20,
+        totalTokens: 120,
+        totalCredits: 2,
+      });
+    },
+  );
+
+  it.each(["before", "after"])(
+    "handles usage arriving %s Model confirmation and before the configure response",
+    async (timing) => {
+      const f = await contextFixture(Adapter);
+      f.update({ sessionUpdate: "usage_update", used: 30000, size: 300000 });
+      f.configure.mockImplementationOnce(async () => {
+        if (timing === "after")
+          f.update({ sessionUpdate: "config_option_update", configOptions: f.options("other") });
+        f.update({ sessionUpdate: "usage_update", used: 40000, size: 1000000 });
+        return { configOptions: f.options("other") };
+      });
+      expect(
+        await f.session.execute({ type: "model.select", model: modelRef("other") }),
+      ).toMatchObject({ ok: true });
+      const usage = await f.usage();
+      expect(usage[0]).toMatchObject({ contextWindowTokens: 300000 });
+      if (timing === "before") expect(usage.at(-1)).toBeNull();
+      else {
+        const firstNew = usage.findIndex((value) => value?.contextWindowTokens === 1000000);
+        expect(firstNew).toBeGreaterThan(0);
+        expect(usage.slice(firstNew)).toEqual(
+          expect.arrayContaining([
+            { contextUsedTokens: 40000, contextWindowTokens: 1000000, contextUsagePercent: 4 },
+          ]),
+        );
+        expect(usage.slice(firstNew).every((value) => value?.contextWindowTokens === 1000000)).toBe(
+          true,
+        );
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "same Model",
+      select: (session: HarnessSession) =>
+        session.execute({ type: "model.select", model: modelRef("native/model") }),
+    },
+    {
+      name: "Thinking",
+      select: (session: HarnessSession) =>
+        session.execute({
+          type: "thinking.select",
+          thinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
+        }),
+    },
+    {
+      name: "Permission Mode",
+      select: (session: HarnessSession) =>
+        session.execute({
+          type: "permissionMode.select",
+          permissionModeId: harnessPermissionModeIdSchema.parse("plan"),
+        }),
+    },
+  ])("keeps context across $name selection without a Model change", async ({ select }) => {
+    const f = await contextFixture(Adapter);
+    f.update({ sessionUpdate: "usage_update", used: 30000, size: 300000 });
+    expect(await select(f.session)).toMatchObject({ ok: true });
+    f.update({ sessionUpdate: "config_option_update", configOptions: f.options() });
+    expect((await f.usage()).every((usage) => usage?.contextWindowTokens === 300000)).toBe(true);
+  });
+});
 
 describe("WorkBuddy Adapter identity", () => {
   it.each(["notification", "explicit refresh"])(
@@ -224,8 +427,132 @@ describe("WorkBuddy Adapter identity", () => {
       capabilities: {
         history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
         subagents: { observe: true, readTranscript: true },
+        autonomousTurns: { observe: true },
       },
     });
+  });
+
+  it.each(["darwin", "linux", "win32"] as const)(
+    "supplements the four global tiers on %s and requires a known ID and native confirmation",
+    async (platform) => {
+      const tiers = ["fast-model", "balanced-model", "primary-model", "deep-model"] as const;
+      const options = (currentValue: string) => [
+        {
+          id: "model",
+          currentValue,
+          options: [...tiers, "custom-local:extra", "custom-local:team/local"].map((value) => ({
+            value,
+            name: value,
+          })),
+        },
+        ...configOptions.slice(1),
+      ];
+      let current = "team/local";
+      const adapter = new WorkBuddyAdapter({
+        platform,
+        environment: {},
+        readHistory: async () => "",
+        productModels: async () => [
+          { id: "extra", name: "Extra", bundledCandidate: true },
+          { id: "refused", name: "Refused", bundledCandidate: true },
+        ],
+        clientFactory: (context) => ({
+          ...fakeFactory()(context),
+          open: async () => ({ sessionId: "tiers", configOptions: options(current) }),
+          configure: async (_session, id, value) => {
+            if (id === "model")
+              current = value === "refused" ? tiers[0] : value.replace(/^custom-local:/u, "");
+            return { configOptions: options(current) };
+          },
+        }),
+      });
+      adapters.push(adapter);
+      const inspection = await adapter.inspect({ cwd: process.cwd() });
+      if (inspection.status !== "ready") throw Error("inspection failed");
+      expect(inspection.catalog.defaultModel?.id).toBe("custom-local:team/local");
+      expect(inspection.catalog.models.map((m) => m.ref.id)).toEqual([
+        ...tiers,
+        "custom-local:extra",
+        "custom-local:team/local",
+        "extra",
+        "refused",
+      ]);
+      expect(inspection.catalog.models.at(-1)?.label).toBe("Refused · Bundled");
+      const opened = await adapter.open({
+        kind: "create",
+        cwd: process.cwd(),
+        model: modelRef("extra"),
+      });
+      if (!opened.ok) throw Error(opened.error.message);
+      expect(opened.value.initialState.effectiveModel?.id).toBe("extra");
+      const refreshed = await adapter.inspect({ cwd: process.cwd(), refresh: true });
+      if (refreshed.status !== "ready") throw Error("refresh failed");
+      expect(refreshed.catalog.models.map((m) => m.ref.id)).toEqual(
+        inspection.catalog.models.map((m) => m.ref.id),
+      );
+      expect(refreshed.catalog.defaultModel?.id).toBe("extra");
+      expect(refreshed.catalog.models.at(-2)?.label).toBe("Extra · Bundled");
+      const select = (id: string) =>
+        opened.value.execute({ type: "model.select", model: modelRef(id) });
+      expect(await select("unknown")).toMatchObject({
+        ok: false,
+        error: { code: "invalidRequest" },
+      });
+      expect(await select("refused")).toMatchObject({
+        ok: false,
+        error: { code: "protocolError" },
+      });
+      expect(await select("custom-local:extra")).toMatchObject({ ok: true });
+      expect(
+        await opened.value.execute({
+          type: "thinking.select",
+          thinkingOptionId: harnessThinkingOptionIdSchema.parse("low"),
+        }),
+      ).toMatchObject({ ok: true });
+      expect(await opened.value.readSnapshot()).toMatchObject({
+        value: { state: { effectiveModel: modelRef("custom-local:extra") } },
+      });
+      expect(await select("extra")).toMatchObject({ ok: true });
+      expect(await opened.value.readSnapshot()).toMatchObject({
+        value: { state: { effectiveModel: modelRef("extra") } },
+      });
+    },
+  );
+
+  it("checks the exact Model echo when ACP replaces the tier list during a switch back", async () => {
+    const tiers = ["fast-model", "balanced-model", "primary-model", "deep-model"];
+    const options = (currentValue: string, ids: string[]) => [
+      { id: "model", currentValue, options: ids.map((value) => ({ value, name: value })) },
+      ...configOptions.slice(1),
+    ];
+    const configure = vi
+      .fn<CodeBuddyClient["configure"]>()
+      .mockResolvedValueOnce({ configOptions: options("extra", tiers) })
+      .mockResolvedValueOnce({ configOptions: options("extra", tiers) })
+      .mockResolvedValueOnce({ configOptions: options("fast-model", ["extra", "native"]) });
+    const adapter = new WorkBuddyAdapter({
+      platform: "darwin",
+      environment: {},
+      productModels: async () => [{ id: "extra", name: "Extra", bundledCandidate: true }],
+      clientFactory: (context) => ({
+        ...fakeFactory()(context),
+        open: async () => ({ sessionId: "tiers", configOptions: options("fast-model", tiers) }),
+        configure,
+      }),
+    });
+    adapters.push(adapter);
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: process.cwd(),
+      model: modelRef("extra"),
+    });
+    if (!opened.ok) throw Error(opened.error.message);
+    const select = (id: string) =>
+      opened.value.execute({ type: "model.select", model: modelRef(id) });
+    expect(await select("fast-model")).toMatchObject({ error: { code: "protocolError" } });
+    expect(await select("fast-model")).toMatchObject({ ok: true });
+    expect(await select("deep-model")).toMatchObject({ error: { code: "invalidRequest" } });
+    expect(configure).toHaveBeenCalledTimes(3);
   });
 
   it("adds deduplicated WorkBuddy product-file Models to the selectable catalog", async () => {
@@ -243,7 +570,11 @@ describe("WorkBuddy Adapter identity", () => {
     expect(await adapter.inspect({ cwd: process.cwd() })).toMatchObject({
       status: "ready",
       catalog: {
-        models: [{ label: "Native Model" }, { label: "GLM-5.2 · 0.79x" }],
+        models: [
+          { label: "Native Model" },
+          { ref: { id: "glm-5.2" }, label: "GLM-5.2 · 0.79x" },
+          { ref: { id: "glm-5.2-alias" }, label: "glm-5.2 · 0.79x" },
+        ],
       },
     });
   });
@@ -252,6 +583,59 @@ describe("WorkBuddy Adapter identity", () => {
     const adapter = new WorkBuddyAdapter({
       platform: "win32",
       clientFactory: fakeFactory(),
+      productModels: async () => [{ id: "glm-5.2", name: "GLM-5.2" }],
+    });
+    adapters.push(adapter);
+
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: process.cwd(),
+      environment: {},
+      model: modelRef("glm-5.2"),
+    });
+
+    expect(opened).toMatchObject({
+      ok: true,
+      value: {
+        initialState: {
+          effectiveModel: modelRef("glm-5.2"),
+          resolvedModelLabel: "glm-5.2",
+        },
+      },
+    });
+  });
+
+  it("keeps unlisted Windows product-file Model selection distinct from a custom-local option", async () => {
+    const optionsWithCustomLocal = configOptions.map((option) =>
+      option.id === "model"
+        ? {
+            ...option,
+            options: [
+              ...option.options,
+              { value: "custom-local:glm-5.2", name: "Custom Local GLM-5.2" },
+            ],
+          }
+        : option,
+    );
+    const adapter = new WorkBuddyAdapter({
+      platform: "win32",
+      clientFactory: () => ({
+        initialize: async () => ({ protocolVersion: 1 }),
+        open: async (_cwd, sessionId) => ({
+          sessionId: sessionId ?? "workbuddy-native",
+          configOptions: optionsWithCustomLocal,
+        }),
+        configure: async (_sessionId, id, value) => ({
+          configOptions: optionsWithCustomLocal.map((option) => ({
+            ...option,
+            currentValue: option.id === id ? value : option.currentValue,
+          })),
+        }),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        cancel: async () => {},
+        answer: async () => {},
+        close: async () => {},
+      }),
       productModels: async () => [{ id: "glm-5.2", name: "GLM-5.2" }],
     });
     adapters.push(adapter);
@@ -317,58 +701,111 @@ describe("WorkBuddy Adapter identity", () => {
     });
   });
 
-  it("reads default history only from .workbuddy-ai", async () => {
-    const home = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-"));
-    const cwd = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-cwd-"));
-    const sessionId = "workbuddy-history";
-    const slug = codeBuddyProjectSlug(cwd, WORKBUDDY_RUNTIME_PROFILE);
-    const workBuddyProject = path.join(home, ".workbuddy-ai", "projects", slug);
-    const codeBuddyProject = path.join(home, ".codebuddy", "projects", slug);
-    await Promise.all([
-      mkdir(workBuddyProject, { recursive: true }),
-      mkdir(codeBuddyProject, { recursive: true }),
-    ]);
-    const rows = (input: string) =>
-      [
-        { type: "message", role: "user", id: "user", sessionId, cwd, content: input },
-        {
-          type: "message",
-          role: "assistant",
-          id: "assistant",
-          parentId: "user",
-          sessionId,
-          cwd,
-          status: "completed",
-          content: "done",
-        },
-      ]
-        .map((row) => JSON.stringify(row))
-        .join("\n");
-    await Promise.all([
-      writeFile(path.join(workBuddyProject, `${sessionId}.jsonl`), rows("from WorkBuddy")),
-      writeFile(path.join(codeBuddyProject, `${sessionId}.jsonl`), rows("from CodeBuddy")),
-    ]);
+  it.each([
+    ["darwin", ".workbuddy-ai", "from WorkBuddy macOS/Windows"],
+    ["win32", ".workbuddy-ai", "from WorkBuddy macOS/Windows"],
+    ["linux", ".workbuddy-ai", "from WorkBuddy macOS/Windows"],
+  ] as const)(
+    "reads %s default history only from %s",
+    async (platform, _expectedDirectory, expectedInput) => {
+      const home = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-"));
+      const cwd = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-cwd-"));
+      const sessionId = "workbuddy-history";
+      const slug = codeBuddyProjectSlug(cwd, WORKBUDDY_RUNTIME_PROFILE);
+      const desktopWorkBuddyProject = path.join(home, ".workbuddy-ai", "projects", slug);
+      const linuxWorkBuddyProject = path.join(home, ".workbuddy", "projects", slug);
+      const codeBuddyProject = path.join(home, ".codebuddy", "projects", slug);
+      await Promise.all([
+        mkdir(desktopWorkBuddyProject, { recursive: true }),
+        mkdir(linuxWorkBuddyProject, { recursive: true }),
+        mkdir(codeBuddyProject, { recursive: true }),
+      ]);
+      const rows = (input: string) =>
+        [
+          { type: "message", role: "user", id: "user", sessionId, cwd, content: input },
+          {
+            type: "message",
+            role: "assistant",
+            id: "assistant",
+            parentId: "user",
+            sessionId,
+            cwd,
+            status: "completed",
+            content: "done",
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n");
+      await Promise.all([
+        writeFile(
+          path.join(desktopWorkBuddyProject, `${sessionId}.jsonl`),
+          rows("from WorkBuddy macOS/Windows"),
+        ),
+        writeFile(
+          path.join(linuxWorkBuddyProject, `${sessionId}.jsonl`),
+          rows("from WorkBuddy Linux"),
+        ),
+        writeFile(path.join(codeBuddyProject, `${sessionId}.jsonl`), rows("from CodeBuddy")),
+      ]);
 
-    const adapter = new WorkBuddyAdapter({
-      environment: { HOME: home, CODEBUDDY_CONFIG_DIR: path.join(home, ".codebuddy") },
-      clientFactory: fakeFactory(),
-    });
-    adapters.push(adapter);
-    const opened = await adapter.open({
-      kind: "resume",
-      cwd,
-      nativeRef: nativeSessionRefSchema.parse({
-        harnessId: "workbuddy",
-        nativeSessionId: sessionId,
-        formatVersion: 1,
-      }),
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-    expect(await opened.value.readSnapshot()).toMatchObject({
-      value: { turns: [{ input: [{ text: "from WorkBuddy" }] }] },
-    });
-  });
+      const adapter = new WorkBuddyAdapter({
+        platform,
+        environment: { HOME: home, CODEBUDDY_CONFIG_DIR: path.join(home, ".codebuddy") },
+        clientFactory: fakeFactory(),
+      });
+      adapters.push(adapter);
+      const opened = await adapter.open({
+        kind: "resume",
+        cwd,
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "workbuddy",
+          nativeSessionId: sessionId,
+          formatVersion: 1,
+        }),
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      expect(await opened.value.readSnapshot()).toMatchObject({
+        value: { turns: [{ input: [{ text: expectedInput }] }] },
+      });
+    },
+  );
+
+  it.each([
+    ["global", "workbuddy", "WorkBuddy"],
+    ["cn", "workbuddy-cn", "WorkBuddy CN"],
+  ] as const)(
+    "keeps %s availability light and preserves its authentication failure",
+    async (distribution, harnessId, brand) => {
+      const open = vi.fn<CodeBuddyClient["open"]>();
+      const initialize = vi
+        .fn<CodeBuddyClient["initialize"]>()
+        .mockResolvedValue({ protocolVersion: 1 });
+      const adapter = new WorkBuddyAdapter({
+        distribution,
+        platform: "win32",
+        clientFactory: (context) => ({ ...fakeFactory()(context), initialize, open }),
+        productModels: async () => [{ id: "static-model", name: "Static Model" }],
+      });
+      adapters.push(adapter);
+
+      expect(adapter.harnessId).toBe(harnessId);
+      await expect(adapter.inspect({ purpose: "availability" })).resolves.toMatchObject({
+        status: "ready",
+        catalog: { models: [{ ref: { id: "static-model" } }] },
+      });
+      initialize.mockRejectedValueOnce(
+        new CodeBuddyError("authenticationRequired", "Sign in again"),
+      );
+      await expect(
+        adapter.inspect({ purpose: "availability", refresh: true }),
+      ).resolves.toMatchObject({
+        status: "unavailable",
+        error: { code: "authenticationRequired", message: `${brand}: Sign in again` },
+      });
+      expect(open).not.toHaveBeenCalled();
+    },
+  );
 
   it("brands authentication failures as WorkBuddy", async () => {
     const adapter = new WorkBuddyAdapter({

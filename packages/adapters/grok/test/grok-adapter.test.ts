@@ -24,6 +24,7 @@ import {
   GrokAdapter,
   GrokTransportError,
   GROK_SESSION_FORK_METHOD,
+  readGrokNativeHistory,
   type GrokAcpTransportLike,
   type GrokOpenInput,
   type GrokOpenResult,
@@ -32,6 +33,7 @@ import {
 } from "../src/index.js";
 
 import { parseGrokQuestionRequest } from "../src/grok-questions.js";
+import { writeUnifiedGrokSession } from "./unified-storage-fixture.js";
 
 const initialize: InitializeResponse = {
   protocolVersion: 1,
@@ -56,6 +58,36 @@ const initialize: InitializeResponse = {
     },
   },
 };
+
+const nativeGatewayModel = "magpie/grok-2/grok-4.7";
+const gatewayAliasModel = "magpie-grok47";
+const gatewayModelIds = [nativeGatewayModel, gatewayAliasModel, "grok-4.6", "grok-4.5"];
+
+function gatewayModelInitialize(currentModelId = nativeGatewayModel): InitializeResponse {
+  return {
+    ...initialize,
+    _meta: {
+      modelState: {
+        currentModelId,
+        availableModels: gatewayModelIds.map((modelId) => ({
+          modelId,
+          name: modelId,
+          _meta: {
+            totalContextTokens:
+              modelId === nativeGatewayModel
+                ? 500000
+                : modelId === gatewayAliasModel
+                  ? 272000
+                  : 256000,
+            ...(modelId === nativeGatewayModel ? { contextWindows: [256000, 500000] } : {}),
+            reasoningEffort: "high",
+            reasoningEfforts: [{ id: "high", label: "High" }],
+          },
+        })),
+      },
+    },
+  };
+}
 
 const nativeResponseUsage = {
   input_tokens: 100,
@@ -99,7 +131,7 @@ class FakeGrokTransport implements GrokAcpTransportLike {
   #compactOnEvent: ((event: GrokTransportEvent) => void) | null = null;
 
   async inspect(): Promise<InitializeResponse> {
-    return initialize;
+    return this.initializeResponse;
   }
 
   async open(input: GrokOpenInput): Promise<GrokOpenResult> {
@@ -459,6 +491,82 @@ describe("Grok Adapter questions", () => {
 });
 
 describe("Grok Adapter ACP projection", () => {
+  it("keeps pending characters when media appears during an append-only message", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "grok-media-stream-"));
+    const transport = new FakeGrokTransport();
+    const adapter = new GrokAdapter(
+      {},
+      {
+        randomUUID: () => crypto.randomUUID(),
+        createTransport: () => transport,
+        fetchCredits: async () => null,
+      },
+    );
+    try {
+      const opened = await adapter.open({ kind: "create", cwd });
+      if (!opened.ok) throw new Error(opened.error.message);
+      const session = opened.value;
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      const turnId = hostTurnIdSchema.parse("grok-media-stream");
+      await session.execute({
+        type: "turn.start",
+        turnId,
+        input: [{ type: "text", text: "show" }],
+      });
+      expect(await nextEvent(iterator)).toMatchObject({ type: "turn.started" });
+      const first = "![missing](later.png) and `";
+      transport.event({ type: "agent.text", messageId: "first", text: first });
+      const started = await nextEvent(iterator);
+      const update = await nextEvent(iterator);
+      expect(started).toMatchObject({ type: "item.started", item: { type: "agentMessage" } });
+      expect(update).toMatchObject({
+        type: "item.updated",
+        update: { type: "text.append", text: first.slice(0, -1) },
+      });
+      await writeFile(path.join(cwd, "later.png"), "synthetic image");
+      transport.event({ type: "agent.text", messageId: "first", text: "later.png`。done" });
+      // A new message gets a fresh file-check cache; the earlier message keeps its decision.
+      transport.event({
+        type: "agent.text",
+        messageId: "second",
+        text: "![ready](later.png) `unfinished",
+      });
+      transport.finish();
+      const events: HostEvent[] = [started, update];
+      for (;;) {
+        const output = await nextOutput(iterator);
+        if (output.kind !== "event") continue;
+        events.push(output.event);
+        if (output.event.type === "turn.completed") break;
+      }
+      const completed = events.flatMap((event) =>
+        event.type === "item.completed" && event.snapshot.item.type === "agentMessage"
+          ? [event.snapshot.item]
+          : [],
+      );
+      expect(completed.map(({ text }) => text)).toEqual([
+        first + "later.png`。done",
+        `![ready](${path.join(cwd, "later.png").replaceAll("\\", "/")}) \`unfinished`,
+      ]);
+      for (const item of completed) {
+        expect(
+          events
+            .flatMap((event) =>
+              event.type === "item.updated" &&
+              event.itemId === item.itemId &&
+              event.update.type === "text.append"
+                ? [event.update.text]
+                : [],
+            )
+            .join(""),
+        ).toBe(item.text);
+      }
+    } finally {
+      await adapter.close();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("passes per-Session delegation environment to the ACP transport", async () => {
     const transport = new FakeGrokTransport();
     const createTransport = vi.fn(() => transport);
@@ -526,6 +634,53 @@ describe("Grok Adapter ACP projection", () => {
 
     await adapter.close();
   });
+
+  it.each(["expiry", "explicit refresh", "different cwd"])(
+    "reloads the native Model catalog after %s",
+    async (reason) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(0);
+      const transport = new FakeGrokTransport();
+      const adapter = new GrokAdapter(
+        {},
+        {
+          randomUUID: () => "grok-id",
+          createTransport: () => transport,
+          fetchCredits: async () => null,
+        },
+      );
+      try {
+        const initial = await adapter.inspect({ cwd: "/synthetic" });
+        transport.initializeResponse = {
+          ...initialize,
+          _meta: {
+            modelState: {
+              currentModelId: "grok-4.7-build-fast",
+              availableModels: [{ modelId: "grok-4.7-build-fast", name: "Grok 4.7 Fast" }],
+            },
+          },
+        };
+        vi.setSystemTime(29_999);
+        expect(await adapter.inspect({ cwd: "/synthetic" })).toEqual(initial);
+        if (reason === "expiry") vi.setSystemTime(30_000);
+        await expect(
+          adapter.inspect({
+            cwd: reason === "different cwd" ? "/other" : "/synthetic",
+            ...(reason === "explicit refresh" ? { refresh: true } : {}),
+          }),
+        ).resolves.toMatchObject({
+          status: "ready",
+          catalog: {
+            models: [{ ref: { id: "grok-4.7-build-fast" } }],
+            defaultModel: { id: "grok-4.7-build-fast" },
+          },
+        });
+      } finally {
+        await adapter.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("uses always-approve for unattended full-access sessions", async () => {
     const transport = new FakeGrokTransport();
@@ -780,6 +935,77 @@ describe("Grok Adapter ACP projection", () => {
       modelId: "grok-4.6",
     });
     await adapter.close();
+  });
+
+  it("round-trips a native slash Model ID through inspection, creation, and selection", async () => {
+    const transport = new FakeGrokTransport();
+    transport.initializeResponse = gatewayModelInitialize();
+    const adapter = new GrokAdapter(
+      {},
+      {
+        randomUUID: () => "grok-id",
+        createTransport: () => transport,
+        fetchCredits: async () => null,
+      },
+    );
+    const inspection = await adapter.inspect({ cwd: "/synthetic" });
+    if (inspection.status !== "ready") throw new Error("Expected a ready Grok inspection");
+    expect(inspection.catalog.models.map(({ ref }) => ref.id)).toEqual(gatewayModelIds);
+
+    const nativeRef = harnessModelRefSchema.parse({ id: nativeGatewayModel });
+    const opened = await adapter.open({ kind: "create", cwd: "/synthetic", model: nativeRef });
+    if (!opened.ok) throw new Error(opened.error.message);
+    expect(transport.openCalls).toContainEqual({
+      kind: "create",
+      permissionModeId: "ask",
+      modelId: nativeGatewayModel,
+    });
+    expect(opened.value.initialState.effectiveModel).toEqual(nativeRef);
+
+    await expect(
+      opened.value.execute({
+        type: "model.select",
+        model: harnessModelRefSchema.parse({ id: gatewayAliasModel }),
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(transport.setModel).toHaveBeenLastCalledWith(gatewayAliasModel, "high", undefined);
+    await expect(
+      opened.value.execute({ type: "model.select", model: nativeRef }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(transport.setModel).toHaveBeenLastCalledWith(nativeGatewayModel, "high", 500000);
+    await adapter.close();
+  });
+
+  it("restores the saved native slash Model when cold resume returns no Model state", async () => {
+    const transport = new FakeGrokTransport();
+    transport.initializeResponse = gatewayModelInitialize(gatewayAliasModel);
+    const adapter = new GrokAdapter(
+      {},
+      {
+        randomUUID: () => "grok-id",
+        createTransport: () => transport,
+        fetchCredits: async () => null,
+      },
+    );
+    const model = harnessModelRefSchema.parse({ id: nativeGatewayModel });
+
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: "/synthetic",
+        nativeRef: {
+          harnessId: adapter.harnessId,
+          nativeSessionId: transport.sessionId,
+          formatVersion: 1,
+        },
+        model,
+      });
+      if (!resumed.ok) throw new Error(resumed.error.message);
+      expect(transport.setModel).toHaveBeenCalledWith(nativeGatewayModel, "high", 500000);
+      expect(resumed.value.initialState.effectiveModel).toEqual(model);
+    } finally {
+      await adapter.close();
+    }
   });
 
   it("passes user input unchanged without injecting Model identity instructions", async () => {
@@ -1455,7 +1681,7 @@ describe("Grok Adapter ACP projection", () => {
     }
   });
 
-  it("publishes received-text TPS when native reasoning is not streamed", async () => {
+  it("preserves usage and publishes text-window TPS when native reasoning is not streamed", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
     const transport = new FakeGrokTransport();
     const { adapter, session } = await openedSession(transport);
@@ -1490,6 +1716,9 @@ describe("Grok Adapter ACP projection", () => {
           inputTokens: 26222,
           outputTokens: 104,
           reasoningTokens: 54,
+          cachedReadTokens: 0,
+          cacheCreationTokens: 0,
+          costUsdTicks: 100000000,
           modelCalls: 1,
         },
       );
@@ -1499,10 +1728,15 @@ describe("Grok Adapter ACP projection", () => {
         events.push(event);
         if (event.type === "turn.completed") break;
       }
-      expect(events.findLast((e) => e.type === "session.usage.changed")?.usage).toMatchObject({
+      const snapshots = events.filter((event) => event.type === "session.usage.changed");
+      expect(snapshots.length).toBeGreaterThan(0);
+      expect(snapshots.at(-1)?.usage).toMatchObject({
+        inputTokens: 26222,
         outputTokens: 104,
         reasoningOutputTokens: 54,
-        outputTokensPerSecond: 52,
+        outputTokensPerSecond: 25,
+        totalCostUsd: 0.01,
+        sessionCacheUsage: { inputTokens: 26222, cachedInputTokens: 0 },
       });
     } finally {
       await adapter.close();
@@ -2787,6 +3021,72 @@ describe("Grok Adapter ACP projection", () => {
     await adapter.close();
   });
 
+  it.each(["fork", "rollbackLastTurn"] as const)(
+    "restores a native slash Model ID after %s",
+    async (kind) => {
+      const transport = new FakeGrokTransport();
+      transport.initializeResponse = gatewayModelInitialize();
+      const adapter = new GrokAdapter(
+        {},
+        {
+          randomUUID: vi.fn(() => "id"),
+          createTransport: () => transport,
+          fetchCredits: async () => null,
+        },
+      );
+      const created = await adapter.open({
+        kind: "create",
+        cwd: "/synthetic",
+        model: harnessModelRefSchema.parse({ id: nativeGatewayModel }),
+      });
+      if (!created.ok) throw new Error(created.error.message);
+      const sourceRef = created.value.initialState.nativeRef;
+      if (!sourceRef) throw new Error("Created Session is missing its Native reference");
+      const sourceHistory: GrokTransportEvent[] = [
+        { type: "user.text", text: "first", metadata: { eventId: "user-1" } },
+        { type: "agent.text", text: "answer-1" },
+        { type: "turn.completed", nativeTurnKey: "prompt-1", stopReason: "end_turn" },
+        { type: "user.text", text: "second", metadata: { eventId: "user-2" } },
+        { type: "agent.text", text: "answer-2" },
+        { type: "turn.completed", nativeTurnKey: "prompt-2", stopReason: "end_turn" },
+      ];
+      transport.histories.set(sourceRef.nativeSessionId, sourceHistory);
+      transport.forkImpl = async () => {
+        transport.histories.set("child-session", sourceHistory.slice(0, 3));
+        return { sessionId: "child-session" };
+      };
+      transport.rewindImpl = async (input) => {
+        transport.histories.set(input.sessionId, [
+          ...sourceHistory,
+          { type: "rewind.marker", targetPromptIndex: input.targetPromptIndex },
+        ]);
+      };
+      transport.setModel.mockClear();
+      transport.initializeResponse = gatewayModelInitialize(gatewayAliasModel);
+
+      const opened = await adapter.open(
+        kind === "fork"
+          ? {
+              kind,
+              cwd: "/synthetic",
+              sourceRef,
+              checkpoint: nativeCheckpointRefSchema.parse({
+                harnessId: adapter.harnessId,
+                nativeSessionId: sourceRef.nativeSessionId,
+                checkpointId: "0",
+                formatVersion: 1,
+              }),
+            }
+          : { kind, cwd: "/synthetic", sourceRef },
+      );
+      if (!opened.ok) throw new Error(opened.error.message);
+      expect(transport.setModel).toHaveBeenCalledWith(nativeGatewayModel, "high", 500000);
+      expect(opened.value.initialState.effectiveModel).toEqual({ id: nativeGatewayModel });
+      await created.value.close();
+      await opened.value.close();
+    },
+  );
+
   it("restores the source Session Model and Thinking after Rewind", async () => {
     const transport = new FakeGrokTransport();
     const adapter = new GrokAdapter(
@@ -3195,13 +3495,13 @@ describe("Grok Adapter ACP projection", () => {
   });
 
   it.each([
-    { model: undefined, reportedModel: undefined },
-    { model: "grok-4.5", reportedModel: undefined },
-    { model: "grok-4.5", reportedModel: "grok-4.6" },
-    { model: undefined, reportedModel: "provider/child-model" },
+    { model: undefined, reportedModel: undefined, effort: undefined },
+    { model: "grok-4.5", reportedModel: undefined, effort: undefined },
+    { model: "grok-4.5", reportedModel: "grok-4.6", effort: undefined },
+    { model: undefined, reportedModel: "provider/child-model", effort: "low" },
   ])(
-    "projects Grok Subagents without inferring child configuration: %j",
-    async ({ model, reportedModel }) => {
+    "projects Grok Subagents using native configuration before parent defaults: %j",
+    async ({ model, reportedModel, effort }) => {
       const transport = new FakeGrokTransport();
       const { adapter, session } = await openedSession(transport);
       expect(session.capabilities.subagents).toEqual({ observe: true, readTranscript: true });
@@ -3225,6 +3525,7 @@ describe("Grok Adapter ACP projection", () => {
           prompt: "Look at the repo",
           subagent_type: "explore",
           ...(model ? { model } : {}),
+          ...(effort ? { reasoning_effort: effort } : {}),
           background: true,
         },
         status: "in_progress",
@@ -3250,9 +3551,12 @@ describe("Grok Adapter ACP projection", () => {
       if (started.type !== "item.started" || started.item.type !== "subagentDelegation") {
         throw new Error("Expected Subagent delegation");
       }
-      expect(started.item.subagents[0]?.model).toBe(model);
-      expect(started.item.subagents[0]).not.toHaveProperty("reasoningEffort");
-      if (!model) expect(started.item.subagents[0]).not.toHaveProperty("model");
+      expect(started.item.subagents[0]?.model).toBe(
+        model ?? session.initialState.effectiveModel?.id,
+      );
+      expect(started.item.subagents[0]?.reasoningEffort).toBe(
+        effort ?? session.initialState.effectiveThinkingOptionId,
+      );
 
       transport.event({
         type: "tool.update",
@@ -3520,6 +3824,223 @@ describe("Grok Adapter ACP projection", () => {
           outcome: { status: "succeeded" },
         });
       }
+      await adapter.close();
+    } finally {
+      await rm(grokHome, { recursive: true, force: true });
+    }
+  });
+
+  it("settles turns, resumes usage, and reads subagents from Grok 2.0.x unified storage", async () => {
+    const grokHome = await mkdtemp(path.join(os.tmpdir(), "codexhost-grok-unified-adapter-"));
+    const cwd = "/workspace/unified";
+    const sessionId = "01a0unified-2000-7000-8000-000000000001";
+    const childId = "01a0unified-child-7000-8000-000000000002";
+    try {
+      await writeUnifiedGrokSession(grokHome, {
+        cwd,
+        sessionId,
+        turns: [],
+      });
+      const env = { GROK_HOME: grokHome };
+      const createTransport = new FakeGrokTransport();
+      createTransport.sessionId = sessionId;
+      createTransport.getHistory = async () =>
+        readGrokNativeHistory({ cwd, environment: env }, sessionId);
+      createTransport.runTurn = async (_text, onEvent) => {
+        await writeUnifiedGrokSession(grokHome, {
+          cwd,
+          sessionId,
+          title: "Hello unified",
+          turns: [
+            {
+              promptId: "prompt-u1",
+              requestId: "req-u1",
+              userText: "Hello unified",
+              reasoningText: "Step 1",
+              assistantText: "Unified reply",
+              toolCall: {
+                callId: "call-shell-1",
+                toolName: "Shell",
+                args: { command: "echo hi" },
+                resultText: "hi\n",
+              },
+            },
+          ],
+          usage: {
+            sessionId,
+            updatedAt: "2026-12-14T05:00:00.000Z",
+            turns: [
+              {
+                turnNumber: 1,
+                endedAt: "2026-12-14T05:00:00.000Z",
+                turnId: "req-u1",
+                inputTokens: 120,
+                outputTokens: 30,
+                cachedReadTokens: 40,
+                cacheCreationTokens: 0,
+                reasoningTokens: 5,
+                totalTokens: 150,
+              },
+            ],
+          },
+        });
+        onEvent({ type: "agent.text", text: "Unified reply" });
+        onEvent({
+          type: "turn.completed",
+          nativeTurnKey: "prompt-u1",
+          stopReason: "end_turn",
+        });
+        return { stopReason: "end_turn" };
+      };
+
+      const resumeTransport = new FakeGrokTransport();
+      resumeTransport.sessionId = sessionId;
+      resumeTransport.getHistory = async () =>
+        readGrokNativeHistory({ cwd, environment: env }, sessionId);
+
+      let calls = 0;
+      const adapter = new GrokAdapter(
+        { environment: env },
+        {
+          randomUUID: () => "grok-unified-id",
+          createTransport: () => (calls++ === 0 ? createTransport : resumeTransport),
+          fetchCredits: async () => null,
+        },
+      );
+
+      const opened = await adapter.open({ kind: "create", cwd });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const turnId = hostTurnIdSchema.parse("turn-unified-1");
+      const completedPromise = (async () => {
+        for await (const output of opened.value.outputs) {
+          if (
+            output.kind === "event" &&
+            output.event.type === "turn.completed" &&
+            output.event.turnId === turnId
+          ) {
+            return output.event;
+          }
+        }
+        return undefined;
+      })();
+      expect(
+        await opened.value.execute({
+          type: "turn.start",
+          turnId,
+          input: [{ type: "text", text: "Hello unified" }],
+        }),
+      ).toEqual({ ok: true, value: { turnId } });
+      const completed = await completedPromise;
+      expect(completed).toMatchObject({
+        type: "turn.completed",
+        nativeTurnRef: { nativeSessionId: sessionId, nativeTurnKey: "prompt-u1" },
+        outcome: { status: "succeeded", checkpoint: { checkpointId: "0" } },
+      });
+      await opened.value.close();
+
+      // Cold resume reads persisted turns + usage from unified store.
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd,
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: adapter.harnessId,
+          nativeSessionId: sessionId,
+          formatVersion: 1,
+        }),
+      });
+      expect(resumed.ok).toBe(true);
+      if (!resumed.ok) return;
+      expect(resumed.value.initialUsage).toMatchObject({
+        inputTokens: 120,
+        cachedInputTokens: 40,
+        outputTokens: 30,
+        totalTokens: 150,
+      });
+      const snapshot = await resumed.value.readSnapshot();
+      expect(snapshot.ok).toBe(true);
+      if (snapshot.ok) {
+        expect(snapshot.value.turns).toHaveLength(1);
+        expect(snapshot.value.turns[0]?.items.map(({ item }) => item.type)).toEqual([
+          "reasoning",
+          "commandExecution",
+          "agentMessage",
+        ]);
+      }
+
+      // Unified subagent transcript readSnapshot.
+      await writeUnifiedGrokSession(grokHome, {
+        cwd,
+        sessionId: childId,
+        subagentParentId: sessionId,
+        turns: [
+          {
+            promptId: "subagent-task-call_1",
+            userText: "Inspect child",
+            assistantText: "Child inspected.",
+            isSubagent: true,
+          },
+        ],
+      });
+      const subSnapshot = await adapter.subagents.readSnapshot({
+        parent: nativeSessionRefSchema.parse({
+          harnessId: adapter.harnessId,
+          nativeSessionId: sessionId,
+          formatVersion: 1,
+        }),
+        nativeSubagentId: childId,
+        cwd,
+      });
+      expect(subSnapshot.ok).toBe(true);
+      if (subSnapshot.ok) {
+        expect(subSnapshot.value.turns).toHaveLength(1);
+        expect(subSnapshot.value.turns[0]?.input).toEqual([
+          { type: "text", text: "Inspect child" },
+        ]);
+      }
+
+      // Empty unified directory falls back cleanly to 1.0.x legacy updates.jsonl.
+      const fallbackId = "01a0fallback-1000-7000-8000-000000000003";
+      await mkdir(path.join(grokHome, "agent-host", "sessions", fallbackId), { recursive: true });
+      const legacyDir = path.join(
+        grokHome,
+        "sessions",
+        encodeURIComponent(path.resolve(cwd)),
+        fallbackId,
+      );
+      await mkdir(legacyDir, { recursive: true });
+      await writeFile(
+        path.join(legacyDir, "updates.jsonl"),
+        [
+          {
+            method: "session/update",
+            params: {
+              sessionId: fallbackId,
+              update: {
+                sessionUpdate: "user_message_chunk",
+                content: { type: "text", text: "Legacy" },
+              },
+              _meta: { eventId: "u-legacy" },
+            },
+          },
+          {
+            method: "session/update",
+            params: {
+              sessionId: fallbackId,
+              update: {
+                sessionUpdate: "turn_completed",
+                prompt_id: "p-legacy",
+                stop_reason: "end_turn",
+              },
+            },
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n"),
+      );
+      const fallbackHistory = await readGrokNativeHistory({ cwd, environment: env }, fallbackId);
+      expect(fallbackHistory.some((event) => event.type === "turn.completed")).toBe(true);
+
       await adapter.close();
     } finally {
       await rm(grokHome, { recursive: true, force: true });

@@ -1,0 +1,271 @@
+.row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.row[data-wide="false"] {
+  flex: none;
+  justify-content: center;
+}
+
+.trigger {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  margin: 0;
+  padding: 0 10px 0 8px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  cursor: pointer;
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.trigger:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.trigger[data-wide="false"] {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+}
+
+.icon {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  transition: color 140ms ease;
+}
+
+.trigger:hover .icon,
+.trigger[data-wide="false"] .icon {
+  color: inherit;
+}
+
+.badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dsw-static-blue-500);
+}
+
+.label {
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.cliHintAnchor {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  margin-right: 2px;
+}
+
+/* Four-state inline CLI update pill beside Settings: idle, updating, failed, done. */
+.cliHint {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    opacity 260ms ease,
+    transform 260ms ease;
+}
+
+.cliHintPill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: transparent;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.cliHint:hover .cliHintPill,
+.cliHint[aria-expanded="true"] .cliHintPill {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.cliHint[data-state="updating"] .cliHintPill {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.cliHint[data-state="updating"]:hover .cliHintPill,
+.cliHint[data-state="updating"][aria-expanded="true"] .cliHintPill {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 16%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.cliHint[data-state="failed"] .cliHintPill {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.cliHint[data-state="failed"]:hover .cliHintPill,
+.cliHint[data-state="failed"][aria-expanded="true"] .cliHintPill {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 16%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.cliHint[data-state="done"] .cliHintPill {
+  padding: 0 6px;
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 12%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.cliHint[data-state="done"]:hover .cliHintPill {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 18%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.cliHint[data-fading="true"] {
+  opacity: 0;
+  transform: scale(0.92);
+}
+
+.cliHint:focus-visible {
+  outline: none;
+}
+
+.cliHint:focus-visible .cliHintPill {
+  outline: var(--dsw-focus-ring-width, 2px) solid
+    var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -1px;
+}
+
+.cliHintDot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--dsw-static-blue-500) 78%, transparent);
+}
+
+:global(body[data-ds-dark-theme]) .cliHintDot {
+  background: color-mix(in srgb, var(--dsw-static-blue-400) 82%, transparent);
+}
+
+.cliHint[data-state="failed"] .cliHintDot {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.cliHintArrow,
+.cliHintAlert {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cliHintArrow {
+  opacity: 0.78;
+}
+
+.cliHintSpinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  fill: none;
+  animation: settingsCliHintSpin 750ms linear infinite;
+}
+
+.cliHintSpinnerTrack {
+  stroke: currentColor;
+  stroke-width: 1.7;
+  opacity: 0.24;
+}
+
+.cliHintSpinnerArc {
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.cliHintCheck {
+  flex: none;
+}
+
+.cliHintCount {
+  letter-spacing: -0.01em;
+}
+
+@keyframes settingsCliHintSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (pointer: coarse) {
+  .trigger {
+    min-height: 44px;
+  }
+
+  .cliHint {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .cliHintPill {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cliHint,
+  .cliHintPill {
+    transition: none;
+  }
+
+  .cliHintSpinner {
+    animation: none;
+  }
+}

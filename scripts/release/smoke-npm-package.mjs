@@ -9,6 +9,7 @@ import {
   verifyLinuxGlibcBaseline,
   verifyLinuxGlibcLoad,
 } from "./linux-glibc.mjs";
+import { MACOS_SHELL_APP_RELATIVE, MACOS_SHELL_EXECUTABLE_PATH } from "./macos-shell-bundle.mjs";
 import {
   NPM_PLATFORM_PACKAGE_NAMES,
   npmTarballFileName,
@@ -33,12 +34,18 @@ function requireArgument(arguments_, name) {
   return arguments_[index + 1];
 }
 
-export async function smokeNpmPackage({ targetName, version, workDirectory }) {
+export async function smokeNpmPackage({ targetName, version, workDirectory, skipJsBuild = false }) {
   const target = releaseTarget(targetName);
   if (target.hostPlatform !== process.platform) {
     throw new Error(`${targetName} package smoke requires ${target.hostPlatform}`);
   }
-  const platform = await prepareNpmPackage({ root, target, version, skipBuild: false });
+  const platform = await prepareNpmPackage({
+    root,
+    target,
+    version,
+    skipBuild: false,
+    skipJsBuild,
+  });
   if (target.hostPlatform === "linux") {
     for (const result of verifyLinuxGlibcBaseline({ packageRoot: platform.packageRoot })) {
       console.log(`${result.relative}: GLIBC_${result.maximum}`);
@@ -75,7 +82,7 @@ export async function smokeNpmPackage({ targetName, version, workDirectory }) {
     const packageName = NPM_PLATFORM_PACKAGE_NAMES[target.id];
     const packageRoot = path.join(directory, "node_modules", ...packageName.split("/"));
     const manifest = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
-    const architecture = target.packageArchitecture ?? target.installerArchitecture;
+    const architecture = target.installerArchitecture;
     if (JSON.stringify(manifest.os) !== JSON.stringify([target.hostPlatform])) {
       throw new Error(`installed package os is invalid: ${JSON.stringify(manifest.os)}`);
     }
@@ -83,10 +90,26 @@ export async function smokeNpmPackage({ targetName, version, workDirectory }) {
       throw new Error(`installed package cpu is invalid: ${JSON.stringify(manifest.cpu)}`);
     }
     if (process.platform !== "win32") {
-      for (const relative of executablePaths) {
+      const executables = [
+        ...executablePaths,
+        ...(target.hostPlatform === "darwin"
+          ? [
+              MACOS_SHELL_EXECUTABLE_PATH,
+              `app/web-modules/node_modules/node-pty/prebuilds/darwin-${architecture}/spawn-helper`,
+            ]
+          : []),
+      ];
+      for (const relative of executables) {
         const mode = (await stat(path.join(packageRoot, relative))).mode & 0o777;
         if ((mode & 0o111) === 0) throw new Error(`${relative} is not executable`);
       }
+    }
+    if (target.hostPlatform === "darwin") {
+      execFileSync(
+        "/usr/bin/codesign",
+        ["--verify", "--deep", "--strict", path.join(packageRoot, MACOS_SHELL_APP_RELATIVE)],
+        { stdio: "inherit" },
+      );
     }
     const command = path.join(
       directory,
@@ -110,6 +133,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const result = await smokeNpmPackage({
     targetName: requireArgument(arguments_, "--target"),
     version: requireArgument(arguments_, "--version"),
+    skipJsBuild: arguments_.includes("--skip-js-build"),
   });
   console.log(`package=${result.packageName}`);
   console.log(`platform_tarball=${result.platformTarball}`);

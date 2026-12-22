@@ -1,0 +1,281 @@
+/** Per-Thread Web gateway state, keyed once by canonical Thread id. */
+import type { ChThreadHistory } from "./ch-thread-history.ts";
+
+export interface UsageLoad {
+  view: ChThreadHistory;
+  dirty: boolean;
+  operation: Promise<void>;
+}
+
+/** Everything the gateway derives for one Thread. All of it is disposable except
+ * `viewOrigin`, which outlives views so a rebuilt journal never looks stale. */
+export interface WebThreadState {
+  /** The memory-only history journal browsers follow. */
+  view?: ChThreadHistory;
+  /** The in-flight read that produces `view`. */
+  reading?: Promise<ChThreadHistory>;
+  /** True while `reading` is a background SWR reconciliation for an already-loaded view. */
+  swrReading?: boolean;
+  /** True once `session/follow` has warmed this live `view`. */
+  followedOnce?: boolean;
+  /** The in-flight model/permission control load for `view`. */
+  controls?: Promise<void>;
+  /** Confirmed configuration writes supersede reads started at an older revision. */
+  configurationRevision?: number;
+  /** The in-flight usage load for `view`. */
+  usage?: UsageLoad;
+  usageReadAt?: number;
+  historyReadAt?: number;
+  /** Harness confirmed as owner by the last catalog or create. */
+  harnessId?: string;
+  /** First sequence a rebuilt journal may use. */
+  viewOrigin?: number;
+  /** Foreground read hint for a just-created local official Thread, until its first non-empty
+   * history is installed. `new`: nothing sent; `turnSeen`: a Turn is known to exist. */
+  nativeFirstHistory?: "new" | "turnSeen";
+}
+
+/** How long a view may go unfollowed before `discardIdleViews` drops it. */
+export const IDLE_VIEW_MS = 10 * 60_000;
+/** Bound retired-only `viewOrigin` watermarks so long-running gateways cannot leak unbounded Map entries. */
+export const MAX_RETIRED_VIEW_ORIGINS = 512;
+
+/**
+ * Deleting, invalidating or superseding a Thread's view, and replacing the Host
+ * generation, each touch one place. The catalog rows (replaced as a whole by each
+ * directory read) and unsent drafts (not Host Threads yet) have other lifecycles
+ * and stay in `ChSessions`.
+ */
+export class WebThreadStates {
+  private readonly states = new Map<string, WebThreadState>();
+  /** Monotonic floor across evicted retired-only `viewOrigin` watermarks so rebuilt views never regress sequences. */
+  private retiredOriginFloor = 0;
+  /** When a periodic check first found each view without a follower. */
+  private readonly unfollowedSince = new WeakMap<ChThreadHistory, number>();
+  /** Active `session/page` reads holding each view against idle eviction. */
+  private readonly paging = new WeakMap<ChThreadHistory, number>();
+
+  get(id: string): WebThreadState | undefined {
+    return this.states.get(id);
+  }
+
+  ensure(id: string): WebThreadState {
+    let state = this.states.get(id);
+    if (!state) this.states.set(id, (state = {}));
+    return state;
+  }
+
+  view(id: string): ChThreadHistory | undefined {
+    return this.states.get(id)?.view;
+  }
+
+  harnessId(id: string): string | undefined {
+    return this.states.get(id)?.harnessId;
+  }
+
+  hasHarness(id: string): boolean {
+    return this.harnessId(id) !== undefined;
+  }
+
+  setHarness(id: string, harnessId: string): void {
+    this.ensure(id).harnessId = harnessId;
+  }
+
+  /** Live views, in the order their Threads were first tracked. */
+  views(): Array<[string, ChThreadHistory]> {
+    return [...this.states].flatMap(([id, state]) => (state.view ? [[id, state.view]] : []));
+  }
+
+  /** Whether any live view currently has an attached browser follower. */
+  hasFollowers(): boolean {
+    for (const state of this.states.values()) {
+      if (state.view?.log.hasFollowers) return true;
+    }
+    return false;
+  }
+
+  /** Thread ids whose view was dropped and still have a reserved sequence floor. */
+  droppedViewIds(): string[] {
+    return [...this.states].flatMap(([id, state]) =>
+      !state.view && state.viewOrigin !== undefined ? [id] : [],
+    );
+  }
+
+  /** First sequence a rebuilt journal for `id` may use, never below any evicted watermark. */
+  originFor(id: string): number | undefined {
+    const origin = this.states.get(id)?.viewOrigin;
+    if (origin === undefined) {
+      return this.retiredOriginFloor > 0 ? this.retiredOriginFloor : undefined;
+    }
+    return this.retiredOriginFloor > origin ? this.retiredOriginFloor : origin;
+  }
+
+  /** Reserve the next sequence below a dropped view's future origin so repeated
+   * catalog updates and control reconnects strictly advance past prior watermarks. */
+  reserveDroppedProjectionSeq(id: string): number | undefined {
+    const state = this.states.get(id);
+    if (!state || state.view || state.viewOrigin === undefined) return undefined;
+    const effectiveOrigin = Math.max(state.viewOrigin, this.retiredOriginFloor);
+    const seq = effectiveOrigin - 1;
+    state.viewOrigin = seq + 2;
+    this.touchOrder(id, state);
+    return seq;
+  }
+
+  /** Protect an in-flight `session/page` read from idle eviction and refresh
+   * `historyReadAt` once it settles on the same live view. */
+  async trackPageRead<T>(
+    id: string,
+    view: ChThreadHistory,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    this.paging.set(view, (this.paging.get(view) ?? 0) + 1);
+    this.unfollowedSince.delete(view);
+    try {
+      return await operation();
+    } finally {
+      const remaining = (this.paging.get(view) ?? 1) - 1;
+      if (remaining > 0) this.paging.set(view, remaining);
+      else this.paging.delete(view);
+      const state = this.states.get(id);
+      if (state?.view === view) {
+        state.historyReadAt = Date.now();
+        this.unfollowedSince.delete(view);
+      }
+    }
+  }
+
+  /** The catalog read replaces every confirmed owner at once. */
+  replaceHarnesses(next: ReadonlyMap<string, string>): void {
+    for (const [id, state] of this.states) {
+      if (next.has(id)) continue;
+      delete state.harnessId;
+      this.prune(id);
+    }
+    for (const [id, harnessId] of next) this.setHarness(id, harnessId);
+    this.evictRetiredOrigins();
+  }
+
+  /** Retire a view and reserve sequence space above everything it published. */
+  private retire(id: string, view: ChThreadHistory): void {
+    view.retire();
+    const state = this.ensure(id);
+    state.viewOrigin = Math.max(view.log.lastSeq + 2, this.retiredOriginFloor);
+    this.touchOrder(id, state);
+  }
+
+  private touchOrder(id: string, state: WebThreadState): void {
+    this.states.delete(id);
+    this.states.set(id, state);
+  }
+
+  private isRetiredOriginOnly(state: WebThreadState): boolean {
+    return (
+      state.viewOrigin !== undefined &&
+      state.view === undefined &&
+      state.reading === undefined &&
+      state.controls === undefined &&
+      state.usage === undefined &&
+      state.harnessId === undefined
+    );
+  }
+
+  private evictRetiredOrigins(): void {
+    let retiredCount = 0;
+    for (const state of this.states.values()) {
+      if (this.isRetiredOriginOnly(state)) retiredCount++;
+    }
+    if (retiredCount <= MAX_RETIRED_VIEW_ORIGINS) return;
+    for (const [id, state] of this.states) {
+      if (retiredCount <= MAX_RETIRED_VIEW_ORIGINS) break;
+      if (!this.isRetiredOriginOnly(state)) continue;
+      if (state.viewOrigin !== undefined && state.viewOrigin > this.retiredOriginFloor) {
+        this.retiredOriginFloor = state.viewOrigin;
+      }
+      this.states.delete(id);
+      retiredCount--;
+    }
+  }
+
+  /** The view's history was rewritten, or nobody follows it: drop it and what was
+   * derived from it. An in-flight `reading` settles on its own. */
+  discardView(id: string, view: ChThreadHistory): void {
+    this.retire(id, view);
+    const state = this.ensure(id);
+    delete state.view;
+    delete state.historyReadAt;
+    delete state.followedOnce;
+    delete state.nativeFirstHistory;
+    delete state.controls;
+    delete state.usage;
+    delete state.usageReadAt;
+    this.evictRetiredOrigins();
+  }
+
+  /** Drop the views that no browser followed at any periodic check, and that nothing
+   * read, for `IDLE_VIEW_MS`. Reopening such a Thread reads it as a first open. A
+   * view with a read in flight, or whose Thread `running` names, starts over. */
+  discardIdleViews(now: number, running: (id: string) => boolean): void {
+    for (const [id, state] of this.states) {
+      const { view } = state;
+      if (!view) continue;
+      if (
+        view.log.hasFollowers ||
+        (state.reading && !state.swrReading) ||
+        (this.paging.get(view) ?? 0) > 0 ||
+        running(id)
+      ) {
+        this.unfollowedSince.delete(view);
+        continue;
+      }
+      let since = this.unfollowedSince.get(view);
+      if (since === undefined) this.unfollowedSince.set(view, (since = now));
+      // A follower that came and went between two checks still read the view.
+      if (now - Math.max(since, state.historyReadAt ?? 0) >= IDLE_VIEW_MS)
+        this.discardView(id, view);
+    }
+  }
+
+  /** A new Host generation supersedes every view and in-flight read. Confirmed
+   * owners remain: the catalog read after reconnect revalidates them. Returns the
+   * retired views for the caller to reconnect their followers. */
+  newHostGeneration(): ChThreadHistory[] {
+    const retired: ChThreadHistory[] = [];
+    for (const [id, state] of this.states) {
+      const { view } = state;
+      delete state.view;
+      delete state.reading;
+      delete state.swrReading;
+      delete state.followedOnce;
+      delete state.nativeFirstHistory;
+      delete state.controls;
+      delete state.usage;
+      delete state.usageReadAt;
+      delete state.historyReadAt;
+      if (view) {
+        this.retire(id, view);
+        retired.push(view);
+      }
+    }
+    return retired;
+  }
+
+  /** Same Host, cursor not replayable: held Turns can no longer be trusted. */
+  forgetKnownTurns(): void {
+    for (const [, view] of this.views()) view.forgetKnownTurns();
+  }
+
+  /** Forget a deleted Thread and retire any live view immediately. */
+  delete(id: string): void {
+    const state = this.states.get(id);
+    if (!state) return;
+    if (state.view) state.view.retire();
+    this.states.delete(id);
+  }
+
+  /** Forget a Thread nothing is tracked for, so unknown ids cannot accumulate. */
+  prune(id: string): void {
+    const state = this.states.get(id);
+    if (state && Object.values(state).every((value) => value === undefined)) this.states.delete(id);
+  }
+}

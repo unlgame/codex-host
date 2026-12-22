@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { lstat, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -24,7 +24,7 @@ import {
   text,
   type CodeBuddyRuntimeProfile,
 } from "./common.js";
-import { configuration, modelRef } from "./configuration.js";
+import { modelRef, openedConfiguration } from "./configuration.js";
 import {
   codeBuddyNativeHistory,
   codeBuddyCanonicalCwd,
@@ -49,6 +49,7 @@ import {
   sameCodeBuddyFileVersion,
 } from "./file-observation.js";
 import { validCodeBuddyChildId } from "./subagent-tool.js";
+import { terminateWindowsProcessTree } from "./process-termination.js";
 
 type DeriveInput = Extract<OpenSessionInput, { kind: "fork" | "rollbackLastTurn" }>;
 type Row = Record<string, unknown>;
@@ -86,10 +87,12 @@ export async function copyCodeBuddySession(
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       detached: process.platform !== "win32",
     });
+    const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
     let output = "",
       bytes = 0,
       failed = false;
     let termination = Promise.resolve();
+    let terminationDetail: string | undefined;
     const stop = () => {
       if (failed) return;
       failed = true;
@@ -98,16 +101,9 @@ export async function copyCodeBuddySession(
         child.stdout.destroy();
         child.stderr.destroy();
       } else if (process.platform === "win32" && child.pid) {
-        termination = new Promise<void>((done) => {
-          execFile(
-            "taskkill",
-            ["/PID", String(child.pid), "/T", "/F"],
-            { windowsHide: true, timeout: 3_000 },
-            () => {
-              child.kill();
-              done();
-            },
-          );
+        termination = terminateWindowsProcessTree(child, exited).then((detail) => {
+          terminationDetail = detail;
+          if (child.exitCode === null && child.signalCode === null) child.kill();
         });
       } else if (child.pid) {
         try {
@@ -135,9 +131,10 @@ export async function copyCodeBuddySession(
       clearTimeout(timer);
       signal.removeEventListener("abort", stop);
       if (failed || signal.aborted || code !== 0) {
-        reject(
-          new CodeBuddyError("nativeFailure", "Native history copy failed or was interrupted"),
-        );
+        const message = terminationDetail
+          ? `Native history copy failed or was interrupted (${terminationDetail})`
+          : "Native history copy failed or was interrupted";
+        reject(new CodeBuddyError("nativeFailure", message));
         return;
       }
       try {
@@ -212,7 +209,10 @@ export function retainedRowCount(
   profile: CodeBuddyRuntimeProfile = CODEBUDDY_RUNTIME_PROFILE,
 ) {
   const rows = nativeHistoryRows(contents);
-  const turns = snapshotFromHistory(contents, input.sourceRef, sourceCwd, profile).turns;
+  // Count against the same physical chain the rows above came from.
+  const turns = snapshotFromHistory(contents, input.sourceRef, sourceCwd, profile, {
+    includeCompactionHistory: false,
+  }).turns;
   let excluded: string | undefined;
   if (input.kind === "rollbackLastTurn") {
     if (!turns.length)
@@ -357,6 +357,10 @@ function referencedChildren(rows: Row[]): ReferencedChild[] {
   const children = new Map<string, ReferencedChild>();
   for (const row of rows) {
     if (row.type === "function_call" && row.name === "Agent") {
+      const data = record(row.providerData);
+      // A discarded partial stream never started a child, but remains in the parent chain.
+      if (row.status === "incomplete" && data.isPartialAborted === true && data.discard === true)
+        continue;
       const callId = text(row.callId);
       if (!callId || calls.has(callId))
         throw new CodeBuddyError("protocolError", "Agent delegation identity is ambiguous");
@@ -711,7 +715,8 @@ export async function deriveCodeBuddySession(
     const opened = await client.open(input.cwd, temporary.nativeSessionId);
     if (opened.sessionId && opened.sessionId !== temporary.nativeSessionId)
       throw new CodeBuddyError("protocolError", "ACP loaded a different temporary Session");
-    const nativeState = configuration(opened.configOptions, profile).state;
+    const nativeState = (await openedConfiguration(opened.configOptions, profile, environment))
+      .state;
     const available = await bounded(commands, 5_000, "Native command discovery", abort);
     if (!Array.isArray(available) || !available.some((entry) => record(entry).name === "fork"))
       throw new CodeBuddyError("unsupported", "Native Session does not advertise /fork");

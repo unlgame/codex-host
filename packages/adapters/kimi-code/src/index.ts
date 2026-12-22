@@ -1,4 +1,14 @@
 export { KimiAdapter, type KimiAdapterOptions } from "./kimi-adapter.js";
+export {
+  KimiAuthCapability,
+  parseKimiDeviceLoginOutput,
+  extractManagedKimiProviderBlocks,
+  stripManagedKimiProviderConfig,
+  mergeManagedKimiProviderConfig,
+  captureLiveKimiOAuthBundle,
+  installLiveKimiOAuthBundle,
+  clearLiveKimiOAuthFiles,
+} from "./auth.js";
 export { KimiSession, type KimiSessionOptions, kimiSessionCapabilities } from "./kimi-session.js";
 export {
   KimiExecutableError,
@@ -14,8 +24,7 @@ export {
   type KimiAcpTransportOptions,
 } from "./acp-transport.js";
 export {
-  encodeKimiModelRef,
-  decodeKimiModelRefId,
+  kimiModelRef,
   isKimiModeId,
   kimiPermissionModeCatalog,
   parseKimiConfigToml,

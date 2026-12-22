@@ -9,7 +9,7 @@ import type {
   HostThreadSnapshot,
   HostTurnSnapshot,
 } from "@codexhost/harness-adapter";
-import { ZCODE_ID, encodeModel, sessionState } from "./models.js";
+import { ZCODE_ID, encodeModel, modelCatalog, sessionState } from "./models.js";
 import { projectPart } from "./projection.js";
 import {
   record,
@@ -75,6 +75,7 @@ export function history(
   snapshot: NativeSnapshot,
   events: readonly NativeEvent[] = [],
   locator?: JsonObject,
+  index = modelCatalog(snapshot.settings).index,
 ): HostThreadSnapshot {
   const outcomes = new Map<string, { outcome: HistoricalTurnOutcome; completedAtMs: number }>();
   const nativeKeys = new Map<string, string>();
@@ -106,9 +107,16 @@ export function history(
     turns.push({
       nativeTurnRef: nativeTurnRef(snapshot.session.sessionId, user.info.messageId),
       ...(checkpoint ? { checkpoint } : {}),
-      input: user.parts
-        .filter((part) => part.type === "text" && part.ignored !== true)
-        .map((part) => ({ type: "text", text: text(part.text) })),
+      input:
+        user.info.visibility === "model-only" ||
+        user.info.semantics?.transcriptVisibility === "hidden" ||
+        (user.info.synthetic &&
+          user.info.semantics?.transcriptVisibility !== "visible" &&
+          user.info.semantics?.uiVisibility !== "visible")
+          ? []
+          : user.parts
+              .filter((part) => part.type === "text" && part.ignored !== true)
+              .map((part) => ({ type: "text", text: text(part.text) })),
       items: assistants.flatMap((message) =>
         message.parts.flatMap((part) =>
           projectPart(part, snapshot.session.workspace.workspacePath),
@@ -117,7 +125,7 @@ export function history(
       outcome,
       ...(user.info.model
         ? {
-            model: encodeModel(user.info.model),
+            model: encodeModel(user.info.model, index),
           }
         : {}),
       startedAtMs: user.info.time.created,
@@ -126,15 +134,19 @@ export function history(
   };
   for (const message of snapshot.messages) {
     if (message.info.role === "user") {
+      const notification = ["background_notification", "subagent_notification"].includes(
+        text(message.info.semantics?.kind),
+      );
       if (
-        (message.info.synthetic &&
+        !notification &&
+        ((message.info.synthetic &&
           message.info.semantics?.transcriptVisibility !== "visible" &&
           message.info.semantics?.uiVisibility !== "visible") ||
-        message.info.visibility === "model-only" ||
-        message.info.semantics?.transcriptVisibility === "hidden" ||
-        ["fork_notice", "rewind_notice", "compact_summary", "timeline_event"].includes(
-          text(message.info.semantics?.kind),
-        )
+          message.info.visibility === "model-only" ||
+          message.info.semantics?.transcriptVisibility === "hidden" ||
+          ["fork_notice", "rewind_notice", "compact_summary", "timeline_event"].includes(
+            text(message.info.semantics?.kind),
+          ))
       )
         continue;
       finish();
@@ -143,5 +155,5 @@ export function history(
       current.assistants.push(message);
   }
   finish();
-  return { turns, state: sessionState(snapshot, locator) };
+  return { turns, state: sessionState(snapshot, locator, index) };
 }

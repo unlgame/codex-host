@@ -14,15 +14,29 @@ name = "codexhost-start"
 path = "src/start_menu.rs"
 
 [dependencies]
-codexhost-platform = { path = "../platform" }
+codexhost-platform = { path = "../platform", features = ["windows-task-dialog"] }
 fs2 = "0.4.3"
 getrandom = "0.3.4"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+sha2 = "0.10.9"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+url = "2.5.8"
+
+[dev-dependencies]
+url = "2.5.8"
+
+[target.'cfg(unix)'.dependencies]
+hmac = "0.12.1"
+rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.31.3", features = ["fs"] }
-rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"] }
+xcap = { version = "0.9.8", default-features = false }
 
 [build-dependencies]
 winresource = { version = "0.1.31", default-features = false }

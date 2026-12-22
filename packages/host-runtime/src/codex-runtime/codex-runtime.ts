@@ -79,9 +79,9 @@ export class CodexRuntime {
     return writeJsonFrame(this.connection.stdin, value);
   }
 
-  request(method: string, params: JsonObject): Promise<JsonObject> {
+  request(method: string, params: JsonObject, waitForReply = false): Promise<JsonObject> {
     if (this.#closing) return Promise.reject(new Error("Official runtime is closing"));
-    return this.broker.request(method, params);
+    return this.broker.request(method, params, waitForReply);
   }
 
   /** Shared sockets must be stopped by their listener owner, not by this client. */
@@ -120,6 +120,9 @@ export class CodexRuntime {
       while (!current.done) {
         const frame = current.value;
         const following = frames.next();
+        // The prefetched read can fail while onOutput is still pending.
+        // Observe the rejection now so awaiting it below can handle it normally.
+        void following.catch(() => undefined);
         const value = parseJsonFrame(frame);
         if (!this.broker.handle(value) && !this.#closing) {
           await onOutput({ generation: this.generation, frame, value });

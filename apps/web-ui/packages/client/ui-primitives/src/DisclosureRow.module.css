@@ -1,0 +1,161 @@
+/* Shared disclosure header: [16px leading] gap 6 [title 13/24] at the default
+   size. The Settings font-size preference moves the row through the
+   body-published axis: title size follows the secondary tier
+   (--dsh-content-font-size-secondary: one step under the body — setting −1 at
+   ≤14, setting −2 above), and the row height, leading box, and glyph edge
+   shift by the body px delta so the icon keeps its optical share of the
+   line. */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.row {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  height: calc(24px + var(--dsh-content-font-delta, 0px));
+  min-width: 0;
+  color: var(--dsw-alias-label-tertiary);
+  transition: color var(--dsw-duration-fast) var(--dsw-ease-out);
+}
+
+.row[data-expandable] {
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .row:hover {
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+.row[data-expandable]:active {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.leading {
+  position: relative;
+  flex: none;
+  width: calc(16px + var(--dsh-content-font-delta, 0px));
+  height: calc(16px + var(--dsh-content-font-delta, 0px));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+/* Flow-row glyphs render at 14px inside the 16px box; the CSS edge overrides
+   each svg's own width/height attributes so every registered icon scales
+   without a per-callsite size prop. StateDot (its svg carries data-state)
+   stays at its fixed figma size — it is a status mark, not text furniture. */
+.leading svg:not([data-state]) {
+  width: calc(14px + var(--dsh-content-font-delta, 0px));
+  height: calc(14px + var(--dsh-content-font-delta, 0px));
+}
+
+button.leading {
+  cursor: pointer;
+}
+
+.iconIdle {
+  display: inline-flex;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity var(--dsw-duration-fast) var(--dsw-ease-out),
+    transform var(--dsw-duration-fast) var(--dsw-ease-out);
+}
+
+.chevron {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  opacity: 0;
+  transform: rotate(0deg) scale(0.84);
+  transition:
+    opacity var(--dsw-duration-fast) var(--dsw-ease-out),
+    transform var(--dsw-duration-normal) var(--dsw-ease-out);
+}
+
+@media (hover: hover) {
+  .root[data-preview-chevron] .row:hover .iconIdle {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+
+  .root[data-preview-chevron] .row:hover .chevron {
+    opacity: 1;
+    transform: rotate(0deg) scale(1);
+  }
+}
+
+.root[data-open] .iconIdle {
+  opacity: 0;
+  transform: scale(0.84);
+}
+
+.root[data-open] .chevron {
+  opacity: 1;
+  transform: rotate(180deg) scale(1);
+}
+
+.title {
+  flex: none;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  letter-spacing: var(--dsw-tracking-control, -0.006em);
+  color: inherit;
+}
+
+.panel {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows var(--dsw-duration-normal) var(--dsw-ease-out),
+    opacity var(--dsw-duration-fast) var(--dsw-ease-out);
+}
+
+.panel[data-phase="entering"],
+.panel[data-phase="closing"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+.panel[data-phase="closing"] {
+  transition-duration: 165ms, 115ms;
+  pointer-events: none;
+}
+
+.panelInner {
+  min-height: 0;
+  min-width: 0;
+  overflow: visible;
+  transform: none;
+  transition: transform var(--dsw-duration-normal) var(--dsw-ease-out);
+}
+
+.panel[data-phase="entering"] .panelInner,
+.panel[data-phase="closing"] .panelInner {
+  overflow: hidden;
+  transform: translateY(-3px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row,
+  .iconIdle,
+  .chevron,
+  .panel,
+  .panelInner {
+    transition: none;
+  }
+}

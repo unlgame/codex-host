@@ -1,10 +1,10 @@
 import type { RuntimeMaintenance } from "../src/runtime-maintenance.js";
 import type { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, type Readable } from "node:stream";
 import { expect, vi } from "vitest";
 import type {
   HarnessAdapter,
@@ -23,6 +23,7 @@ import type { OfficialRuntimeScope } from "../src/codex-runtime/official-runtime
 import type { OfficialAppServerConnection } from "../src/official-app-server-connection.js";
 import type { HostUpdateCoordinator } from "../src/update-coordinator.js";
 import type { HostConsoleOpener } from "../src/console-opener.js";
+import { copyPreinstalledPluginSync } from "./preinstalled-plugin-fixture.js";
 
 export class FakeOfficialProcess extends EventEmitter {
   readonly stdin = new PassThrough();
@@ -60,6 +61,10 @@ export class FailingListMappingStore extends MappingStore {
   override listThreads(): Promise<never> {
     return Promise.reject(new Error("Synthetic list read failure"));
   }
+
+  override listThreadSummaries(): Promise<never> {
+    return Promise.reject(new Error("Synthetic list read failure"));
+  }
 }
 
 export class FailingDelegationMappingStore extends MappingStore {
@@ -77,7 +82,7 @@ export class JsonLineCollector {
   }> = [];
   #buffer = "";
 
-  constructor(stream: PassThrough) {
+  constructor(stream: Readable) {
     stream.setEncoding("utf8");
     stream.on("data", (chunk: string) => {
       this.#buffer += chunk;
@@ -98,12 +103,14 @@ export class JsonLineCollector {
     });
   }
 
-  waitFor(predicate: (message: JsonObject) => boolean): Promise<JsonObject> {
+  waitFor(
+    predicate: (message: JsonObject) => boolean,
+    timeoutMs = process.platform === "win32" ? 10_000 : 5_000,
+  ): Promise<JsonObject> {
     const existing = this.messages.find(predicate);
     if (existing) return Promise.resolve(existing);
     // Host responses can require Mapping Store fsync/rename operations.
     // Allow for Windows disk latency, as in tests/vitest.config.js.
-    const timeoutMs = process.platform === "win32" ? 10_000 : 2_000;
     return new Promise<JsonObject>((resolve, reject) => {
       const waiter = {
         predicate,
@@ -269,11 +276,20 @@ export class ModernSessionImportAdapter extends FakeHarnessAdapter {
 export function createFixture(
   options: {
     sharedThreads?: SharedThreadBridge;
+    sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
+    remoteControlGroupRooms?: AppServerHostOptions["remoteControlGroupRooms"];
+    sharedDelegation?: DelegationControlRegistration;
+    externalOnly?: boolean;
+    sharedHarnessEnablement?: AppServerHostOptions["sharedHarnessEnablement"];
+    desktopConnected?: AppServerHostOptions["desktopConnected"];
     environment?: NodeJS.ProcessEnv;
     pluginDirectory?: string;
+    sharedPluginRoots?: readonly string[];
     codexUsage?: boolean;
     externalAdapters?: ReadonlyMap<ExternalHarnessId, FakeHarnessAdapter>;
-    mappingStore?: MappingStore;
+    /** Adapters without Fake Session state, e.g. a real plugin used by an integration test. */
+    additionalAdapters?: ReadonlyMap<ExternalHarnessId, HarnessAdapter>;
+    mappingStore?: AppServerHostOptions["mappingStore"];
     mappingStoreDirectory?: string;
     closeMappingStoreOnExit?: boolean;
     desktopOutput?: PassThrough;
@@ -281,14 +297,19 @@ export function createFixture(
     createOfficialConnection?: () =>
       OfficialAppServerConnection | Promise<OfficialAppServerConnection>;
     updateCoordinator?: HostUpdateCoordinator;
+    releaseAnnouncement?: AppServerHostOptions["releaseAnnouncement"];
     runtimeMaintenance?: RuntimeMaintenance;
     consoleOpener?: HostConsoleOpener;
+    webOpener?: AppServerHostOptions["webOpener"];
     accountControl?: CodexAccountControl;
+    codexAuth?: AppServerHostOptions["codexAuth"];
     officialRuntimeScope?: OfficialRuntimeScope;
+    watchRebindRegistry?: AppServerHostOptions["watchRebindRegistry"];
     onDelegationApi?: (api: DelegationControlRegistration) => (() => void) | undefined;
     onCreateRequestRoute?: AppServerHostOptions["onCreateRequestRoute"];
     modelPrices?: AppServerHostOptions["modelPrices"];
     usageStatistics?: AppServerHostOptions["usageStatistics"];
+    codexResetCreditsFetch?: AppServerHostOptions["codexResetCreditsFetch"];
   } = {},
 ) {
   const adapter =
@@ -296,18 +317,15 @@ export function createFixture(
   const mappingStoreDirectory =
     options.mappingStoreDirectory ?? mkdtempSync(path.join(tmpdir(), "codexhost-host-test-"));
   let pluginDirectory = options.pluginDirectory;
+  let sharedPluginRoots = options.sharedPluginRoots;
   if (options.codexUsage) {
     pluginDirectory = path.join(mappingStoreDirectory, "plugins");
-    mkdirSync(pluginDirectory, { recursive: true });
-    cpSync(
-      path.resolve("packages/host-runtime/dist/plugins/codex-usage"),
-      path.join(pluginDirectory, "codex-usage"),
-      { recursive: true },
-    );
+    copyPreinstalledPluginSync("codex-usage", pluginDirectory);
     writeFileSync(
       path.join(pluginDirectory, "enabled.json"),
       JSON.stringify({ version: 1, enabled: ["codex-usage"] }),
     );
+    sharedPluginRoots = [pluginDirectory];
   }
   const mappingStore =
     options.mappingStore ?? new MappingStore({ directory: mappingStoreDirectory });
@@ -317,7 +335,11 @@ export function createFixture(
   const official = new FakeOfficialProcess(options.officialExitsOnInputEnd);
   const collector = new JsonLineCollector(desktopOutput);
   const startup = Promise.withResolvers<undefined>();
-  void startup.promise.catch(() => undefined);
+  const ready = startup.promise.then(
+    () => new Promise<undefined>((resolve) => setImmediate(resolve, undefined)),
+  );
+  // Tests that close before startup may never await ready; awaiting it still rejects.
+  void ready.catch(() => undefined);
   const spawnOfficial = vi.fn(() => {
     startup.resolve(undefined);
     return official as unknown as ChildProcessWithoutNullStreams;
@@ -326,8 +348,20 @@ export function createFixture(
   if (options.officialRuntimeScope) startup.resolve(undefined);
   const host = new AppServerHost({
     ...(options.sharedThreads ? { sharedThreads: options.sharedThreads } : {}),
+    ...(options.sharedExternalStoreOwner
+      ? { sharedExternalStoreOwner: options.sharedExternalStoreOwner }
+      : {}),
+    ...(options.remoteControlGroupRooms
+      ? { remoteControlGroupRooms: options.remoteControlGroupRooms }
+      : {}),
+    ...(options.sharedDelegation ? { sharedDelegation: options.sharedDelegation } : {}),
     stockCodexPath: "/synthetic/codex",
     arguments: ["app-server"],
+    ...(options.externalOnly !== undefined ? { externalOnly: options.externalOnly } : {}),
+    ...(options.sharedHarnessEnablement
+      ? { sharedHarnessEnablement: options.sharedHarnessEnablement }
+      : {}),
+    ...(options.desktopConnected ? { desktopConnected: options.desktopConnected } : {}),
     desktopInput,
     desktopOutput,
     diagnosticOutput,
@@ -336,12 +370,18 @@ export function createFixture(
       ? { closeMappingStoreOnExit: options.closeMappingStoreOnExit }
       : {}),
     environment: {
+      HOME: mappingStoreDirectory,
+      CODEX_HOME: path.join(mappingStoreDirectory, ".codex"),
       CODEXHOST_DATA_DIR: mappingStoreDirectory,
       ...(options.environment ?? {}),
     },
     ...(pluginDirectory ? { pluginRoots: [pluginDirectory] } : {}),
-    externalAdapters:
-      options.externalAdapters ?? new Map<ExternalHarnessId, HarnessAdapter>([["pi", adapter]]),
+    ...(sharedPluginRoots ? { sharedPluginRoots } : {}),
+    externalAdapters: new Map<ExternalHarnessId, HarnessAdapter>([
+      ...(options.externalAdapters ??
+        new Map<ExternalHarnessId, FakeHarnessAdapter>([["pi", adapter]])),
+      ...(options.additionalAdapters ?? new Map<ExternalHarnessId, HarnessAdapter>()),
+    ]),
     spawnOfficial: spawnOfficial as unknown as typeof spawn,
     // The fake process exits synchronously on kill; real-time grace only slows tests.
     officialCloseTimeoutMs: 50,
@@ -354,14 +394,21 @@ export function createFixture(
         }
       : {}),
     ...(options.updateCoordinator ? { updateCoordinator: options.updateCoordinator } : {}),
+    ...(options.releaseAnnouncement ? { releaseAnnouncement: options.releaseAnnouncement } : {}),
     ...(options.runtimeMaintenance ? { runtimeMaintenance: options.runtimeMaintenance } : {}),
     ...(options.consoleOpener ? { consoleOpener: options.consoleOpener } : {}),
+    ...(options.webOpener ? { webOpener: options.webOpener } : {}),
     ...(options.modelPrices ? { modelPrices: options.modelPrices } : {}),
     ...(options.usageStatistics ? { usageStatistics: options.usageStatistics } : {}),
     ...(options.accountControl ? { accountControl: options.accountControl } : {}),
+    ...(options.codexAuth ? { codexAuth: options.codexAuth } : {}),
     ...(options.officialRuntimeScope ? { officialRuntimeScope: options.officialRuntimeScope } : {}),
+    ...(options.watchRebindRegistry ? { watchRebindRegistry: options.watchRebindRegistry } : {}),
     ...(options.onDelegationApi ? { onDelegationApi: options.onDelegationApi } : {}),
     ...(options.onCreateRequestRoute ? { onCreateRequestRoute: options.onCreateRequestRoute } : {}),
+    ...(options.codexResetCreditsFetch
+      ? { codexResetCreditsFetch: options.codexResetCreditsFetch }
+      : {}),
   });
   const running = host.run();
   void running.then(
@@ -377,9 +424,7 @@ export function createFixture(
     host,
     official,
     running,
-    ready: startup.promise.then(
-      () => new Promise<undefined>((resolve) => setImmediate(resolve, undefined)),
-    ),
+    ready,
     mappingStore,
     mappingStoreDirectory,
     spawnOfficial,
@@ -454,7 +499,12 @@ export async function closeFixture(fixture: ReturnType<typeof createFixture>): P
 
 export async function stopFixture(fixture: ReturnType<typeof createFixture>): Promise<void> {
   await closeFixture(fixture);
-  rmSync(fixture.mappingStoreDirectory, { recursive: true, force: true });
+  rmSync(fixture.mappingStoreDirectory, {
+    recursive: true,
+    force: true,
+    maxRetries: 10,
+    retryDelay: 100,
+  });
 }
 
 export async function bindOfficialThread(
@@ -470,13 +520,21 @@ export async function answerOfficialParentCwd(
   fixture: ReturnType<typeof createFixture>,
   threadId = "parent-thread",
   name?: string,
+  projectId?: string,
 ): Promise<void> {
   const request = await readJsonLine(fixture.official.stdin);
   expect(request).toMatchObject({ method: "thread/read", params: { threadId } });
   fixture.official.stdout.write(
     `${JSON.stringify({
       id: request.id,
-      result: { thread: { id: threadId, cwd: "/synthetic", ...(name ? { name } : {}) } },
+      result: {
+        thread: {
+          id: threadId,
+          cwd: "/synthetic",
+          ...(name ? { name } : {}),
+          ...(projectId ? { projectId } : {}),
+        },
+      },
     })}\n`,
   );
 }

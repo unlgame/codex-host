@@ -3,7 +3,18 @@ import type {
   RendererHostRouting,
 } from "@codexhost/desktop-control/renderer-bindings";
 import {
+  GROUPS_CHANGED_EVENT,
+  HARNESS_ACCOUNTS_CHANGED_METHOD,
+  HARNESS_PREFERENCES_CHANGED_METHOD,
+  HARNESS_DISPLAY_CHANGED_METHOD,
+  HARNESS_INSPECTION_CHANGED_METHOD,
+  ROLES_CHANGED_EVENT,
+  SKILLS_CHANGED_METHOD,
+  THREAD_QUESTIONS_UPDATED_METHOD,
+} from "@codexhost/shared-contracts";
+import {
   createRendererModelClient,
+  THREAD_TREE_CHANGED_METHOD,
   THREAD_USAGE_UPDATED_METHOD,
   type RendererModelClient,
 } from "./renderer-model-client.js";
@@ -70,8 +81,19 @@ export function createRendererHostClients(
                 const unsubscribe = target.addNotificationCallback?.(methods, listener);
                 if (
                   !messages ||
-                  !(typeof methods === "string" ? [methods] : methods).includes(
-                    THREAD_USAGE_UPDATED_METHOD,
+                  !(typeof methods === "string" ? [methods] : methods).some((method) =>
+                    [
+                      THREAD_USAGE_UPDATED_METHOD,
+                      HARNESS_PREFERENCES_CHANGED_METHOD,
+                      HARNESS_DISPLAY_CHANGED_METHOD,
+                      HARNESS_INSPECTION_CHANGED_METHOD,
+                      HARNESS_ACCOUNTS_CHANGED_METHOD,
+                      SKILLS_CHANGED_METHOD,
+                      GROUPS_CHANGED_EVENT,
+                      ROLES_CHANGED_EVENT,
+                      THREAD_QUESTIONS_UPDATED_METHOD,
+                      THREAD_TREE_CHANGED_METHOD,
+                    ].includes(method),
                   )
                 )
                   return () => unsubscribe?.();
@@ -91,7 +113,21 @@ export function createRendererHostClients(
                     !("hostId" in message) ||
                     message.hostId !== route.hostId ||
                     !("method" in message) ||
-                    message.method !== THREAD_USAGE_UPDATED_METHOD ||
+                    ![
+                      THREAD_USAGE_UPDATED_METHOD,
+                      HARNESS_PREFERENCES_CHANGED_METHOD,
+                      HARNESS_DISPLAY_CHANGED_METHOD,
+                      HARNESS_INSPECTION_CHANGED_METHOD,
+                      HARNESS_ACCOUNTS_CHANGED_METHOD,
+                      SKILLS_CHANGED_METHOD,
+                      GROUPS_CHANGED_EVENT,
+                      ROLES_CHANGED_EVENT,
+                      THREAD_QUESTIONS_UPDATED_METHOD,
+                      THREAD_TREE_CHANGED_METHOD,
+                    ].includes(String(message.method)) ||
+                    !(typeof methods === "string" ? [methods] : methods).includes(
+                      String(message.method),
+                    ) ||
                     readRouting()?.forHost(route.hostId) !== route
                   )
                     return;
@@ -117,6 +153,7 @@ export function createRendererHostClients(
       nativeClient,
       target,
       () => !disposed && readRouting()?.forHost(route.hostId) === route,
+      messages,
     );
     entries.set(route.hostId, { route, client, cleanups });
     try {
@@ -134,6 +171,7 @@ export function createRendererHostClients(
               target,
               route.hostId,
               () => !disposed && readRouting()?.forHost(route.hostId) === route,
+              readRouting,
             ),
           ),
         () => installRendererManualCompaction(target, route.hostId, messages),

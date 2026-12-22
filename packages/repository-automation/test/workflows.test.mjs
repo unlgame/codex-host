@@ -12,6 +12,7 @@ describe("workflow and form contracts", () => {
     ".github/workflows/ci.yml",
     ".github/workflows/repository-maintenance.yml",
     ".github/workflows/release-packages.yml",
+    ".github/workflows/sync-cnb-release.yml",
     ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/ISSUE_TEMPLATE/feature_request.yml",
     ".github/ISSUE_TEMPLATE/question.yml",
@@ -35,6 +36,16 @@ describe("workflow and form contracts", () => {
       expect(workflow).toContain(`- ${name.slice("Check ".length)}\n`);
     }
     expect(workflow).toContain("name: Check Linux ARM64");
+  });
+
+  it("builds both macOS targets on Apple Silicon runners", async () => {
+    const workflow = await read(".github/workflows/release-packages.yml");
+    expect(workflow).toMatch(
+      /- target: macos-arm64\s+runner: macos-26\s+rustTarget: aarch64-apple-darwin/u,
+    );
+    expect(workflow).toMatch(
+      /- target: macos-x64\s+runner: macos-26\s+rustTarget: x86_64-apple-darwin/u,
+    );
   });
 
   it("cancels superseded PR runs without cancelling main release evidence", async () => {
@@ -76,10 +87,31 @@ describe("workflow and form contracts", () => {
     expect(publishRelease).toContain("await verifyRelease(");
   });
 
+  it("limits CI skipping to explicit manual input and carries it through publication checks", async () => {
+    const workflow = await read(".github/workflows/release-packages.yml");
+    expect(workflow).toMatch(
+      /skip_ci:\s+description: [^\n]+\s+required: false\s+default: false\s+type: boolean/u,
+    );
+    expect(workflow).toContain(
+      "SKIP_CI: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_ci }}",
+    );
+    expect(workflow).toContain("skipCi: process.env.SKIP_CI === 'true'");
+    expect(workflow).toContain("ci_skipped: result.ciSkipped");
+    expect(workflow).toContain("ci_skipped: ${{ steps.release.outputs.ci_skipped }}");
+    expect(
+      workflow.match(/CI_SKIPPED: \$\{\{ needs\.prepare\.outputs\.ci_skipped \}\}/gu),
+    ).toHaveLength(2);
+    expect(workflow.match(/skipCi: process\.env\.CI_SKIPPED === 'true'/gu)).toHaveLength(2);
+    expect(workflow).toContain(
+      "core.warning('CI validation was explicitly skipped for this release.')",
+    );
+  });
+
   it("pins external Actions and release build/publish checkouts to immutable SHAs", async () => {
     for (const file of [
       ".github/workflows/repository-maintenance.yml",
       ".github/workflows/release-packages.yml",
+      ".github/workflows/sync-cnb-release.yml",
     ]) {
       const workflow = await read(file);
       for (const [, reference] of workflow.matchAll(/uses: (\S+)/gu))
@@ -88,11 +120,11 @@ describe("workflow and form contracts", () => {
     const workflow = await read(".github/workflows/release-packages.yml");
     expect(workflow).not.toContain("ref: ${{ needs.prepare.outputs.tag }}");
     expect(workflow.match(/ref: \$\{\{ needs\.prepare\.outputs\.commit_sha \}\}/gu)).toHaveLength(
-      3,
+      5,
     );
     expect(
       workflow.match(/ref: \$\{\{ needs\.prepare\.outputs\.automation_sha \}\}/gu),
-    ).toHaveLength(2);
+    ).toHaveLength(4);
     expect(workflow.match(/await verifyRelease\(/gu)).toHaveLength(2);
     expect(workflow).toContain("release-evidence.json");
     expect(workflow).toContain("timeout-minutes: 35");

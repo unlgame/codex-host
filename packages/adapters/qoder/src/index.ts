@@ -1,14 +1,24 @@
 export { QoderAdapter, type QoderAdapterOptions } from "./qoder-adapter.js";
 export {
+  QODER_CN_PAT_METHOD_ID,
+  QODER_OAUTH_METHOD_ID,
+  QODER_PAT_METHOD_ID,
+  resolveQoderCommandInvocation,
+  type QoderLoginProcess,
+  type QoderNativeAuthInfo,
+  type QoderProbeNativeAuth,
+  type QoderRunLogout,
+  type QoderSpawnLogin,
+} from "./qoder-auth.js";
+export {
   CODEXHOST_QODER_COMMAND,
   QoderExecutableError,
   qoderDiscoverySpec,
   resolveQoderExecutable,
 } from "./qoder-command.js";
 export {
-  decodeQoderModelRef,
-  encodeQoderModelRef,
   parseQoderModelCatalog,
+  qoderModelRef,
   qoderAvailableThinkingOptions,
   QODER_DEFAULT_MODEL_REF,
   QODER_EFFORT_LABELS,
@@ -36,11 +46,7 @@ export type {
   SDKSystemMessage,
   SDKUserMessage,
 } from "./qoder-sdk-types.js";
-export {
-  QODER_DEFAULT_CONTEXT_WINDOW_TOKENS,
-  QoderUsageTracker,
-  resolveQoderContextWindow,
-} from "./qoder-usage.js";
+export { QoderUsageTracker } from "./qoder-usage.js";
 export { mapQoderException, mapQoderExitCode, mapQoderResultError } from "./qoder-errors.js";
 export { mapQoderSnapshot, extractUserText, isHumanUser } from "./qoder-history.js";
 export {

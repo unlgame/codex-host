@@ -12,21 +12,37 @@ export { projectCodexThreadUsage } from "./codex-usage.js";
 export type { CodexThreadUsageProjectionInput } from "./codex-usage.js";
 export {
   observeCodexRateLimitResetCredits,
+  observeCodexRateLimitSnapshot,
   observeCodexRateLimits,
+  parseCodexResetCreditExpiries,
+  projectCodexRateLimitSnapshotToCredits,
   projectCodexRateLimitsToCredits,
 } from "./codex-native-usage.js";
-export type { CodexRateLimitResetCredits } from "./codex-native-usage.js";
-export { CodexTurnProjector, projectHistoricalTurn } from "./codex-ui-projector.js";
+export type {
+  CodexRateLimitResetCredits,
+  CodexRateLimitSnapshot,
+  CodexRateLimitWindow,
+} from "./codex-native-usage.js";
+export {
+  CodexTurnProjector,
+  DETACHED_ITEM_IDLE_TTL_MS,
+  historicalPlanUpdate,
+  projectHistoricalTurn,
+  reasoningPreviewItemId,
+} from "./codex-ui-projector.js";
+export { reasoningSummaryParts } from "./reasoning-summary-parts.js";
 export type {
   CodexApprovalProjection,
   CodexQuestionProjection,
   CodexTurnProjection,
   HistoricalTurnProjectionInput,
   ProjectableHostEvent,
+  TodoPlan,
 } from "./codex-ui-projector.js";
 export {
   decodeThreadForkRequest,
   decodeThreadRevertRequest,
+  decodeThreadRewindRequest,
   decodeThreadRollbackRequest,
   mapExternalThreadHarnessError,
   threadForkResult,
@@ -39,6 +55,8 @@ export type {
   DecodedThreadRollbackRequest,
   ExternalThreadRpcError,
 } from "./thread-fork.js";
+export { decodeThreadInjectItemsRequest } from "./thread-inject.js";
+export type { DecodedThreadInjectItemsRequest } from "./thread-inject.js";
 export {
   carriesHostThreadListCursor,
   decodeHostThreadListCursor,
@@ -56,6 +74,7 @@ export type {
   DecodedThreadManagementRequest,
   DecodedThreadMetadataUpdateRequest,
   DecodedThreadSectionMoveRequest,
+  HostThreadListBackwardsPrefix,
   HostThreadListCursor,
   OfficialThreadListSortKey,
   OfficialThreadListPage,
@@ -90,14 +109,7 @@ export {
   decodeOpenCodeTransportSelection,
   decodePiTransportModel,
   decodePiTransportSelection,
-  encodeClaudeTransportModel,
-  encodeAntigravityTransportModel,
-  encodeDeepSeekHarnessTransportModel,
   encodeExternalTransportSelection,
-  encodeGrokTransportModel,
-  encodeOmpTransportModel,
-  encodeOpenCodeTransportModel,
-  encodePiTransportModel,
   transportModelIdForHarness,
 } from "./model-routing.js";
 export type {

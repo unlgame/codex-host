@@ -1,14 +1,85 @@
 import {
+  IDLE_RELEASE_TIMEOUT_MINUTES_MAX,
+  IDLE_RELEASE_TIMEOUT_MINUTES_MIN,
+} from "@codexhost/shared-contracts";
+import {
   credentialImportEnglish,
   credentialImportChinese,
   type CredentialImportMessages,
 } from "./credential-import-messages.js";
+import {
+  harnessAuthEnglish,
+  harnessAuthChinese,
+  type HarnessAuthMessages,
+} from "./harness-auth-messages.js";
+import {
+  delegationEnglish,
+  delegationChinese,
+  type DelegationMessages,
+} from "./delegation-messages.js";
+import {
+  sponsorChinese,
+  sponsorEnglish,
+  type SponsorSettingsMessages,
+} from "./sponsor-messages.js";
+import type { ContributorsPoolCopy } from "./contributors-pool.js";
 import type { DefaultRendererSettingsPageId } from "./pages.js";
 import {
   harnessVersionEnglish,
   harnessVersionChinese,
   type HarnessVersionMessages,
 } from "./harness-version-messages.js";
+
+export interface AboutContributorsMessages extends ContributorsPoolCopy {
+  readonly rosterTitle: string;
+  readonly rosterSummary: (
+    contributors: number,
+    prs: number,
+    firstTag: string,
+    latestTag: string,
+  ) => string;
+  readonly rosterExpand: (total: number) => string;
+  readonly rosterCollapse: string;
+}
+
+export interface DesktopExtensionsMessages {
+  readonly copyDirectoryPath: string;
+  readonly copiedDirectoryPath: string;
+  readonly copyPathFailed: string;
+  readonly retry: string;
+  readonly pageBack: string;
+  readonly pageReload: string;
+  readonly pageLoading: string;
+  readonly pageLoadFailedTitle: string;
+  readonly pageLoadFailed: string;
+  readonly pageNoBackend: string;
+}
+
+const desktopExtensionsEnglish: DesktopExtensionsMessages = Object.freeze({
+  copyDirectoryPath: "Copy plugins folder path",
+  copiedDirectoryPath: "Copied plugins folder path ($CODEXHOST_DATA_DIR/host-extensions/).",
+  copyPathFailed: "Could not copy plugins folder path.",
+  retry: "Retry",
+  pageBack: "Back to Plugins",
+  pageReload: "Reload page",
+  pageLoading: "Loading plugin page…",
+  pageLoadFailedTitle: "Could not load plugin page",
+  pageLoadFailed: "Failed to load plugin page: {message}",
+  pageNoBackend: "Plugin “{id}” does not declare a backend.",
+});
+
+const desktopExtensionsChinese: DesktopExtensionsMessages = Object.freeze({
+  copyDirectoryPath: "复制扩展目录路径",
+  copiedDirectoryPath: "已复制扩展目录路径（$CODEXHOST_DATA_DIR/host-extensions/）。",
+  copyPathFailed: "无法复制扩展目录路径。",
+  retry: "重试",
+  pageBack: "返回插件列表",
+  pageReload: "重新加载页面",
+  pageLoading: "正在加载插件页面…",
+  pageLoadFailedTitle: "无法加载插件页面",
+  pageLoadFailed: "加载插件页面失败：{message}",
+  pageNoBackend: "插件“{id}”未声明 Node.js 后台。",
+});
 
 export const RENDERER_SETTINGS_LOCALES = ["en", "zh-CN"] as const;
 export type RendererSettingsLocale = (typeof RENDERER_SETTINGS_LOCALES)[number];
@@ -27,20 +98,187 @@ export interface RendererSettingsLanguageControl {
   setSelection(selection: RendererSettingsWritableLanguageSelection): Promise<void>;
 }
 
+export interface CodexEngineMessages {
+  readonly statusReady: string;
+  readonly statusNotInstalled: string;
+  readonly statusOutdated: string;
+  readonly statusOutdatedShort: string;
+  readonly statusAuthRequired: string;
+  readonly statusError: string;
+  readonly sourceLabel: string;
+  readonly executableLabel: string;
+  readonly currentVersionLabel: string;
+  readonly latestVersionLabel: string;
+  readonly minimumVersionLabel: string;
+  readonly sourceDesktop: string;
+  readonly sourceCliNpm: string;
+  readonly sourceCliHomebrew: string;
+  readonly sourceCliOther: string;
+  readonly sourceNone: string;
+  readonly recheck: string;
+  readonly rechecking: string;
+  readonly installAction: string;
+  readonly installing: string;
+  readonly updateAction: string;
+  readonly updating: string;
+  readonly upToDate: string;
+  readonly updated: string;
+  readonly desktopManagedNote: string;
+  readonly homebrewManualNote: string;
+  readonly otherManualNote: string;
+  readonly outdatedTitle: string;
+  readonly outdatedDescription: string;
+  readonly authRequiredTitle: string;
+  readonly authRequiredDescription: string;
+  readonly activeWorkBlocked: string;
+  readonly npmUnavailable: string;
+  readonly legacyReadOnlyNote: string;
+  readonly manualCommandsTitle: string;
+  readonly copyCommand: string;
+  readonly npmInstallTerminal: string;
+  readonly homebrewInstallTerminal: string;
+  readonly npmUpdateTerminal: string;
+  readonly homebrewUpdateTerminal: string;
+  readonly loginTerminal: string;
+  readonly versionCardTitle: string;
+  readonly desktopVersionCardTitle: string;
+  readonly versionNote: string;
+  readonly notInstalledDescription: string;
+}
+
+const codexEngineEnglish: CodexEngineMessages = Object.freeze({
+  statusReady: "Ready",
+  statusNotInstalled: "Not installed",
+  statusOutdated: "Outdated (< {minimum})",
+  statusOutdatedShort: "Outdated",
+  statusAuthRequired: "Login required",
+  statusError: "Error",
+  sourceLabel: "Source",
+  executableLabel: "Executable",
+  currentVersionLabel: "Current version",
+  latestVersionLabel: "Latest version",
+  minimumVersionLabel: "Minimum required",
+  sourceDesktop: "Codex Desktop bundled",
+  sourceCliNpm: "Codex CLI (npm)",
+  sourceCliHomebrew: "Codex CLI (Homebrew)",
+  sourceCliOther: "Codex CLI",
+  sourceNone: "Not detected",
+  recheck: "Check again",
+  rechecking: "Checking…",
+  installAction: "Install via npm",
+  installing: "Installing…",
+  updateAction: "Update",
+  updating: "Updating…",
+  upToDate: "Up to date",
+  updated: "Codex CLI updated and reloaded.",
+  desktopManagedNote: "Updated with Codex Desktop. Automatic npm updates are disabled.",
+  homebrewManualNote:
+    "Installed via Homebrew. Upgrade manually with Homebrew instead of overwriting with npm.",
+  otherManualNote:
+    "Automatic npm update is unavailable for this installation. Upgrade manually using its original installer.",
+  outdatedTitle: "Codex CLI version is too old",
+  outdatedDescription: "Detected {version}, but CodexHost requires Codex CLI {minimum} or newer.",
+  authRequiredTitle: "Codex login required",
+  authRequiredDescription:
+    "Run codex login in a terminal or sign in via Codex Desktop, then click Check again.",
+  activeWorkBlocked:
+    "An official Codex task is currently running. Wait for it to finish before installing or updating.",
+  npmUnavailable:
+    "npm was not detected on this Host. Install Node.js/npm first or use a manual command below.",
+  legacyReadOnlyNote:
+    "This remote Host uses an older protocol version and only supports read-only Codex status inspection.",
+  manualCommandsTitle: "Manual commands",
+  copyCommand: "Copy command",
+  npmInstallTerminal: "npm (recommended)",
+  homebrewInstallTerminal: "Homebrew (macOS)",
+  npmUpdateTerminal: "npm upgrade",
+  homebrewUpdateTerminal: "Homebrew upgrade",
+  loginTerminal: "Terminal login",
+  versionCardTitle: "Codex CLI version",
+  desktopVersionCardTitle: "Codex version",
+  versionNote:
+    "Checks the latest @openai/codex release on npm. Updates reload an idle official backend without restarting CodexHost.",
+  notInstalledDescription:
+    "Codex was not detected on this Host. Install @openai/codex CLI to use Codex without Codex Desktop.",
+});
+
+const codexEngineChinese: CodexEngineMessages = Object.freeze({
+  statusReady: "正常",
+  statusNotInstalled: "未安装",
+  statusOutdated: "版本过低 (< {minimum})",
+  statusOutdatedShort: "版本过低",
+  statusAuthRequired: "需要登录",
+  statusError: "异常",
+  sourceLabel: "来源",
+  executableLabel: "可执行文件",
+  currentVersionLabel: "当前版本",
+  latestVersionLabel: "最新版本",
+  minimumVersionLabel: "最低支持版本",
+  sourceDesktop: "Codex Desktop 内置",
+  sourceCliNpm: "Codex CLI (npm)",
+  sourceCliHomebrew: "Codex CLI (Homebrew)",
+  sourceCliOther: "Codex CLI",
+  sourceNone: "未检测到",
+  recheck: "重新检测",
+  rechecking: "正在检测…",
+  installAction: "一键安装",
+  installing: "正在安装…",
+  updateAction: "更新",
+  updating: "正在更新…",
+  upToDate: "已是最新",
+  updated: "Codex CLI 已更新并生效。",
+  desktopManagedNote: "随 Codex Desktop 更新，已禁用 npm 自动更新。",
+  homebrewManualNote: "当前通过 Homebrew 安装，请使用 Homebrew 手动升级，避免被 npm 覆盖。",
+  otherManualNote: "当前安装渠道不支持自动 npm 更新，请使用原安装方式手动升级。",
+  outdatedTitle: "Codex CLI 版本过低",
+  outdatedDescription: "检测到版本 {version}，CodexHost 需要 {minimum} 或更高版本。",
+  authRequiredTitle: "需要登录 Codex",
+  authRequiredDescription:
+    "请在终端运行 codex login 或通过 Codex Desktop 登录，然后点击「重新检测」。",
+  activeWorkBlocked:
+    "当前有官方 Codex 任务正在运行，为避免中断任务已拒绝更新，请等待任务完成后重试。",
+  npmUnavailable: "当前 Host 未检测到 npm，请先安装 Node.js/npm 或使用下方手动命令安装。",
+  legacyReadOnlyNote: "当前远程 Host 协议版本较旧，仅支持只读查看 Codex 状态。",
+  manualCommandsTitle: "手动命令",
+  copyCommand: "复制命令",
+  npmInstallTerminal: "npm（推荐）",
+  homebrewInstallTerminal: "Homebrew（macOS）",
+  npmUpdateTerminal: "npm 升级",
+  homebrewUpdateTerminal: "Homebrew 升级",
+  loginTerminal: "终端登录",
+  versionCardTitle: "Codex CLI 版本",
+  desktopVersionCardTitle: "Codex 版本",
+  versionNote:
+    "检查 npm 上的最新 @openai/codex 版本。更新完成后会在空闲时安全重载官方引擎，无需重启 CodexHost。",
+  notInstalledDescription:
+    "当前 Host 未检测到 Codex。无需安装 Codex Desktop，通过 npm 安装 @openai/codex CLI 即可使用。",
+});
+
 export interface RendererSettingsMessages {
+  readonly codexEngine: CodexEngineMessages;
   readonly credentialImports: CredentialImportMessages;
+  readonly harnessAuth: HarnessAuthMessages;
+  readonly delegation: DelegationMessages;
+  readonly desktopExtensions: DesktopExtensionsMessages;
+  readonly sponsor: SponsorSettingsMessages;
   readonly locale: RendererSettingsLocale;
   readonly title: string;
   readonly close: string;
   readonly starOnGitHub: string;
   readonly sectionsLabel: string;
   readonly generalSection: string;
+  readonly pluginsSection: string;
   readonly otherSection: string;
   readonly appearanceDescription: string;
   readonly appearanceGroup: string;
+  readonly desktopShellGroup: string;
+  readonly desktopShellTitle: string;
+  readonly desktopShellDescription: string;
+  readonly desktopShellOpen: string;
+  readonly desktopShellOpening: string;
+  readonly desktopShellFailed: string;
   readonly loadedSessions: {
     title: string;
-    description: string;
     columns: readonly string[];
     empty: string;
     failed: string;
@@ -61,6 +299,8 @@ export interface RendererSettingsMessages {
     >;
   };
   readonly idleReleaseSection: string;
+  readonly resourcesTitle: string;
+  readonly resourcesDescription: string;
   readonly idleReleaseTitle: string;
   readonly idleReleaseDescription: string;
   readonly idleReleaseHelpLabel: string;
@@ -74,47 +314,19 @@ export interface RendererSettingsMessages {
   readonly idleReleaseFailed: string;
   readonly reasoningSoftWrapTitle: string;
   readonly reasoningSoftWrapDescription: string;
+  readonly showGroupChatsInSidebarTitle: string;
+  readonly showGroupChatsInSidebarDescription: string;
   readonly pageUnavailable: string;
   readonly inDevelopment: string;
   readonly notAvailable: string;
   readonly runtimeCapabilityNotInstalled: string;
-  readonly sessionImportHarness: string;
-  readonly sessionImportSelectHost: string;
-  readonly sessionImportDescription: string;
-  readonly sessionImportAvailabilityNote: string;
-  readonly sessionImportRefresh: string;
-  readonly sessionImportRefreshing: string;
-  readonly sessionImportUnavailable: string;
-  readonly sessionImportEmpty: string;
-  readonly sessionImportSearch: string;
-  readonly sessionImportSearchPlaceholder: string;
-  readonly sessionImportNoMatches: string;
-  readonly sessionImportPageSize: string;
-  readonly sessionImportPrevious: string;
-  readonly sessionImportNext: string;
-  readonly sessionImportPageSummary: string;
-  readonly sessionImportLoadFailed: string;
-  readonly sessionImportFailed: string;
-  readonly sessionImportUntitled: string;
-  readonly sessionImportUpdatedAt: string;
-  readonly sessionImportSessionId: string;
-  readonly sessionImportRunning: string;
-  readonly sessionImportRunningHint: string;
-  readonly sessionImportAction: string;
-  readonly sessionImportImporting: string;
-  readonly sessionImportImported: string;
-  readonly sessionImportImportedInCodex: string;
-  readonly sessionImportOpenFailed: string;
-  readonly sessionImportCopyProjectPath: string;
-  readonly sessionImportPathCopied: string;
-  readonly sessionImportPathCopyFailed: string;
-  readonly sessionImportRetryOpen: string;
-  readonly sessionImportRetrying: string;
   readonly connectionsDescription: string;
+  readonly accountsDescription: string;
   readonly accountColumnAccount: string;
   readonly accountConnected: string;
   readonly accountDefaultBadge: string;
   readonly accountSearch: string;
+  readonly accountLoading: string;
   readonly accountEmpty: string;
   readonly accountNoMatches: string;
   readonly accountNativeManagementHint: string;
@@ -123,6 +335,7 @@ export interface RendererSettingsMessages {
   readonly accountCreditsRemainingQuota: string;
   readonly accountCreditsUsedQuota: string;
   readonly accountBalanceRemaining: string;
+  readonly accountCreditBalance: string;
   readonly accountCreditsLoading: string;
   readonly accountCreditsEmpty: string;
   readonly accountCreditsFailed: string;
@@ -136,6 +349,7 @@ export interface RendererSettingsMessages {
   readonly accountCreditsResetIn: string;
   readonly accountCreditsResetPending: string;
   readonly accountCreditsResetPendingHint: string;
+  readonly accountCreditsPeriodDaily: string;
   readonly accountCreditsPeriodWeekly: string;
   readonly accountCreditsPeriodMonthly: string;
   readonly accountCreditsPeriodFiveHour: string;
@@ -145,6 +359,28 @@ export interface RendererSettingsMessages {
   readonly accountResetCredits: string;
   readonly accountResetCreditsDetails: string;
   readonly accountResetCreditsCardExpiry: string;
+  readonly accountResetCreditsUse: string;
+  readonly accountResetCreditsDialogTitle: string;
+  readonly accountResetCreditsDialogWarning: string;
+  readonly accountResetCreditsDialogAccount: string;
+  readonly accountResetCreditsDialogAvailable: string;
+  readonly accountResetCreditsDialogCancel: string;
+  readonly accountResetCreditsDialogConfirm: string;
+  readonly accountResetCreditsDialogSubmitting: string;
+  readonly accountResetCreditsDialogClose: string;
+  readonly accountResetCreditsOutcomeReset: string;
+  readonly accountResetCreditsOutcomeNothingToReset: string;
+  readonly accountResetCreditsOutcomeNoCredit: string;
+  readonly accountResetCreditsOutcomeAlreadyRedeemed: string;
+  readonly accountResetCreditsErrorAuthExpired: string;
+  readonly accountResetCreditsErrorForbidden: string;
+  readonly accountResetCreditsErrorRateLimited: string;
+  readonly accountResetCreditsErrorTimeout: string;
+  readonly accountResetCreditsErrorConcurrent: string;
+  readonly accountResetCreditsErrorCredentialsUnavailable: string;
+  readonly accountResetCreditsErrorAccountMismatch: string;
+  readonly accountResetCreditsErrorUnsupported: string;
+  readonly accountResetCreditsErrorFailed: string;
   readonly connectionAdapter: string;
   readonly connectionHosts: string;
   readonly connectionLocalHost: string;
@@ -154,6 +390,7 @@ export interface RendererSettingsMessages {
   readonly connectionRefresh: string;
   readonly connectionRefreshing: string;
   readonly connectionViewError: string;
+  readonly connectionViewDetails: string;
   readonly connectionCopyDetails: string;
   readonly connectionCopied: string;
   readonly connectionCopyFailed: string;
@@ -172,6 +409,11 @@ export interface RendererSettingsMessages {
   readonly connectionStatusInstalling: string;
   readonly connectionStatusUpdating: string;
   readonly connectionStatusUnsupported: string;
+  readonly connectionStatusDisabled: string;
+  readonly connectionEnablementLabel: string;
+  readonly connectionEnablementRestart: string;
+  readonly connectionEnablementError: string;
+  readonly connectionEnablementReadOnly: string;
   readonly connectionComponent: string;
   readonly connectionStatus: string;
   readonly connectionHostsScrollLeft: string;
@@ -190,6 +432,12 @@ export interface RendererSettingsMessages {
   readonly launchPathLoading: string;
   readonly launchPathLoadError: string;
   readonly launchPathSaveError: string;
+  readonly launchPathMismatch: string;
+  readonly launchPathOpen: string;
+  readonly launchPathDraft: string;
+  readonly launchPathOccupied: string;
+  readonly launchPathCheckFailed: string;
+  readonly launchPathCleanup: string;
   readonly connectionOfficialWebsite: string;
   readonly connectionOpenHarnessWeb: string;
   readonly connectionDeepSeekTestedVersions: string;
@@ -209,6 +457,13 @@ export interface RendererSettingsMessages {
   readonly harnessUpdateAllProgress: string;
   readonly harnessUpdateAllDescription: string;
   readonly harnessUpdateAllResult: string;
+  readonly harnessUpdateAllSkipped: string;
+  readonly harnessUpdateUnverifiedTitle: string;
+  readonly harnessUpdateUnverifiedDetail: string;
+  readonly harnessUpdateTargetChangedTitle: string;
+  readonly harnessUpdateTargetChangedDetail: string;
+  readonly harnessUpdateSkip: string;
+  readonly harnessUpdateAnyway: string;
   readonly harnessVersionUpdating: string;
   readonly harnessVersionUpToDate: string;
   readonly harnessVersionUpdated: string;
@@ -232,6 +487,8 @@ export interface RendererSettingsMessages {
   readonly connectionGroupLoading: string;
   readonly connectionGroupSaving: string;
   readonly connectionGroupSyncFailed: string;
+  readonly connectionGroupUnavailable: string;
+  readonly connectionLocalHarnessUnsupported: string;
   readonly pickerMoreAgentsLabel: string;
   readonly pickerManageLink: string;
   readonly pickerHideUnusedAgentsCta: string;
@@ -245,13 +502,32 @@ export interface RendererSettingsMessages {
   readonly updateInstallationNpm: string;
   readonly updateInstallationWindowsInstaller: string;
   readonly updateInstallationMacOsDmg: string;
+  readonly updateInstallationLinuxArchive: string;
   readonly updateInstallationUnknown: string;
   readonly updateLatestVersion: string;
   readonly updateUpToDate: string;
   readonly updateAvailable: string;
-  readonly updateWindowsManualRequired: string;
+  readonly updateReadyTooltip: string;
+  readonly updateReadyDetail: string;
+  readonly updateFallbackBannerLabel: string;
+  readonly updateFallbackTitle: string;
+  readonly updateFallbackVersionAvailable: string;
+  readonly updateFallbackOpenUpdates: string;
+  readonly updateFallbackDismiss: string;
+  readonly updateBackgroundDownloading: string;
+  readonly updateBackgroundFailedTitle: string;
+  readonly updateBackgroundFailedHint: string;
+  readonly updateNpmDownloadProgress: string;
   readonly updateAndRestart: string;
+  readonly updateRestartToUpdate: string;
+  readonly updateConfirmRunningTitle: string;
+  readonly updateConfirmRunningDetail: string;
+  readonly updateConfirmCancel: string;
+  readonly updateConfirmProceed: string;
   readonly updateChecking: string;
+  readonly updatesDescription: string;
+  readonly updateCheckAction: string;
+  readonly updateLatestBadge: string;
   readonly updateDownloading: string;
   readonly updatePreparing: string;
   readonly updateWaitingForExit: string;
@@ -259,12 +535,23 @@ export interface RendererSettingsMessages {
   readonly updateInstallingNpm: string;
   readonly updateRequestTimeout: string;
   readonly updateServiceUnavailable: string;
+  readonly updateReconnecting: string;
+  readonly updateResultUnavailable: string;
   readonly updateRestarting: string;
   readonly updateSucceeded: string;
   readonly updateFailed: string;
+  readonly updateCompletedWithWarning: string;
+  readonly updateBackupCleanupDetail: string;
+  readonly updateRollbackSucceeded: string;
+  readonly updateRollbackFailed: string;
+  readonly updateRollbackUsable: string;
+  readonly updateRecoverySucceeded: string;
+  readonly updateRecoveryFailed: string;
+  readonly updateRestartRecovered: string;
+  readonly updateWaitingForRegistry: string;
   readonly updateRetry: string;
+  readonly updateRetryAutomatic: string;
   readonly updateManualNpmDescription: string;
-  readonly updateWindowsNpmDescription: string;
   readonly updateWindowsInstallerDescription: string;
   readonly updateManualTitle: string;
   readonly updateManualFallbackDescription: string;
@@ -273,37 +560,89 @@ export interface RendererSettingsMessages {
   readonly updateCopyFailed: string;
   readonly updateDownloadFromReleases: string;
   readonly updateDownloadWindowsInstaller: string;
+  readonly updateViewAnnouncement: string;
+  readonly updateOptionsGroup: string;
+  readonly updateResourcesGroup: string;
+  readonly updateAnnouncementRowTitle: string;
+  readonly updateAnnouncementRowDescription: string;
+  readonly updateReleasesRowTitle: string;
+  readonly updateNotesTitle: string;
+  readonly releaseAnnouncement: {
+    readonly title: string;
+    readonly acknowledge: string;
+    readonly fullNotes: string;
+  };
   readonly updateStarCallout: string;
-  readonly updateStarLink: string;
+  readonly githubStar: string;
+  readonly githubStarred: string;
+  readonly githubStarring: string;
+  readonly githubStarWithGhTooltip: string;
+  readonly githubStarInBrowserTooltip: string;
+  readonly githubStarCardLabel: string;
+  readonly githubStarCardBody: string;
+  readonly githubStarCardThanks: string;
+  readonly githubStarCardClose: string;
+  readonly macosSigningTitle: string;
+  readonly macosSigningDescription: string;
+  readonly macosSigningHelpLabel: string;
+  readonly macosSigningHelpLines: readonly string[];
+  readonly macosSigningStatusEnabled: string;
+  readonly macosSigningStatusNeedsResign: string;
+  readonly macosSigningEnableButton: string;
+  readonly macosSigningResignButton: string;
+  readonly macosSigningSettingUp: string;
+  readonly macosSigningRemoveButton: string;
+  readonly macosSigningRemoving: string;
+  readonly aboutDescription: string;
   readonly aboutTagline: string;
   readonly aboutParagraphs: readonly string[];
   readonly aboutOpenSource: string;
+  readonly aboutSponsorButton: string;
   readonly aboutStarCallout: string;
+  readonly aboutLinksTitle: string;
   readonly aboutRepository: string;
+  readonly aboutRepositoryDescription: string;
+  readonly aboutReleases: string;
+  readonly aboutReleasesDescription: string;
+  readonly aboutIssues: string;
+  readonly aboutIssuesDescription: string;
+  readonly aboutConsoleTitle: string;
   readonly aboutConsole: string;
   readonly aboutConsoleOpen: string;
   readonly aboutConsoleOpening: string;
   readonly aboutConsoleFailed: string;
+  readonly aboutContributors: AboutContributorsMessages;
   readonly pageLabels: Readonly<Record<DefaultRendererSettingsPageId, string>>;
 }
 
 const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
+  codexEngine: codexEngineEnglish,
   credentialImports: credentialImportEnglish,
+  harnessAuth: harnessAuthEnglish,
+  delegation: delegationEnglish,
+  desktopExtensions: desktopExtensionsEnglish,
+  sponsor: sponsorEnglish,
   locale: "en",
   title: "Settings",
   close: "Close settings",
   starOnGitHub: "Star to support",
   sectionsLabel: "Settings sections",
   generalSection: "General",
+  pluginsSection: "Plugin Pages",
   otherSection: "Other",
-  appearanceDescription: "Conversation display and local resource management.",
+  appearanceDescription: "CodexHost window, conversation display, and local resource management.",
   appearanceGroup: "Appearance",
+  desktopShellGroup: "CodexHost window",
+  desktopShellTitle: "Open the CodexHost window",
+  desktopShellDescription:
+    "Use CodexHost in its own window with this computer's background services. If it is already open, it comes forward with its page intact.",
+  desktopShellOpen: "Open",
+  desktopShellOpening: "Opening…",
+  desktopShellFailed: "The CodexHost window could not be opened",
   loadedSessions: {
     title: "Loaded sessions",
-    description:
-      "Local external Harnesses only. Refreshes every 10 seconds without waking sessions or resetting activity. Released sessions disappear from this list.",
     columns: ["Session", "Harness", "State", "Since last activity", "Release constraint"],
-    empty: "No loaded external sessions.",
+    empty: "No loaded sessions.",
     failed: "Could not load session status.",
     unavailable: "Local Host does not support session status or is unavailable.",
     loading: "Loading session status…",
@@ -328,6 +667,9 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     },
   },
   idleReleaseSection: "Resource management",
+  resourcesTitle: "Resources",
+  resourcesDescription:
+    "Configure automatic release for idle background sessions and inspect currently loaded sessions.",
   idleReleaseTitle: "Release idle sessions",
   idleReleaseDescription:
     "Close background instances after the idle timeout; they resume on next use.",
@@ -335,64 +677,32 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   idleReleaseHelp: Object.freeze([
     "After an Agent finishes replying, its background process may continue running and using memory. Keeping more sessions open may increase resource usage.",
     "When enabled, codexhost periodically checks sessions and closes background instances once the idle timeout is reached and no tasks or interactions are pending, reducing resource usage. Chat history is not deleted. Opening the session again or sending a message restarts the process.",
+    "Even when automatic timeout release is turned off, codexhost still enforces a per-Harness idle session limit, reclaims abandoned prewarm drafts, and retries failed releases to prevent excessive background memory growth.",
   ]),
   idleReleaseTimeout: "Idle timeout",
-  idleReleaseTimeoutDescription: "5–1440 minutes.",
+  idleReleaseTimeoutDescription: `${IDLE_RELEASE_TIMEOUT_MINUTES_MIN}–${IDLE_RELEASE_TIMEOUT_MINUTES_MAX} minutes.`,
   idleReleaseMinutes: "min",
-  idleReleaseInvalid: "Enter a whole number from 5 to 1440.",
+  idleReleaseInvalid: `Enter a whole number from ${IDLE_RELEASE_TIMEOUT_MINUTES_MIN} to ${IDLE_RELEASE_TIMEOUT_MINUTES_MAX}.`,
   idleReleasePending: "Syncing…",
   idleReleaseUnavailable: "Not supported by this Host",
   idleReleaseFailed: "Sync failed, try again",
   reasoningSoftWrapTitle: "Wrap thinking text",
   reasoningSoftWrapDescription: "Wrap long lines in thinking blocks. Shell output is unaffected.",
+  showGroupChatsInSidebarTitle: "Show Group Chats in sidebar",
+  showGroupChatsInSidebarDescription:
+    "Display the Group Chats section in the left sidebar (synced with Web).",
   pageUnavailable: "Page unavailable",
   inDevelopment: "In development",
   notAvailable: "Not available",
   runtimeCapabilityNotInstalled: "This runtime capability is not installed yet.",
-  sessionImportHarness: "Harness",
-  sessionImportSelectHost: "Select the Host to import sessions from",
-  sessionImportDescription:
-    "Sessions keep their original project path. If a folder is not in the Codex sidebar, add it as a project first. Original history remains managed by the Harness.",
-  sessionImportAvailabilityNote:
-    "Available Harnesses come from the selected Host. If activity is unknown, close the session in its native client before importing to avoid concurrent writes.",
-  sessionImportRefresh: "Refresh",
-  sessionImportRefreshing: "Loading sessions from the selected Host...",
-  sessionImportUnavailable:
-    "Session import is unavailable for this Harness or the selected Host protocol. Update the Host/plugin or choose another Harness.",
-  sessionImportEmpty: "No sessions are available to import on the selected Host.",
-  sessionImportSearch: "Search",
-  sessionImportSearchPlaceholder: "Search titles, session IDs or project paths",
-  sessionImportNoMatches: "No sessions match your search.",
-  sessionImportPageSize: "Per page",
-  sessionImportPrevious: "Previous",
-  sessionImportNext: "Next",
-  sessionImportPageSummary: "Page {page} of {pages} · {total} sessions",
-  sessionImportLoadFailed:
-    "Sessions could not be loaded from the selected Host. Check directory access or duplicate session IDs, then retry.",
-  sessionImportFailed: "The session could not be imported.",
-  sessionImportUntitled: "Untitled session",
-  sessionImportUpdatedAt: "Updated",
-  sessionImportSessionId: "Session ID",
-  sessionImportRunning: "Running",
-  sessionImportRunningHint:
-    "Close this session in its native client before importing, then refresh.",
-  sessionImportAction: "Import and open",
-  sessionImportImporting: "Importing...",
-  sessionImportImported: "Session imported",
-  sessionImportImportedInCodex: "Session imported. View it in Codex.",
-  sessionImportOpenFailed:
-    "The Codex sidebar has not shown it yet. Make sure the folder below is added as a project, then try opening it again.",
-  sessionImportCopyProjectPath: "Copy project path",
-  sessionImportPathCopied: "Copied",
-  sessionImportPathCopyFailed: "Copy failed",
-  sessionImportRetryOpen: "Try opening again",
-  sessionImportRetrying: "Opening...",
   connectionsDescription:
     "View runtime status by Host. Select an item to inspect details or complete its setup.",
+  accountsDescription: "Sign in, switch Agent accounts in place, and track real-time quotas.",
   accountConnected: "Accounts",
   accountDefaultBadge: "Current",
   accountColumnAccount: "Account",
   accountSearch: "Search accounts or Agents…",
+  accountLoading: "Loading accounts…",
   accountEmpty:
     "No current identities found. Sign in through Codex Desktop or your Harness's native client.",
   accountNoMatches: "No matching accounts.",
@@ -403,6 +713,7 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   accountCreditsRemainingQuota: "Remaining quota",
   accountCreditsUsedQuota: "Used quota",
   accountBalanceRemaining: "remaining balance",
+  accountCreditBalance: "Credit balance",
   accountCreditsLoading: "Loading limits…",
   accountCreditsEmpty: "No limit data available",
   accountCreditsFailed: "Could not load limits",
@@ -416,6 +727,7 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   accountCreditsResetIn: "Quota resets in {time}",
   accountCreditsResetPending: "Awaiting refresh",
   accountCreditsResetPendingHint: "The reset time has passed; refresh to check the actual quota.",
+  accountCreditsPeriodDaily: "Daily limit",
   accountCreditsPeriodWeekly: "Weekly limit",
   accountCreditsPeriodMonthly: "Monthly limit",
   accountCreditsPeriodFiveHour: "5-hour",
@@ -425,6 +737,30 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   accountResetCredits: "Reset cards",
   accountResetCreditsDetails: "Reset card details",
   accountResetCreditsCardExpiry: "Card {index} · expires {time}",
+  accountResetCreditsUse: "Use reset card",
+  accountResetCreditsDialogTitle: "Use reset card",
+  accountResetCreditsDialogWarning:
+    "Uses 1 reset card to reset your current Codex quota. This cannot be undone.",
+  accountResetCreditsDialogAccount: "Account",
+  accountResetCreditsDialogAvailable: "Available",
+  accountResetCreditsDialogCancel: "Cancel",
+  accountResetCreditsDialogConfirm: "Confirm use",
+  accountResetCreditsDialogSubmitting: "Redeeming…",
+  accountResetCreditsDialogClose: "Close",
+  accountResetCreditsOutcomeReset: "Reset card used. Quota has been reset.",
+  accountResetCreditsOutcomeNothingToReset: "Quota does not need a reset. No card was used.",
+  accountResetCreditsOutcomeNoCredit: "No reset cards available.",
+  accountResetCreditsOutcomeAlreadyRedeemed: "This reset was already redeemed.",
+  accountResetCreditsErrorAuthExpired: "Codex sign-in expired. Sign in again and retry.",
+  accountResetCreditsErrorForbidden: "This account is not permitted to use reset cards.",
+  accountResetCreditsErrorRateLimited: "Too many requests. Try again shortly.",
+  accountResetCreditsErrorTimeout: "Request timed out. Refresh quota before retrying.",
+  accountResetCreditsErrorConcurrent: "A reset request is already in progress.",
+  accountResetCreditsErrorCredentialsUnavailable:
+    "Update Codex CLI or use ChatGPT file sign-in to redeem reset cards.",
+  accountResetCreditsErrorAccountMismatch: "Codex account changed. Refresh and retry.",
+  accountResetCreditsErrorUnsupported: "This Host version does not support redeeming reset cards.",
+  accountResetCreditsErrorFailed: "Failed to use reset card. Try again later.",
   connectionAdapter: "Renderer adapter",
   connectionHosts: "Hosts",
   connectionLocalHost: "Local",
@@ -434,6 +770,7 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionRefresh: "Run connection diagnostics",
   connectionRefreshing: "Running diagnostics...",
   connectionViewError: "View error",
+  connectionViewDetails: "View details",
   connectionCopyDetails: "Copy diagnostics",
   connectionCopied: "Copied",
   connectionCopyFailed: "Copy failed",
@@ -454,6 +791,11 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatusInstalling: "Installing",
   connectionStatusUpdating: "Updating",
   connectionStatusUnsupported: "Unsupported",
+  connectionStatusDisabled: "Disabled",
+  connectionEnablementLabel: "Enable {name}",
+  connectionEnablementRestart: "Restart the Host to release the loaded Harness.",
+  connectionEnablementError: "Could not save Harness enablement.",
+  connectionEnablementReadOnly: "Harness enablement is read-only on this Host.",
   connectionComponent: "Component",
   connectionStatus: "Status",
   connectionHostsScrollLeft: "Show previous Hosts",
@@ -474,13 +816,23 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     "No saved override. Uses environment configuration, then automatic discovery.",
   launchPathSaving: "Saving…",
   launchPathLoading: "Loading launch settings…",
-  launchPathLoadError: "Could not load launch settings. Reopen this detail panel to retry.",
+  launchPathLoadError:
+    "Could not load launch settings. Save an installation directory or reset to automatic discovery to replace them.",
   launchPathSaveError:
     "Could not save. Enter an existing absolute installation folder on this Host and check configuration permissions.",
+  launchPathMismatch:
+    "This path belongs to {target}. Review it there before saving. The original path will stay here.",
+  launchPathOpen: "Go to {target}",
+  launchPathDraft: "Path from {source}. Review it before saving.",
+  launchPathOccupied: "This engine already has a path. Its settings are unchanged.",
+  launchPathCheckFailed:
+    "Could not verify both paths. Nothing was saved. Reopen the engine to check again.",
+  launchPathCleanup:
+    "Saved. Restart codexhost and verify the connection. Then clear the old path in {source} manually and restart again.",
   connectionOfficialWebsite: "Visit official website",
   connectionOpenHarnessWeb: "Open DeepSeek Harness Web",
   connectionDeepSeekTestedVersions:
-    "Supported DSH versions: 0.1.7-rc.1, 0.1.7-rc.2, 0.2.0-rc.1, 0.2.0-rc.2, 0.2.1-rc.1 and 0.2.1-rc.2. Versions newer than 0.2.1-rc.2 can be tried, but compatibility may be limited; versions older than 0.1.7-rc.1 must be upgraded first.",
+    "Supported DSH versions: 0.1.7-rc.1, 0.1.7-rc.2, 0.2.0-rc.1, 0.2.0-rc.2, 0.2.1-rc.1, 0.2.1-rc.2, 0.2.1-rc.3, 0.2.1-rc.4, 0.2.1-rc.5, 0.2.2-rc.1, 0.2.2-rc.2, 0.2.2-rc.3, 0.2.2-rc.4, 0.2.2-rc.5, 0.3.0-rc.1, 0.3.0-rc.2 and 0.3.0-rc.3. Versions newer than 0.3.0-rc.3 can be tried, but compatibility may be limited; versions older than 0.1.7-rc.1 must be upgraded first.",
   connectionInstall: "Install",
   connectionInstallDescription: "This Harness was not detected.",
   connectionInstallRunning:
@@ -498,9 +850,18 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   harnessUpdateAllProgress: "Updating",
   harnessUpdateAllDescription: "Update all eligible Harnesses on the selected Host.",
   harnessUpdateAllResult: "Updated {succeeded}; failed {failed}.",
+  harnessUpdateAllSkipped: "Skipped {skipped}.",
+  harnessUpdateUnverifiedTitle: "Update to an unverified version?",
+  harnessUpdateUnverifiedDetail:
+    "{name} {target} has not been verified with this adapter. The latest verified version is {verified}.",
+  harnessUpdateTargetChangedTitle: "Confirm the new update target",
+  harnessUpdateTargetChangedDetail: "The update target changed to {name} {target}.",
+  harnessUpdateSkip: "Skip this update",
+  harnessUpdateAnyway: "Update anyway",
   harnessVersionUpdating: "Updating…",
   harnessVersionUpToDate: "Up to date",
-  harnessVersionUpdated: "Update verified. New sessions will use the new version.",
+  harnessVersionUpdated:
+    "Update verified. New sessions that reuse a running Harness process may still use the old version until that process restarts.",
   harnessVersionFailed:
     "Could not complete the operation. Check the network connection or native installation.",
   harnessVersionUnsupported: "This Host or plugin does not support CLI version management.",
@@ -526,6 +887,10 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionGroupSaving: "Saving shared Harness order…",
   connectionGroupSyncFailed:
     "Could not sync Harness order. The last confirmed order is shown; check codexhost and retry your change.",
+  connectionGroupUnavailable:
+    "Harness order is read-only because this connection does not support it. The last confirmed order is kept.",
+  connectionLocalHarnessUnsupported:
+    "This local connection does not support codexhost Harnesses. You can still use Codex. On Windows, if Agent environment is set to WSL, switch it to Windows in Codex Settings → General, then restart Desktop through codexhost. To use Harnesses installed in WSL, connect to WSL through Remote SSH instead.",
   pickerMoreAgentsLabel: "More agents",
   pickerManageLink: "Manage",
   pickerHideUnusedAgentsCta: "Hide unused agents",
@@ -539,14 +904,34 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstallationNpm: "npm",
   updateInstallationWindowsInstaller: "Windows installer",
   updateInstallationMacOsDmg: "macOS DMG",
+  updateInstallationLinuxArchive: "Linux archive (.tar.gz)",
   updateInstallationUnknown: "Unknown",
   updateLatestVersion: "Latest version",
   updateUpToDate: "You are up to date.",
   updateAvailable: "A new version is available.",
-  updateWindowsManualRequired:
-    "Automatic updates are unavailable on Windows. Update manually below.",
+  updateReadyTooltip: "Restart to update to v{version}",
+  updateReadyDetail: "v{version} is downloaded and verified. Restart to apply.",
+  updateFallbackBannerLabel: "CodexHost update available",
+  updateFallbackTitle: "CodexHost update available",
+  updateFallbackVersionAvailable: "CodexHost v{version} is available",
+  updateFallbackOpenUpdates: "Update",
+  updateFallbackDismiss: "Dismiss update notice",
+  updateBackgroundDownloading: "Downloading v{version} in the background...",
+  updateBackgroundFailedTitle: "New version v{version} found, but background download failed.",
+  updateBackgroundFailedHint:
+    "You can retry automatic update, or install manually using the command or GitHub Release link below.",
+  updateNpmDownloadProgress: "Downloading npm packages ({completed}/{total} · {percent}%)",
   updateAndRestart: "Update",
+  updateRestartToUpdate: "Restart to update",
+  updateConfirmRunningTitle: "Restart with running sessions?",
+  updateConfirmRunningDetail:
+    "{count} session(s) are currently running. Restarting to update will interrupt them. Chat history is preserved, and interrupted tasks will not resume automatically.",
+  updateConfirmCancel: "Cancel",
+  updateConfirmProceed: "Restart and update",
   updateChecking: "Checking for updates...",
+  updatesDescription: "Check for new releases, review changelogs, and manage installation.",
+  updateCheckAction: "Check for updates",
+  updateLatestBadge: "Latest v{version}",
   updateDownloading: "Downloading update...",
   updatePreparing: "Preparing update...",
   updateWaitingForExit: "Waiting for the application to close...",
@@ -556,15 +941,30 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     "The update service did not respond. Download the latest version from GitHub Releases below.",
   updateServiceUnavailable:
     "Automatic updates are unavailable right now. Download the latest version from GitHub Releases below.",
+  updateReconnecting: "Waiting for the update service to reconnect...",
+  updateResultUnavailable:
+    "The update result could not be confirmed. Reopen Updates later to check its status.",
   updateRestarting: "Restarting to finish the update...",
   updateSucceeded: "Update installed successfully.",
   updateFailed: "Update failed.",
+  updateCompletedWithWarning: "Updated to {version}, but a problem occurred during the update.",
+  updateBackupCleanupDetail:
+    "The previous version’s backup could not be removed and still uses disk space. You can delete the hidden .codexhost-backup-*.app folder next to codexhost.app.",
+  updateRollbackSucceeded: "The previous version was restored.",
+  updateRollbackFailed:
+    "The previous version could not be restored. Reinstall using the instructions below.",
+  updateRollbackUsable: "The previous version was restored and is available to use.",
+  updateRecoverySucceeded: "Services are available again.",
+  updateRecoveryFailed: "The updater could not restart services automatically.",
+  updateRestartRecovered:
+    "The first restart after the update did not succeed. Services were restored after an automatic retry and are available to use.",
+  updateWaitingForRegistry:
+    "This version is released, but your npm registry does not have it yet. Try again later.",
   updateRetry: "Retry",
+  updateRetryAutomatic: "Retry automatic update",
   updateManualNpmDescription: "To update manually, quit codexhost and run this command:",
-  updateWindowsNpmDescription:
-    "Automatic updates are unavailable on Windows. Quit codexhost and run this command in a terminal:",
   updateWindowsInstallerDescription:
-    "Automatic updates are unavailable on Windows. Download and run the installer for this system.",
+    "To update manually, download and run the installer for this system.",
   updateManualTitle: "Manual update",
   updateManualFallbackDescription:
     "The automatic update did not complete. Run this command in a terminal instead, then quit Codex and relaunch it with codexhost.",
@@ -573,52 +973,165 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateCopyFailed: "Copy failed",
   updateDownloadFromReleases: "Download from GitHub Releases",
   updateDownloadWindowsInstaller: "Download Windows installer",
-  updateStarCallout:
-    "If CodexHost has helped you, please Star it on GitHub. It means a lot to us 👉",
-  updateStarLink: "GitHub",
-  aboutTagline: "Run Pi and other Harnesses in Codex Desktop",
-  aboutParagraphs: Object.freeze([
-    "We believe Codex Desktop offers the best desktop development experience available today.",
-    "But Codex is not the only excellent Agent Harness. Some developers prefer Claude Code or Pi Agent.",
-    "codexhost lets you choose the Agent that actually executes tasks inside Codex Desktop, while preserving the native Codex experience and enabling them to collaborate.",
+  updateViewAnnouncement: "View release announcement",
+  updateOptionsGroup: "Update options",
+  updateResourcesGroup: "Releases & manual install",
+  updateAnnouncementRowTitle: "Release announcement",
+  updateAnnouncementRowDescription: "Highlights and key changes in this release.",
+  updateReleasesRowTitle: "GitHub Releases",
+  updateNotesTitle: "Release notes",
+  releaseAnnouncement: Object.freeze({
+    title: "Release announcement",
+    acknowledge: "Got it",
+    fullNotes: "View full release notes",
+  }),
+  updateStarCallout: "If CodexHost has helped you, give it a star on GitHub.",
+  githubStar: "Star",
+  githubStarred: "Starred",
+  githubStarring: "Starring…",
+  githubStarWithGhTooltip:
+    "Stars BytePioneer-AI/codex-host via your local GitHub CLI, without opening a browser",
+  githubStarInBrowserTooltip: "Opens BytePioneer-AI/codex-host on GitHub in your browser",
+  githubStarCardLabel: "Support CodexHost on GitHub",
+  githubStarCardBody: "Enjoying CodexHost? A GitHub star helps more developers find it.",
+  githubStarCardThanks: "Thanks for starring CodexHost!",
+  githubStarCardClose: "Dismiss",
+  macosSigningTitle: "Keep macOS permissions after updates",
+  macosSigningDescription: "Keep notification and microphone permissions across updates.",
+  macosSigningHelpLabel: "How local signing keeps macOS permissions",
+  macosSigningHelpLines: Object.freeze([
+    "Verified once on this Mac with a local signing certificate.",
+    "Future DMG updates reuse the same local identity so macOS does not reset app permissions.",
   ]),
-  aboutOpenSource: "codexhost is an open-source project. The source code is available at:",
-  aboutStarCallout: "⭐ If this project helps you, please give us a Star! ⭐",
-  aboutRepository: "Open-source repository",
+  macosSigningStatusEnabled: "On",
+  macosSigningStatusNeedsResign: "Needs re-sign",
+  macosSigningEnableButton: "Enable",
+  macosSigningResignButton: "Re-sign",
+  macosSigningSettingUp: "Verifying...",
+  macosSigningRemoveButton: "Turn off",
+  macosSigningRemoving: "Turning off...",
+  aboutDescription: "Product overview, open-source links, and local support tools.",
+  aboutTagline: "Multi-Agent workbench synced across desktop, web, and mobile",
+  aboutParagraphs: Object.freeze([
+    "CodexHost brings Codex, Claude Code, Antigravity, Grok, Pi, and other coding Agents together in one workspace with parallel delegation, group chats, and real-time multi-device sync.",
+    "Use it out of the box as a lightweight standalone desktop, web, and mobile app, or run it alongside official Codex Desktop.",
+  ]),
+  aboutOpenSource: "CodexHost is an open-source project. The source code is available at:",
+  aboutSponsorButton: "Sponsor",
+  aboutStarCallout: "If CodexHost helps your workflow, a GitHub Star is always appreciated.",
+  aboutLinksTitle: "Links & tools",
+  aboutRepository: "GitHub repository",
+  aboutRepositoryDescription: "Browse source code, documentation, and community discussions.",
+  aboutReleases: "Release notes",
+  aboutReleasesDescription: "Review version history and recent improvements.",
+  aboutIssues: "Report an issue",
+  aboutIssuesDescription: "Report bugs or suggest features on GitHub Issues.",
+  aboutConsoleTitle: "Local console",
   aboutConsole:
-    "The codexhost console runs outside Codex Desktop. It shows startup diagnostics and logs, and can update codexhost even when Codex cannot start.",
+    "Runs independently to show startup diagnostics and logs, and can update CodexHost even if the main app cannot start.",
   aboutConsoleOpen: "Open console",
   aboutConsoleOpening: "Opening…",
   aboutConsoleFailed: "The console could not be opened",
+  aboutContributors: Object.freeze({
+    title: "Shaped by the community",
+    contributorsUnit: "contributors",
+    prsUnit: "PRs",
+    commitsUnit: "commits",
+    releasesUnit: "releases",
+    searchPlaceholder: "Search @GitHub…",
+    searchAriaLabel: "Search GitHub contributors",
+    searchClearAriaLabel: "Clear search",
+    zeroGLabel: "Zero-G",
+    shakeLabel: "Shake",
+    replayLabel: "Replay",
+    playPauseAriaLabel: "Play or pause release timeline",
+    timelineAriaLabel: "Release timeline",
+    desktopHint: "Drag to fling · Hold blank space for vortex · Hover for peers",
+    touchHint: "Tap badge for details · Drag badge to fling",
+    mergedPrLabel: "merged PRs",
+    commitsLabel: "commits",
+    firstJoinedLabel: "First joined",
+    cohortPeers: (count: number) => `${count} cohort peers`,
+    cohortSolo: "Milestone contributor",
+    desktopCardHint: "Click to open GitHub · Drag to fling",
+    githubProfileButton: "GitHub profile",
+    closeCardAriaLabel: "Close contributor card",
+    watermarkSubtitle: (contributors: number, prs: number) =>
+      `${contributors.toLocaleString()} CONTRIBUTORS · ${prs.toLocaleString()} MERGED PRS`,
+    tierLabels: Object.freeze({
+      core: "Core contributor",
+      active: "Frequent contributor",
+      regular: "Regular contributor",
+      community: "Community contributor",
+    }),
+    legendShown: "Shown",
+    legendUnshown: "Upcoming",
+    legendReleaseNode: "Release",
+    tooltipReleases: (count: number) => `${count} ${count === 1 ? "release" : "releases"}`,
+    tooltipActivity: (count: number) => `+${count.toLocaleString()} activity`,
+    tooltipNewContributors: (count: number) => `+${count} new`,
+    tooltipInitPhase: "Early commits before v0.1.0",
+    milestones: Object.freeze({
+      init: { label: "Origin", summary: "First commit" },
+      public: { label: "Public", summary: "Pi & Claude Code in Codex Desktop" },
+      collab: { label: "Multi-Agent", summary: "SSH nodes & cross-Agent delegation" },
+      crossPlatform: {
+        label: "Cross-platform",
+        summary: "Standalone Web, native desktop, Android & plugins",
+      },
+      groupChat: { label: "Agent Groups", summary: "Multi-Harness group chats & Roles" },
+      now: { label: "Now", summary: "22+ Harnesses & full workbench" },
+    }),
+    rosterTitle: "Contributors roster",
+    rosterSummary: (contributors: number, prs: number, firstTag: string, latestTag: string) =>
+      `${contributors.toLocaleString()} contributors · ${prs.toLocaleString()} merged PRs · ${firstTag} — ${latestTag}`,
+    rosterExpand: (total: number) => `Show all ${total.toLocaleString()} contributors`,
+    rosterCollapse: "Show fewer",
+  }),
   pageLabels: Object.freeze({
-    connections: "Connections",
-    "remote-connections": "Remote connections",
+    connections: "Agents",
+    "mobile-web": "Phone & browser",
+    "remote-connections": "Other computers (SSH)",
     appearance: "General",
+    "desktop-extensions": "Plugins",
     accounts: "Accounts",
+    delegation: "Multi-Agent",
     "session-import": "Session Import",
     "usage-statistics": "Usage statistics",
     updates: "Updates",
     about: "About",
+    sponsor: "Sponsor",
   }),
 });
 
 const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
+  codexEngine: codexEngineChinese,
   credentialImports: credentialImportChinese,
+  harnessAuth: harnessAuthChinese,
+  delegation: delegationChinese,
+  desktopExtensions: desktopExtensionsChinese,
+  sponsor: sponsorChinese,
   locale: "zh-CN",
   title: "设置",
   close: "关闭设置",
   starOnGitHub: "Star 支持",
   sectionsLabel: "设置分类",
   generalSection: "通用",
+  pluginsSection: "插件页面",
   otherSection: "其他",
-  appearanceDescription: "会话显示与本地资源管理。",
+  appearanceDescription: "CodexHost 窗口、会话显示与本地资源管理。",
   appearanceGroup: "外观",
+  desktopShellGroup: "CodexHost 窗口",
+  desktopShellTitle: "打开 CodexHost 窗口",
+  desktopShellDescription:
+    "在独立窗口中使用 CodexHost，与这里共用本机后台；窗口已打开时直接切换过去，页面保持不变。",
+  desktopShellOpen: "打开",
+  desktopShellOpening: "正在打开…",
+  desktopShellFailed: "CodexHost 窗口打开失败",
   loadedSessions: {
     title: "已加载会话",
-    description:
-      "仅显示本地外部 Harness。每 10 秒刷新，不唤醒会话、不重置活动时间。释放后的会话从列表移除。",
     columns: ["会话", "Harness", "状态", "距最后活动", "暂不能释放的原因"],
-    empty: "暂无已加载的外部会话。",
+    empty: "暂无已加载会话。",
     failed: "无法加载会话状态。",
     unavailable: "本地 Host 不支持会话状态查询或当前不可用。",
     loading: "正在加载会话状态…",
@@ -643,66 +1156,38 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
     },
   },
   idleReleaseSection: "资源管理",
+  resourcesTitle: "资源管理",
+  resourcesDescription: "控制空闲后台会话的自动释放策略，并实时查看当前已加载的后台会话。",
   idleReleaseTitle: "自动释放空闲会话",
   idleReleaseDescription: "空闲超时后关闭后台实例，再次使用时自动恢复。",
   idleReleaseHelpLabel: "自动释放空闲会话说明",
   idleReleaseHelp: Object.freeze([
     "Agent 回复结束后，后台进程可能仍在运行并占用内存。打开的会话越多，资源占用可能越大。",
     "开启后，codexhost 会定期检查，在会话空闲达到设定时间、且没有任务或待处理交互时，自动关闭后台实例，减少资源占用。聊天记录不会删除，再次打开或发送消息时会重新启动该进程。",
+    "关闭自动释放后，仍会保留单个 Harness 的空闲会话数量上限、废弃预热草稿回收以及关闭失败重试，避免后台进程过多占用内存。",
   ]),
   idleReleaseTimeout: "空闲超时",
-  idleReleaseTimeoutDescription: "5～1440 分钟。",
+  idleReleaseTimeoutDescription: `${IDLE_RELEASE_TIMEOUT_MINUTES_MIN}～${IDLE_RELEASE_TIMEOUT_MINUTES_MAX} 分钟。`,
   idleReleaseMinutes: "分钟",
-  idleReleaseInvalid: "请输入 5～1440 之间的整数。",
+  idleReleaseInvalid: `请输入 ${IDLE_RELEASE_TIMEOUT_MINUTES_MIN}～${IDLE_RELEASE_TIMEOUT_MINUTES_MAX} 之间的整数。`,
   idleReleasePending: "同步中…",
   idleReleaseUnavailable: "当前 Host 不支持",
   idleReleaseFailed: "同步失败，请重试",
   reasoningSoftWrapTitle: "换行显示思考文本",
   reasoningSoftWrapDescription: "思考块中的长行自动换行，不影响 Shell 输出。",
+  showGroupChatsInSidebarTitle: "在侧边栏显示群聊",
+  showGroupChatsInSidebarDescription: "在左侧会话列表中显示「群聊」分组（与 Web 端同步）。",
   pageUnavailable: "页面不可用",
   inDevelopment: "开发中",
   notAvailable: "暂不可用",
   runtimeCapabilityNotInstalled: "运行时尚未安装该项能力，因此暂不可用。",
-  sessionImportHarness: "Harness",
-  sessionImportSelectHost: "请选择要导入会话的 Host",
-  sessionImportDescription:
-    "会话将保留原始项目路径；若该文件夹尚未出现在 Codex 侧栏，请先将其添加为项目。原始历史仍由 Harness 管理。",
-  sessionImportAvailabilityNote:
-    "可选 Harness 来自当前 Host。运行状态未知时，请先在原生客户端关闭该会话再导入，避免同时写入。",
-  sessionImportRefresh: "刷新",
-  sessionImportRefreshing: "正在读取当前 Host 上的会话……",
-  sessionImportUnavailable:
-    "该 Harness 或当前 Host 协议暂不支持会话导入，请更新 Host/插件或选择其他 Harness。",
-  sessionImportEmpty: "当前 Host 上没有可导入的会话。",
-  sessionImportSearch: "搜索",
-  sessionImportSearchPlaceholder: "搜索标题、会话 ID 或项目路径",
-  sessionImportNoMatches: "没有匹配的会话。",
-  sessionImportPageSize: "每页",
-  sessionImportPrevious: "上一页",
-  sessionImportNext: "下一页",
-  sessionImportPageSummary: "第 {page} / {pages} 页 · 共 {total} 条",
-  sessionImportLoadFailed: "无法读取当前 Host 上的会话，请检查目录访问权限或重复的会话 ID 后重试。",
-  sessionImportFailed: "无法导入该会话。",
-  sessionImportUntitled: "未命名会话",
-  sessionImportUpdatedAt: "更新时间",
-  sessionImportSessionId: "会话 ID",
-  sessionImportRunning: "运行中",
-  sessionImportRunningHint: "请先在原生客户端关闭该会话，再刷新并导入。",
-  sessionImportAction: "导入并打开",
-  sessionImportImporting: "正在导入……",
-  sessionImportImported: "会话已导入",
-  sessionImportImportedInCodex: "导入成功，请在 Codex 中查看。",
-  sessionImportOpenFailed: "Codex 侧栏尚未显示该会话。请确认以下文件夹已添加为项目，然后重试打开。",
-  sessionImportCopyProjectPath: "复制项目路径",
-  sessionImportPathCopied: "已复制",
-  sessionImportPathCopyFailed: "复制失败",
-  sessionImportRetryOpen: "重试打开",
-  sessionImportRetrying: "正在打开……",
   connectionsDescription: "按 Host 查看运行时状态。选择一项，在右侧检查详情或完成配置。",
+  accountsDescription: "管理已登录的 Agent 账号、查看实时额度并随时切换。",
   accountConnected: "账号",
   accountDefaultBadge: "当前",
   accountColumnAccount: "账号",
   accountSearch: "搜索账号或 Agent…",
+  accountLoading: "正在加载账号信息…",
   accountEmpty: "尚未识别到当前身份，请在 Codex Desktop 或对应 Harness 的原生客户端登录。",
   accountNoMatches: "没有匹配的账号。",
   accountNativeManagementHint:
@@ -712,6 +1197,7 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   accountCreditsRemainingQuota: "剩余额度",
   accountCreditsUsedQuota: "已用额度",
   accountBalanceRemaining: "剩余余额",
+  accountCreditBalance: "剩余额度",
   accountCreditsLoading: "正在读取额度…",
   accountCreditsEmpty: "暂无额度数据",
   accountCreditsFailed: "额度读取失败",
@@ -725,6 +1211,7 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   accountCreditsResetIn: "距重置还有 {time}",
   accountCreditsResetPending: "待刷新",
   accountCreditsResetPendingHint: "重置时间已到，请刷新以确认实际额度。",
+  accountCreditsPeriodDaily: "日额度",
   accountCreditsPeriodWeekly: "周额度",
   accountCreditsPeriodMonthly: "月额度",
   accountCreditsPeriodFiveHour: "5 小时",
@@ -734,6 +1221,29 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   accountResetCredits: "重置卡",
   accountResetCreditsDetails: "重置卡详情",
   accountResetCreditsCardExpiry: "第 {index} 张 · {time}到期",
+  accountResetCreditsUse: "使用重置卡",
+  accountResetCreditsDialogTitle: "使用重置卡",
+  accountResetCreditsDialogWarning: "将消耗 1 张重置卡重置当前 Codex 额度，操作不可撤销。",
+  accountResetCreditsDialogAccount: "账号",
+  accountResetCreditsDialogAvailable: "可用张数",
+  accountResetCreditsDialogCancel: "取消",
+  accountResetCreditsDialogConfirm: "确认使用",
+  accountResetCreditsDialogSubmitting: "使用中…",
+  accountResetCreditsDialogClose: "关闭",
+  accountResetCreditsOutcomeReset: "已使用 1 张重置卡，额度已重置。",
+  accountResetCreditsOutcomeNothingToReset: "当前额度无需重置，未消耗重置卡。",
+  accountResetCreditsOutcomeNoCredit: "当前没有可用的重置卡。",
+  accountResetCreditsOutcomeAlreadyRedeemed: "该次重置已处理，未重复扣卡。",
+  accountResetCreditsErrorAuthExpired: "Codex 登录已过期，请重新登录 Codex 后重试。",
+  accountResetCreditsErrorForbidden: "当前账号无权限使用重置卡。",
+  accountResetCreditsErrorRateLimited: "请求过于频繁，请稍后再试。",
+  accountResetCreditsErrorTimeout: "请求超时，请刷新额度确认后再试。",
+  accountResetCreditsErrorConcurrent: "重置操作正在处理中，请稍候。",
+  accountResetCreditsErrorCredentialsUnavailable:
+    "请升级 Codex CLI 或使用 ChatGPT 文件登录以支持使用重置卡。",
+  accountResetCreditsErrorAccountMismatch: "当前 Codex 账号已变更，请刷新后重试。",
+  accountResetCreditsErrorUnsupported: "当前 Host 版本不支持使用重置卡。",
+  accountResetCreditsErrorFailed: "使用重置卡失败，请稍后重试。",
   connectionAdapter: "Renderer 适配器",
   connectionHosts: "Host 列表",
   connectionLocalHost: "本地",
@@ -743,6 +1253,7 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionRefresh: "重新诊断连接",
   connectionRefreshing: "正在诊断...",
   connectionViewError: "查看错误",
+  connectionViewDetails: "查看详情",
   connectionCopyDetails: "复制诊断信息",
   connectionCopied: "已复制",
   connectionCopyFailed: "复制失败",
@@ -762,6 +1273,11 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatusInstalling: "安装中",
   connectionStatusUpdating: "更新中",
   connectionStatusUnsupported: "不支持",
+  connectionStatusDisabled: "已禁用",
+  connectionEnablementLabel: "启用 {name}",
+  connectionEnablementRestart: "重启主机后释放已加载的 Harness。",
+  connectionEnablementError: "无法保存 Harness 启用设置。",
+  connectionEnablementReadOnly: "此主机的 Harness 启用设置为只读。",
   connectionComponent: "组件",
   connectionStatus: "状态",
   connectionHostsScrollLeft: "查看前面的 Host",
@@ -780,12 +1296,19 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   launchPathAutomatic: "未设置自定义路径，使用环境变量配置或自动发现。",
   launchPathSaving: "正在保存…",
   launchPathLoading: "正在读取启动设置…",
-  launchPathLoadError: "无法读取启动设置，请重新打开此详情面板重试。",
+  launchPathLoadError: "无法读取启动设置。保存安装目录或恢复自动发现即可替换。",
   launchPathSaveError: "保存失败。请填写此 Host 上实际存在的安装目录绝对路径，并确认配置目录可写。",
+  launchPathMismatch: "此路径属于 {target}。前往核对后再保存，这里的路径会保留。",
+  launchPathOpen: "前往 {target}",
+  launchPathDraft: "已从 {source} 预填路径，请核对后保存。",
+  launchPathOccupied: "此引擎已有自定义路径，已保留原设置。",
+  launchPathCheckFailed: "无法确认两边的路径，未保存。请重新打开引擎检查。",
+  launchPathCleanup:
+    "已保存。重启 codexhost 并确认连接正常后，再手动清除 {source} 的旧路径并再次重启。",
   connectionOfficialWebsite: "访问官网",
   connectionOpenHarnessWeb: "打开 DeepSeek Harness Web",
   connectionDeepSeekTestedVersions:
-    "支持 DSH 版本：0.1.7-rc.1、0.1.7-rc.2、0.2.0-rc.1、0.2.0-rc.2、0.2.1-rc.1 和 0.2.1-rc.2。高于 0.2.1-rc.2 的版本可以尝试连接，但适配度可能有限；低于 0.1.7-rc.1 的版本需要先升级。",
+    "支持 DSH 版本：0.1.7-rc.1、0.1.7-rc.2、0.2.0-rc.1、0.2.0-rc.2、0.2.1-rc.1、0.2.1-rc.2、0.2.1-rc.3、0.2.1-rc.4、0.2.1-rc.5、0.2.2-rc.1、0.2.2-rc.2、0.2.2-rc.3、0.2.2-rc.4、0.2.2-rc.5、0.3.0-rc.1、0.3.0-rc.2 和 0.3.0-rc.3。高于 0.3.0-rc.3 的版本可以尝试连接，但适配度可能有限；低于 0.1.7-rc.1 的版本需要先升级。",
   connectionInstall: "安装",
   connectionInstallDescription: "尚未检测到该 Harness。",
   connectionInstallRunning: "正在所选 Host 上安装，离开页面不会中断。安装后可能仍需登录或配置。",
@@ -802,9 +1325,18 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   harnessUpdateAllProgress: "更新中",
   harnessUpdateAllDescription: "更新当前 Host 上支持自动更新且有新版本的 Harness。",
   harnessUpdateAllResult: "已更新 {succeeded} 项，{failed} 项失败。",
+  harnessUpdateAllSkipped: "已跳过 {skipped} 项。",
+  harnessUpdateUnverifiedTitle: "更新到未经验证的版本？",
+  harnessUpdateUnverifiedDetail:
+    "当前适配器尚未验证 {name} {target}，最新已验证版本为 {verified}。",
+  harnessUpdateTargetChangedTitle: "确认新的更新目标",
+  harnessUpdateTargetChangedDetail: "更新目标已变更为 {name} {target}。",
+  harnessUpdateSkip: "跳过此项",
+  harnessUpdateAnyway: "继续更新",
   harnessVersionUpdating: "正在更新…",
   harnessVersionUpToDate: "已是最新",
-  harnessVersionUpdated: "已确认更新成功，新会话将使用新版本。",
+  harnessVersionUpdated:
+    "已确认更新成功。若新会话复用运行中的 Harness 进程，可能要等该进程重启后才能使用新版本。",
   harnessVersionFailed: "操作未完成，请检查网络连接或原生安装。",
   harnessVersionUnsupported: "当前 Host 或插件不支持 CLI 版本管理。",
   harnessVersionManual: "请使用原安装方式更新此 Harness。",
@@ -827,6 +1359,9 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionGroupSaving: "正在保存共享 Harness 排序…",
   connectionGroupSyncFailed:
     "Harness 排序同步失败，当前显示上次确认的顺序。请确认 codexhost 正常运行后重试修改。",
+  connectionGroupUnavailable: "此连接不支持修改 Harness 排序，已保留上次确认的顺序。",
+  connectionLocalHarnessUnsupported:
+    "此本地连接不支持 codexhost Harness，仍可使用原生 Codex。在 Windows 上，如果 Agent environment 设为 WSL，请在 Codex「设置 → 常规」中切换到 Windows，再通过 codexhost 重启 Desktop。若要使用安装在 WSL 内的 Harness，请改用 Remote SSH 连接 WSL。",
   pickerMoreAgentsLabel: "更多 Agent",
   pickerManageLink: "管理",
   pickerHideUnusedAgentsCta: "收起不常用的 Agent",
@@ -840,13 +1375,34 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstallationNpm: "npm",
   updateInstallationWindowsInstaller: "Windows 安装程序",
   updateInstallationMacOsDmg: "macOS DMG",
+  updateInstallationLinuxArchive: "Linux 压缩包（.tar.gz）",
   updateInstallationUnknown: "未知",
   updateLatestVersion: "最新版本",
   updateUpToDate: "当前已是最新版本。",
   updateAvailable: "有新版本可用。",
-  updateWindowsManualRequired: "Windows 暂不支持自动更新，请在下方手动更新。",
+  updateReadyTooltip: "重启以更新到 v{version}",
+  updateReadyDetail: "v{version} 已在后台下载并校验完成，点击重启即可应用更新。",
+  updateFallbackBannerLabel: "CodexHost 更新提示",
+  updateFallbackTitle: "CodexHost 有新版本",
+  updateFallbackVersionAvailable: "有新版本 v{version}",
+  updateFallbackOpenUpdates: "查看更新",
+  updateFallbackDismiss: "关闭更新提示",
+  updateBackgroundDownloading: "正在后台下载 v{version}...",
+  updateBackgroundFailedTitle: "已发现新版本 v{version}，后台自动下载失败",
+  updateBackgroundFailedHint:
+    "你可以点击重试，或直接使用下方的手动更新命令与 GitHub Release 下载链接安装。",
+  updateNpmDownloadProgress: "正在下载 npm 安装包（{completed}/{total} · {percent}%）",
   updateAndRestart: "更新",
+  updateRestartToUpdate: "重启以更新",
+  updateConfirmRunningTitle: "确认中断运行中的会话并重启？",
+  updateConfirmRunningDetail:
+    "当前有 {count} 个会话正在运行。重启以应用更新将中断这些任务；聊天记录会保留，中断的任务不会自动续跑。",
+  updateConfirmCancel: "取消",
+  updateConfirmProceed: "确认重启并更新",
   updateChecking: "正在检查更新...",
+  updatesDescription: "检查版本更新、查看更新日志并管理安装方式。",
+  updateCheckAction: "检查更新",
+  updateLatestBadge: "最新 v{version}",
   updateDownloading: "正在下载更新...",
   updatePreparing: "正在准备更新...",
   updateWaitingForExit: "正在等待应用退出...",
@@ -854,16 +1410,26 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstallingNpm: "正在通过 npm 安装...",
   updateRequestTimeout: "更新服务未响应，请通过下方 GitHub Releases 手动下载最新版本。",
   updateServiceUnavailable: "暂时无法自动更新，请通过下方 GitHub Releases 手动下载最新版本。",
+  updateReconnecting: "正在等待更新服务重新连接...",
+  updateResultUnavailable: "暂时无法确认更新结果，请稍后重新打开更新页面查看。",
   updateRestarting: "正在重启以完成更新...",
   updateSucceeded: "更新安装成功。",
   updateFailed: "更新失败。",
+  updateCompletedWithWarning: "已更新至 {version}，但更新过程中出现问题。",
+  updateBackupCleanupDetail:
+    "旧版本备份未能自动删除，仍占用磁盘空间。可手动删除 codexhost.app 同目录下隐藏的 .codexhost-backup-*.app 文件夹。",
+  updateRollbackSucceeded: "已回滚到更新前的版本。",
+  updateRollbackFailed: "未能回滚到更新前的版本，请按下方说明重新安装。",
+  updateRollbackUsable: "已回滚到更新前的版本，可继续使用。",
+  updateRecoverySucceeded: "服务已恢复，可继续使用。",
+  updateRecoveryFailed: "更新程序未能自动重启服务。",
+  updateRestartRecovered: "更新后首次重启未成功，自动重试后服务已恢复，可继续使用。",
+  updateWaitingForRegistry: "新版本已发布，你使用的 npm 源还没有同步，同步后即可更新，请稍后再试。",
   updateRetry: "重试",
+  updateRetryAutomatic: "重试自动更新",
   updateManualNpmDescription:
     "如需手动更新，请在终端运行以下命令。更新完成后，请退出 Codex 并通过 codexhost 重新启动。",
-  updateWindowsNpmDescription:
-    "Windows 暂不支持自动更新。请退出 codexhost，在终端运行以下命令完成更新。",
-  updateWindowsInstallerDescription:
-    "Windows 暂不支持自动更新。请下载并运行适用于当前系统的安装包。",
+  updateWindowsInstallerDescription: "如需手动更新，请下载并运行适用于当前系统的安装包。",
   updateManualTitle: "手动更新",
   updateManualFallbackDescription:
     "自动更新未能完成，请改用下列命令在终端手动更新。完成后请退出 Codex 并通过 codexhost 重新启动。",
@@ -872,31 +1438,132 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateCopyFailed: "复制失败",
   updateDownloadFromReleases: "前往 GitHub Releases 下载",
   updateDownloadWindowsInstaller: "下载 Windows 安装包",
-  updateStarCallout: "如果 CodexHost 帮到了你，请在 GitHub 点个 Star，这对我们意义重大 👉",
-  updateStarLink: "GitHub",
-  aboutTagline: "在 Codex Desktop 中运行 Pi 和其他 Harness",
-  aboutParagraphs: Object.freeze([
-    "我们认为 Codex Desktop 提供了目前最好的桌面开发交互体验。",
-    "但 Codex 并不是唯一优秀的 Agent Harness，也有人偏好 Claude Code 和 Pi Agent。",
-    "codexhost 让你在 Codex Desktop 中选择真正执行任务的 Agent，同时保留 Codex 的原生体验，并让它们协作完成任务。",
+  updateViewAnnouncement: "查看本版公告",
+  updateOptionsGroup: "更新选项",
+  updateResourcesGroup: "发布与获取",
+  updateAnnouncementRowTitle: "本版更新公告",
+  updateAnnouncementRowDescription: "查看当前版本的重点更新与亮点。",
+  updateReleasesRowTitle: "GitHub Releases",
+  updateNotesTitle: "更新日志",
+  releaseAnnouncement: Object.freeze({
+    title: "更新公告",
+    acknowledge: "我知道了",
+    fullNotes: "查看完整更新说明",
+  }),
+  updateStarCallout: "如果 CodexHost 帮到了你，请在 GitHub 点个 Star。",
+  githubStar: "Star",
+  githubStarred: "已 Star",
+  githubStarring: "正在 Star…",
+  githubStarWithGhTooltip: "通过本机 GitHub CLI 直接点 Star，不打开浏览器",
+  githubStarInBrowserTooltip: "在浏览器中打开 GitHub 上的 BytePioneer-AI/codex-host",
+  githubStarCardLabel: "在 GitHub 支持 CodexHost",
+  githubStarCardBody: "CodexHost 用着顺手吗？点个 Star 支持一下开源吧。",
+  githubStarCardThanks: "感谢你的 Star 支持！",
+  githubStarCardClose: "关闭",
+  macosSigningTitle: "更新后保留系统权限",
+  macosSigningDescription: "更新后无需重新授予通知、麦克风等系统权限。",
+  macosSigningHelpLabel: "了解本机签名如何保留系统权限",
+  macosSigningHelpLines: Object.freeze([
+    "仅需在本机验证一次，通过本机自签证书保持应用签名身份一致。",
+    "开启后，后续 DMG 更新会自动复用同一签名，避免系统重置通知与麦克风权限。",
   ]),
-  aboutOpenSource: "codexhost 是一个开源项目，开源地址：",
-  aboutStarCallout: "⭐ 如果这个项目对你有帮助，请给我们一个 Star！⭐",
-  aboutRepository: "开源仓库",
-  aboutConsole:
-    "codexhost 控制台独立于 Codex Desktop 运行，可以查看启动诊断和日志；即使 Codex 无法启动，也能在控制台更新 codexhost。",
+  macosSigningStatusEnabled: "已开启",
+  macosSigningStatusNeedsResign: "需重新验证",
+  macosSigningEnableButton: "开启",
+  macosSigningResignButton: "重新验证",
+  macosSigningSettingUp: "验证中…",
+  macosSigningRemoveButton: "关闭",
+  macosSigningRemoving: "关闭中…",
+  aboutDescription: "了解 CodexHost 的产品定位、开源仓库与本机工具入口。",
+  aboutTagline: "多 Agent 协作工作台，桌面、Web 与手机实时同步",
+  aboutParagraphs: Object.freeze([
+    "CodexHost 将 Codex、Claude Code、Antigravity、Grok、Pi 等多个编码 Agent 汇聚到统一工作台，支持跨 Agent 并行委派、群聊协作与多端实时同步。",
+    "既可作为轻量独立桌面端与 Web/移动端开箱即用，也支持在官方 Codex Desktop 中原生增强使用。",
+  ]),
+  aboutOpenSource: "CodexHost 是一个免费开源项目，开源地址：",
+  aboutSponsorButton: "赞助",
+  aboutStarCallout: "如果这个项目对你有帮助，欢迎去 GitHub 点一个 Star。",
+  aboutLinksTitle: "开源与支持",
+  aboutRepository: "GitHub 开源仓库",
+  aboutRepositoryDescription: "查看源码、架构文档与开源社区动态。",
+  aboutReleases: "发行说明",
+  aboutReleasesDescription: "浏览历史版本变更与近期功能更新。",
+  aboutIssues: "反馈问题",
+  aboutIssuesDescription: "提交 Bug 反馈或功能建议。",
+  aboutConsoleTitle: "本地控制台",
+  aboutConsole: "独立运行的本机诊断与更新控制台，可查看启动日志并在主应用异常时完成更新。",
   aboutConsoleOpen: "打开控制台",
   aboutConsoleOpening: "正在打开…",
   aboutConsoleFailed: "控制台打开失败",
+  aboutContributors: Object.freeze({
+    title: "由社区共同塑造",
+    contributorsUnit: "位贡献者",
+    prsUnit: "个 PR",
+    commitsUnit: "次提交",
+    releasesUnit: "版本",
+    searchPlaceholder: "搜索 @GitHub…",
+    searchAriaLabel: "搜索 GitHub 贡献者",
+    searchClearAriaLabel: "清除搜索",
+    zeroGLabel: "失重",
+    shakeLabel: "摇一摇",
+    replayLabel: "重演",
+    playPauseAriaLabel: "播放或暂停版本时间轴",
+    timelineAriaLabel: "版本演进时间轴",
+    desktopHint: "拖拽甩飞 · 长按空白吸聚释放 · 悬停看同期伙伴",
+    touchHint: "轻点头像看详情 · 拖住头像可甩飞",
+    mergedPrLabel: "合并 PR",
+    commitsLabel: "次提交",
+    firstJoinedLabel: "首次参与",
+    cohortPeers: (count: number) => `同期伙伴 ${count} 人`,
+    cohortSolo: "独立里程碑加入",
+    desktopCardHint: "点击访问 GitHub · 拖拽可甩飞",
+    githubProfileButton: "GitHub 主页",
+    closeCardAriaLabel: "关闭详情卡",
+    watermarkSubtitle: (contributors: number, prs: number) =>
+      `${contributors.toLocaleString()} CONTRIBUTORS · ${prs.toLocaleString()} MERGED PRS`,
+    tierLabels: Object.freeze({
+      core: "核心贡献者",
+      active: "高频贡献者",
+      regular: "常规贡献者",
+      community: "社区贡献者",
+    }),
+    legendShown: "已展示",
+    legendUnshown: "未展示",
+    legendReleaseNode: "发版节点",
+    tooltipReleases: (count: number) => `${count} 个版本`,
+    tooltipActivity: (count: number) => `+${count.toLocaleString()} 项变更`,
+    tooltipNewContributors: (count: number) => `+${count} 位新成员`,
+    tooltipInitPhase: "首个正式版前的早期开发",
+    milestones: Object.freeze({
+      init: { label: "启程", summary: "提交第一行代码" },
+      public: { label: "公开", summary: "首个正式版 · Pi & Claude Code 接入" },
+      collab: { label: "多 Agent 协作", summary: "SSH 远端节点与跨 Agent 委派" },
+      crossPlatform: {
+        label: "跨端",
+        summary: "独立 Web、原生桌面、Android 与插件平台",
+      },
+      groupChat: { label: "Agent 群聊", summary: "多 Harness 群聊与角色体系" },
+      now: { label: "此刻", summary: "22+ 外部 Harness 与完整工作台" },
+    }),
+    rosterTitle: "共创者名录",
+    rosterSummary: (contributors: number, prs: number, firstTag: string, latestTag: string) =>
+      `${contributors.toLocaleString()} 位贡献者 · ${prs.toLocaleString()} 个已合并 PR · 跨越 ${firstTag} — ${latestTag}`,
+    rosterExpand: (total: number) => `展开全部 ${total.toLocaleString()} 位贡献者`,
+    rosterCollapse: "收起完整名录",
+  }),
   pageLabels: Object.freeze({
-    connections: "连接",
-    "remote-connections": "远程连接",
+    connections: "Agent 与引擎",
+    "mobile-web": "手机与浏览器",
+    "remote-connections": "其他电脑（SSH）",
     appearance: "通用",
-    accounts: "账号",
+    "desktop-extensions": "插件",
+    accounts: "账号与额度",
+    delegation: "多 Agent 协作",
     "session-import": "会话导入",
     "usage-statistics": "用量统计",
     updates: "更新",
     about: "关于",
+    sponsor: "赞助",
   }),
 });
 

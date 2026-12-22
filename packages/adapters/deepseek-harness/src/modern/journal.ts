@@ -1,6 +1,7 @@
 import {
   ModernJournalError,
   type ModernJournalErrorCode,
+  type ModernSessionOrigin,
   assertJsonValue,
   hasExactKeys,
   isRecord,
@@ -44,7 +45,7 @@ export interface ModernJournalHeader {
   readonly cwd?: string;
   readonly parentSession?: string;
   readonly isSeeded?: boolean;
-  readonly origin?: "subagent";
+  readonly origin?: ModernSessionOrigin;
   readonly delegationDepth?: number;
   readonly agentPreset?: string;
 }
@@ -104,6 +105,8 @@ export interface ModernJournalOpenRequest {
   readonly sessionId: string;
   /** Exact cwd expected from the durable Session header; undefined requires field absence. */
   readonly cwd?: string;
+  /** Resolved spelling of `cwd`, which DSH 0.3.0 records instead of the requested one. */
+  readonly canonicalCwd?: string;
 }
 
 export interface ModernJournalOptions {
@@ -178,6 +181,8 @@ export async function openModernJournal(
           request: {
             address,
             maxMessages: limits.pageMaxMessages,
+            // DSH 0.2.2 follows passively unless asked; earlier releases ignore the member.
+            activate: true,
             assistantStream: true,
           },
         },
@@ -330,7 +335,7 @@ export async function openModernJournal(
       );
       if (pumpFailure) throw pumpFailure;
       if (!result.ok) throw remoteResultError("session/page", result.error);
-      const page = parsePage(result.value, oldestSeq - 1, limits, profile);
+      const page = parsePage(result.value, opening.cursor, oldestSeq - 1, limits, profile);
       const firstSeq = page.events[0]?.seq;
       if (firstSeq === undefined || firstSeq >= oldestSeq) {
         throw protocolError("journal page made no backwards progress");
@@ -438,13 +443,18 @@ function parseOpeningSnapshot(
 
 function parsePage(
   value: unknown,
+  throughSeq: number,
   expectedLastSeq: number,
   limits: ResolvedOptions,
   profile: DeepSeekModernProfile,
 ): ParsedWindow {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, ["records", "hasMore"]) ||
+    // DSH 0.2.2 echoes the inclusive cut the page was read at.
+    !(
+      hasExactKeys(value, ["records", "hasMore"]) ||
+      (hasExactKeys(value, ["cursor", "records", "hasMore"]) && value.cursor === throughSeq)
+    ) ||
     typeof value.hasMore !== "boolean"
   ) {
     throw protocolError("session/page returned an invalid page");

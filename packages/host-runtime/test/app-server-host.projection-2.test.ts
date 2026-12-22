@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { PassThrough } from "node:stream";
+import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { FakeHarnessAdapter } from "@codexhost/harness-adapter/testing";
 import { MappingStore } from "@codexhost/mapping-store";
@@ -14,11 +15,28 @@ import {
   harnessIdSchema,
   harnessModelRefSchema,
   harnessThinkingOptionIdSchema,
+  hostItemIdSchema,
   hostThreadIdSchema,
+  jsonObjectSchema,
+  hostTurnIdSchema,
+  ROLES_SAVE_METHOD,
 } from "@codexhost/shared-contracts";
-import type { DelegationControlApi, DelegationThreadSnapshot } from "../src/delegation-types.js";
+import {
+  AUTOMATIC_THREAD_DELIVERY,
+  type DelegationControlApi,
+  type DelegationThreadSnapshot,
+} from "../src/delegation-types.js";
+import { boundDelegationToken } from "../src/bearer-token.js";
+import { DelegationControlRegistry } from "../src/delegation-control-registry.js";
 import { DelegationWatchService } from "../src/delegation-watch.js";
 import { type CodexAccountControl } from "../src/account/codex-account-control.js";
+import { OfficialRuntimeScope } from "../src/codex-runtime/official-runtime-scope.js";
+import type { OwnedOfficialBackend } from "../src/codex-runtime/official-runtime-owner.js";
+import type {
+  OfficialAppServerConnection,
+  OfficialAppServerExit,
+} from "../src/official-app-server-connection.js";
+import { writeDesktopGlobalStateDatabase } from "../../../tests/fixtures/desktop-global-state.js";
 
 import {
   FailingOwnershipMappingStore,
@@ -51,8 +69,20 @@ async function answerOfficialChildName(
 ): Promise<void> {
   const request = await readJsonLine(fixture.official.stdin);
   expect(request).toMatchObject({ method: "thread/name/set" });
-  expect(request.params).toHaveProperty("name", name ?? expect.stringContaining(" · "));
+  expect(request.params).toHaveProperty("name", name ?? expect.any(String));
   fixture.official.stdout.write(`${JSON.stringify({ id: request.id, result: {} })}\n`);
+}
+
+async function answerOfficialAccountRead(
+  fixture: ReturnType<typeof createFixture>,
+  account: unknown,
+  requiresOpenaiAuth = true,
+): Promise<void> {
+  const request = await readJsonLine(fixture.official.stdin);
+  expect(request).toMatchObject({ method: "account/read", params: { refreshToken: false } });
+  fixture.official.stdout.write(
+    `${JSON.stringify({ id: request.id, result: { requiresOpenaiAuth, account } })}\n`,
+  );
 }
 
 async function nativeSendFixture(): Promise<{
@@ -481,6 +511,116 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
+  it("keeps a delegated first Turn's streamed Item IDs across native history reads", async () => {
+    let delegationApi: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+    });
+    try {
+      await fixture.ready;
+      if (!delegationApi) throw new Error("Delegation API was not registered");
+      const starting = delegationApi.start({
+        harnessId: "pi",
+        task: "review auth",
+        cwd: "/synthetic",
+        parentThreadId: "parent-thread",
+      });
+      await answerOfficialParentCwd(fixture);
+      const started = await starting;
+      const { threadId } = started;
+      const turnId = hostTurnIdSchema.parse(started.turnId);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Delegated Session was not opened");
+      const liveItems = [
+        { type: "reasoning", itemId: hostItemIdSchema.parse("live-r-1"), text: "Checking auth\n" },
+        {
+          type: "agentMessage",
+          itemId: hostItemIdSchema.parse("live-a-1"),
+          text: "Auth is correct.",
+        },
+      ] as const;
+      const outcome = { status: "succeeded" } as const;
+      const readSnapshot = session.readSnapshot.bind(session);
+      vi.spyOn(session, "readSnapshot").mockImplementation(async () => {
+        const snapshot = await readSnapshot();
+        if (!snapshot.ok) return snapshot;
+        return {
+          ok: true,
+          value: {
+            ...snapshot.value,
+            turns: snapshot.value.turns.map((turn) => ({
+              ...turn,
+              items: [
+                {
+                  item: { ...liveItems[0], itemId: hostItemIdSchema.parse("turn-0-item-0") },
+                  outcome,
+                },
+                {
+                  item: {
+                    ...liveItems[1],
+                    itemId: hostItemIdSchema.parse("turn-0-item-1"),
+                    phase: "final_answer",
+                  },
+                  outcome,
+                },
+              ],
+            })),
+          },
+        };
+      });
+      for (const item of liveItems) {
+        session.emitEvent({ type: "item.started", turnId, item });
+        session.emitEvent({ type: "item.completed", turnId, snapshot: { item, outcome } });
+      }
+      session.succeedTurn();
+      await fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", turnId));
+      const liveIds = fixture.collector.messages
+        .filter((message) => turnEvent(message, "item/started", turnId))
+        .map((message) => (messageParams(message).item as JsonObject).id)
+        .filter((id) => id !== `${turnId}-user`);
+      expect(liveIds).toEqual(["live-r-1-summary", "live-r-1", "live-a-1"]);
+
+      const rpc = async (id: number, method: string, params: JsonObject = {}) => {
+        writeRequest(fixture.desktopInput, { id, method, params: { threadId, ...params } });
+        return fixture.collector.waitFor((message) => requestId(message, id));
+      };
+      const items = [`${turnId}-user`, ...liveIds].map((id) => ({ id }));
+      await expect(delegationApi.read({ threadId, view: "result" })).resolves.toMatchObject({
+        status: "completed",
+        result: { availability: "available", text: "Auth is correct." },
+      });
+      // Inspect the stored history before resume triggers another native read.
+      await expect(rpc(1058, "thread/turns/list", { itemsView: "full" })).resolves.toMatchObject({
+        result: { data: [{ id: turnId, items }] },
+      });
+      const resumed = await rpc(1059, "thread/resume", {
+        excludeTurns: true,
+        initialTurnsPage: { itemsView: "full" },
+      });
+      expect(resumed).toMatchObject({
+        result: { initialTurnsPage: { data: [{ id: turnId, items }] } },
+      });
+      await expect(rpc(1060, "thread/turns/list", { itemsView: "full" })).resolves.toMatchObject({
+        result: { data: [{ id: turnId, items }] },
+      });
+      await expect(rpc(1061, "thread/items/list", { turnId })).resolves.toMatchObject({
+        result: { data: items.map((item) => ({ turnId, item })) },
+      });
+      const cursor = (resumed.result as JsonObject).itemsBackwardsCursor;
+      if (typeof cursor !== "string") throw new Error("Paginated resume omitted the Item cursor");
+      await expect(
+        rpc(1062, "thread/items/list", { turnId, cursor, sortDirection: "desc" }),
+      ).resolves.toMatchObject({
+        result: { data: items.toReversed().map((item) => ({ turnId, item })) },
+      });
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
   it("inherits cwd from a native Codex parent when delegation omits cwd", async () => {
     let delegationApi: DelegationControlApi | undefined;
     const fixture = createFixture({
@@ -519,9 +659,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
 
     await expect(pending).resolves.toMatchObject({ harnessId: "pi", status: "running" });
     expect(fixture.adapter.sessions[0]?.cwd).toBe(path.resolve("/native-workspace"));
-    expect((await fixture.mappingStore.listThreads())[0]?.title).toBe(
-      "inherit workspace · Native project",
-    );
+    expect((await fixture.mappingStore.listThreads())[0]?.title).toBe("inherit workspace");
     fixture.adapter.sessions[0]?.succeedTurn();
     await stopFixture(fixture);
   });
@@ -686,7 +824,28 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await fixture.ready;
     await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
     if (!delegationApi) throw new Error("Delegation API was not registered");
+    const role = {
+      slug: "reviewer",
+      name: "Reviewer",
+      avatar: "builtin:reviewer-otter",
+      accentColor: "sage",
+      description: "Check the evidence",
+      harnessId: "pi",
+      instructions: "# Review",
+    } as const;
+    expect(await fixture.host.handleClientRequest(ROLES_SAVE_METHOD, role)).toMatchObject({
+      result: { role },
+    });
     const externalThreadId = await startPiThread(fixture);
+    const roleThreadId = await startExternalThread(fixture, "codexhost/pi-native", 2, {
+      roleSlug: role.slug,
+    });
+    await fixture.mappingStore.saveOfficialRoleSnapshot(hostThreadIdSchema.parse("native-thread"), {
+      slug: role.slug,
+      name: role.name,
+      avatar: role.avatar,
+      accentColor: role.accentColor,
+    });
 
     const pending = delegationApi.list({ cwd: "/synthetic", limit: 25, sort: "created-desc" });
     const request = await readJsonLine(fixture.official.stdin);
@@ -707,58 +866,252 @@ describe("AppServerHost HarnessAdapter projection", () => {
               updatedAt: 2_000,
               status: { type: "idle" },
             },
+            {
+              id: "native-error",
+              cwd: "/synthetic",
+              createdAt: 1_000,
+              updatedAt: 1_000,
+              status: { type: "systemError" },
+            },
           ],
           nextCursor: null,
         },
       })}\n`,
     );
-    await expect(pending).resolves.toMatchObject({
+    const listed = await pending;
+    expect(listed).toMatchObject({
       threads: expect.arrayContaining([
         expect.objectContaining({ threadId: externalThreadId, harnessId: "pi" }),
-        expect.objectContaining({ threadId: "native-thread", harnessId: "codex" }),
+        expect.objectContaining({
+          threadId: roleThreadId,
+          roleSlug: "reviewer",
+          roleName: "Reviewer",
+        }),
+        expect.objectContaining({
+          threadId: "native-thread",
+          harnessId: "codex",
+          status: "completed",
+          roleSlug: "reviewer",
+          roleName: "Reviewer",
+        }),
+        expect.objectContaining({ threadId: "native-error", harnessId: "codex", status: "failed" }),
       ]),
     });
+    for (const id of [externalThreadId, "native-error"]) {
+      const row = listed.threads.find((thread) => thread.threadId === id);
+      expect(row).toBeDefined();
+      expect(row).not.toHaveProperty("roleSlug");
+      expect(row).not.toHaveProperty("roleName");
+    }
+
+    await expect(
+      delegationApi.read({ threadId: roleThreadId, view: "result" }),
+    ).resolves.toMatchObject({ roleSlug: "reviewer", roleName: "Reviewer" });
+    const plainRead = await delegationApi.read({ threadId: externalThreadId, view: "result" });
+    expect(plainRead).not.toHaveProperty("roleSlug");
+    expect(plainRead).not.toHaveProperty("roleName");
     await stopFixture(fixture);
   });
 
-  it("sends and cancels follow-up Turns on an external delegated Thread", async () => {
+  it("uses native systemError only when a delegation read has no Turn", async () => {
+    const { fixture, api } = await nativeSendFixture();
+    try {
+      for (const status of ["completed", "interrupted", "failed", null]) {
+        const pending = api.read({ threadId: "native-thread", view: "result" });
+        const request = await readJsonLine(fixture.official.stdin);
+        expect(request.method).toBe("thread/read");
+        const turns = status ? [{ id: "turn", status, items: [] }] : [];
+        fixture.official.stdout.write(
+          officialLine(request.id, {
+            result: { thread: { id: "native-thread", status: { type: "systemError" }, turns } },
+          }),
+        );
+        await expect(pending).resolves.toMatchObject({ status: status ?? "failed" });
+      }
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("merges native Threads from several sessions in the order each session page is sorted by", async () => {
+    const registry = new DelegationControlRegistry();
+    const sessions = [];
+    for (let index = 0; index < 2; index++) {
+      const fixture = createFixture({
+        onDelegationApi: (api) => registry.register(api),
+      });
+      await fixture.ready;
+      await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+      sessions.push(fixture);
+    }
+    // Each official page is already newest first; the IDs sort the other way across sessions.
+    const pages = [
+      [{ id: "a-newest", cwd: "/synthetic", createdAt: 4_000, updatedAt: 4_000 }],
+      [{ id: "b-newer", cwd: "/synthetic", createdAt: 3_000, updatedAt: 3_000 }],
+    ];
+    try {
+      const pending = registry.list({ cwd: "/synthetic", limit: 2, sort: "created-desc" });
+      await Promise.all(
+        sessions.map(async (fixture, index) => {
+          const request = await readJsonLine(fixture.official.stdin);
+          expect(request).toMatchObject({
+            method: "thread/list",
+            params: { sortKey: "created_at", sortDirection: "desc" },
+          });
+          const data = (pages[index] ?? []).map((row) => ({ ...row, status: { type: "idle" } }));
+          fixture.official.stdout.write(
+            `${JSON.stringify({ id: request.id, result: { data, nextCursor: null } })}\n`,
+          );
+        }),
+      );
+      const page = await pending;
+      expect(page.threads.map((thread) => thread.threadId)).toEqual(["a-newest", "b-newer"]);
+      expect(page.threads[1]).toMatchObject({ createdAt: new Date(3_000_000).toISOString() });
+    } finally {
+      registry.close();
+      for (const fixture of sessions) await stopFixture(fixture);
+    }
+  });
+
+  it("merges native recency pages from several sessions by recencyAt before updatedAt", async () => {
+    const registry = new DelegationControlRegistry();
+    const sessions = [];
+    for (let index = 0; index < 2; index++) {
+      const fixture = createFixture({
+        onDelegationApi: (api) => registry.register(api),
+      });
+      await fixture.ready;
+      await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+      sessions.push(fixture);
+    }
+    // updatedAt alone would put "b-updated" first; the native recency order is recencyAt.
+    const pages = [
+      [{ id: "a-recent", cwd: "/synthetic", createdAt: 1, updatedAt: 100, recencyAt: 300 }],
+      [{ id: "b-updated", cwd: "/synthetic", createdAt: 1, updatedAt: 400, recencyAt: 200 }],
+    ];
+    try {
+      const pending = registry.list({ cwd: "/synthetic", limit: 1, sort: "recency-desc" });
+      await Promise.all(
+        sessions.map(async (fixture, index) => {
+          const request = await readJsonLine(fixture.official.stdin);
+          expect(request).toMatchObject({
+            method: "thread/list",
+            params: { sortKey: "recency_at", sortDirection: "desc" },
+          });
+          const data = (pages[index] ?? []).map((row) => ({ ...row, status: { type: "idle" } }));
+          fixture.official.stdout.write(
+            `${JSON.stringify({ id: request.id, result: { data, nextCursor: null } })}\n`,
+          );
+        }),
+      );
+      const page = await pending;
+      expect(page.threads.map((thread) => thread.threadId)).toEqual(["a-recent"]);
+      expect(page.threads[0]).toMatchObject({
+        updatedAt: new Date(100_000).toISOString(),
+        recencyAt: new Date(300_000).toISOString(),
+      });
+    } finally {
+      registry.close();
+      for (const fixture of sessions) await stopFixture(fixture);
+    }
+  });
+
+  it("leaves out native list timestamps a Date cannot hold instead of failing the list", async () => {
     let delegationApi: DelegationControlApi | undefined;
     const fixture = createFixture({
       onDelegationApi: (api) => {
         delegationApi = api;
-        return undefined;
       },
     });
     await fixture.ready;
     await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
-    if (!delegationApi) throw new Error("Delegation API was not registered");
-    const starting = delegationApi.start({
-      harnessId: "pi",
-      task: "first",
-      cwd: "/synthetic",
-      parentThreadId: "parent-thread",
-    });
-    await answerOfficialParentCwd(fixture);
-    const started = await starting;
-    const session = fixture.adapter.sessions[0];
-    if (!session) throw new Error("Delegated Session was not opened");
-    session.succeedTurn();
-    await vi.waitFor(async () =>
-      expect(
-        await delegationApi?.read({ threadId: started.threadId, view: "result" }),
-      ).toMatchObject({ status: "completed" }),
-    );
-    const followUp = await delegationApi.send({ threadId: started.threadId, message: "continue" });
-    expect(followUp).toMatchObject({ harnessId: "pi", status: "running" });
-    await expect(
-      delegationApi.send({ threadId: started.threadId, message: "again" }),
-    ).rejects.toMatchObject({ code: "THREAD_BUSY" });
-    await expect(delegationApi.cancel({ threadId: started.threadId })).resolves.toMatchObject({
-      turnId: followUp.turnId,
-      cancelled: true,
-    });
-    session.completeCancellation();
-    await stopFixture(fixture);
+    try {
+      if (!delegationApi) throw new Error("Delegation API was not registered");
+      const pending = delegationApi.list({ cwd: "/synthetic", limit: 1, sort: "created-desc" });
+      const request = await readJsonLine(fixture.official.stdin);
+      // A safe integer of seconds, but past the largest time a Date can represent.
+      const outOfRange = 8_640_000_000_001;
+      fixture.official.stdout.write(
+        `${JSON.stringify({
+          id: request.id,
+          result: {
+            data: [
+              {
+                id: "far-future",
+                cwd: "/synthetic",
+                createdAt: outOfRange,
+                updatedAt: 2_000,
+                recencyAt: outOfRange,
+                status: { type: "idle" },
+              },
+            ],
+            nextCursor: null,
+          },
+        })}\n`,
+      );
+      const page = await pending;
+      expect(page.threads).toHaveLength(1);
+      expect(page.threads[0]).toMatchObject({
+        threadId: "far-future",
+        updatedAt: new Date(2_000_000).toISOString(),
+      });
+      expect(page.threads[0]).not.toHaveProperty("createdAt");
+      expect(page.threads[0]).not.toHaveProperty("recencyAt");
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("orders an out-of-range native timestamp by its native seconds across sessions", async () => {
+    const registry = new DelegationControlRegistry();
+    const sessions = [];
+    for (let index = 0; index < 2; index++) {
+      const fixture = createFixture({
+        onDelegationApi: (api) => registry.register(api),
+      });
+      await fixture.ready;
+      await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+      sessions.push(fixture);
+    }
+    // A safe integer of seconds past the largest Date: native recency order puts it first, and
+    // its recencyAt (not its older updatedAt) is what native sorts by.
+    const outOfRange = 8_640_000_000_001;
+    const pages = [
+      [{ id: "a-recent", cwd: "/synthetic", createdAt: 1, updatedAt: 5, recencyAt: 300 }],
+      [{ id: "b-far", cwd: "/synthetic", createdAt: 1, updatedAt: 100, recencyAt: outOfRange }],
+    ];
+    try {
+      const pending = registry.list({ cwd: "/synthetic", limit: 1, sort: "recency-desc" });
+      await Promise.all(
+        sessions.map(async (fixture, index) => {
+          const request = await readJsonLine(fixture.official.stdin);
+          expect(request).toMatchObject({
+            method: "thread/list",
+            params: { sortKey: "recency_at", sortDirection: "desc" },
+          });
+          const data = (pages[index] ?? []).map((row) => ({ ...row, status: { type: "idle" } }));
+          fixture.official.stdout.write(
+            `${JSON.stringify({ id: request.id, result: { data, nextCursor: null } })}\n`,
+          );
+        }),
+      );
+      const page = await pending;
+      expect(page.threads.map((thread) => thread.threadId)).toEqual(["b-far"]);
+      // The raw seconds order the merge but never reach the list contract.
+      expect(page.threads[0]).toEqual({
+        threadId: "b-far",
+        harnessId: "codex",
+        deepLink: "codex://threads/b-far",
+        status: "completed",
+        cwd: "/synthetic",
+        createdAt: new Date(1_000).toISOString(),
+        updatedAt: new Date(100_000).toISOString(),
+      });
+      expect(JSON.parse(JSON.stringify(page.threads[0]))).not.toHaveProperty("recencyAt");
+    } finally {
+      registry.close();
+      for (const fixture of sessions) await stopFixture(fixture);
+    }
   });
 
   it("sends and cancels follow-up Turns on a native Codex Thread", async () => {
@@ -916,6 +1269,125 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
+  it.each([
+    "usageLimitExceeded",
+    "sessionBudgetExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
+    "rateLimitExceeded",
+    "serverOverloaded",
+  ])("starts a new Turn for a failed Thread with %s", async (codexErrorInfo) => {
+    const { fixture, api } = await nativeSendFixture();
+    const send = api.send({ threadId: "native-thread", message: "continue" });
+    const read = await readJsonLine(fixture.official.stdin);
+    fixture.official.stdout.write(
+      officialLine(read.id, {
+        result: {
+          thread: {
+            id: "native-thread",
+            status: { type: "systemError" },
+            turns: [{ id: "failed-turn", status: "failed", error: { codexErrorInfo } }],
+          },
+        },
+      }),
+    );
+    const resume = await readJsonLine(fixture.official.stdin);
+    expect(resume).toMatchObject({ method: "thread/resume" });
+    fixture.official.stdout.write(
+      officialLine(resume.id, {
+        result: { thread: { id: "native-thread", status: { type: "systemError" }, turns: [] } },
+      }),
+    );
+    const turnStart = await readJsonLine(fixture.official.stdin);
+    expect(turnStart).toMatchObject({ method: "turn/start" });
+    fixture.official.stdout.write(
+      officialLine(turnStart.id, { result: { turn: { id: "retry-turn" } } }),
+    );
+    await expect(send).resolves.toMatchObject({ turnId: "retry-turn", status: "running" });
+    await stopFixture(fixture);
+  });
+
+  it.each([
+    { label: "a different error", error: { codexErrorInfo: "unauthorized" } },
+    { label: "an unclassified error", error: { message: "request failed" } },
+    {
+      label: "HTTP 529 alone",
+      error: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 529 } } },
+    },
+    { label: "an unknown code", error: { codexErrorInfo: "unknown" } },
+    { label: "automatic delivery", error: { codexErrorInfo: "serverOverloaded" }, automatic: true },
+    { label: "steering", error: { codexErrorInfo: "serverOverloaded" }, steer: true },
+    {
+      label: "a completed Turn",
+      error: { codexErrorInfo: "serverOverloaded" },
+      status: "completed",
+    },
+    { label: "a mismatched read", error: { codexErrorInfo: "serverOverloaded" }, id: "other" },
+  ])("does not retry a SystemError with $label", async (scenario) => {
+    const { error, automatic, steer, status, id } = scenario;
+    const { fixture, api } = await nativeSendFixture();
+    const send = api.send({
+      threadId: "native-thread",
+      message: "continue",
+      ...(automatic ? { [AUTOMATIC_THREAD_DELIVERY]: true as const } : {}),
+      ...(steer ? { steer: true } : {}),
+    });
+    const read = await readJsonLine(fixture.official.stdin);
+    fixture.official.stdout.write(
+      officialLine(read.id, {
+        result: {
+          thread: {
+            id: id ?? "native-thread",
+            status: { type: "systemError" },
+            turns: [{ id: "failed-turn", status: status ?? "failed", error }],
+          },
+        },
+      }),
+    );
+    const resume = await readJsonLine(fixture.official.stdin);
+    fixture.official.stdout.write(
+      officialLine(resume.id, {
+        result: { thread: { id: "native-thread", status: { type: "systemError" }, turns: [] } },
+      }),
+    );
+    await expect(send).rejects.toMatchObject({
+      code: "DELEGATION_FAILED",
+      details: { notStarted: true },
+    });
+    await expectNoFurtherOfficialRequest(fixture.official.stdin);
+    await stopFixture(fixture);
+  });
+
+  it("blocks a second overload send while turn/start is pending", async () => {
+    const { fixture, api } = await nativeSendFixture();
+    const thread = { id: "native-thread", status: { type: "systemError" } };
+    const failed = {
+      id: "failed",
+      status: "failed",
+      error: { codexErrorInfo: "serverOverloaded" },
+    };
+    const reply = async () => {
+      for (const turns of [[failed], []]) {
+        const request = await readJsonLine(fixture.official.stdin);
+        fixture.official.stdout.write(
+          officialLine(request.id, { result: { thread: { ...thread, turns } } }),
+        );
+      }
+    };
+    const first = api.send({ threadId: thread.id, message: "continue" });
+    await reply();
+    const start = await readJsonLine(fixture.official.stdin);
+    expect(start.method).toBe("turn/start");
+    const second = api.send({ threadId: thread.id, message: "again" });
+    await reply();
+    await expect(second).rejects.toMatchObject({ code: "THREAD_BUSY" });
+    await expectNoFurtherOfficialRequest(fixture.official.stdin);
+    fixture.official.stdout.write(officialLine(start.id, { result: { turn: { id: "new" } } }));
+    await expect(first).resolves.toMatchObject({ turnId: "new" });
+    await stopFixture(fixture);
+  });
+
   it("does not start a Turn when resume returns an active Thread", async () => {
     const { fixture, api } = await nativeSendFixture();
     const send = api.send({ threadId: "native-thread", message: "continue" });
@@ -961,12 +1433,8 @@ describe("AppServerHost HarnessAdapter projection", () => {
   });
 
   it("inspects native Codex Models and starts with explicit Model and Thinking", async () => {
-    const xaiModel = harnessModelRefSchema.parse({
-      id: "codex-model-v1.eGFpL2dyb2stNC42",
-    });
-    const kimiModel = harnessModelRefSchema.parse({
-      id: "codex-model-v1.a2ltaS9rM1sxbV0",
-    });
+    const xaiModel = { id: "xai/grok-4.6" };
+    const kimiModel = harnessModelRefSchema.parse({ id: "kimi/k3[1m]" });
     let delegationApi: DelegationControlApi | undefined;
     const fixture = createFixture({
       onDelegationApi: (api) => {
@@ -1001,6 +1469,19 @@ describe("AppServerHost HarnessAdapter projection", () => {
         },
       })}\n`,
     );
+    await answerOfficialAccountRead(fixture, {
+      type: "chatgpt",
+      email: "a@example.com",
+      accountId: "account-a",
+    });
+    const inspectConfig = await readJsonLine(fixture.official.stdin);
+    expect(inspectConfig).toMatchObject({
+      method: "config/read",
+      params: { includeLayers: false },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: inspectConfig.id, result: { config: {}, origins: {} } })}\n`,
+    );
     await expect(inspection).resolves.toMatchObject({
       harnessId: "codex",
       inspection: {
@@ -1012,6 +1493,10 @@ describe("AppServerHost HarnessAdapter projection", () => {
           ],
           defaultModel: xaiModel,
           thinkingOptions: [{ id: "high", label: "High" }],
+        },
+        capabilities: {
+          configuration: { selectPermissionMode: false },
+          history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
         },
       },
     });
@@ -1044,6 +1529,19 @@ describe("AppServerHost HarnessAdapter projection", () => {
           ],
         },
       })}\n`,
+    );
+    await answerOfficialAccountRead(fixture, {
+      type: "chatgpt",
+      email: "a@example.com",
+      accountId: "account-a",
+    });
+    const validationConfig = await readJsonLine(fixture.official.stdin);
+    expect(validationConfig).toMatchObject({
+      method: "config/read",
+      params: { includeLayers: false, cwd: "/synthetic" },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: validationConfig.id, result: { config: {}, origins: {} } })}\n`,
     );
     const threadStart = await readJsonLine(fixture.official.stdin);
     expect(threadStart).toMatchObject({
@@ -1080,11 +1578,9 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
-  it("canonicalizes legacy transport-safe Codex Model refs before delegation", async () => {
-    const legacyModel = harnessModelRefSchema.parse({ id: "gpt-5.6-luna" });
-    const canonicalModel = harnessModelRefSchema.parse({
-      id: "codex-model-v1.Z3B0LTUuNi1sdW5h",
-    });
+  it("normalizes encoded Codex Model refs before delegation", async () => {
+    const legacyModel = harnessModelRefSchema.parse({ id: "codex-model-v1.Z3B0LTUuNi1sdW5h" });
+    const canonicalModel = { id: "gpt-5.6-luna" };
     let delegationApi: DelegationControlApi | undefined;
     const fixture = createFixture({
       onDelegationApi: (api) => {
@@ -1103,7 +1599,6 @@ describe("AppServerHost HarnessAdapter projection", () => {
       parentThreadId: "parent-thread",
       model: legacyModel,
     });
-    await answerOfficialParentCwd(fixture);
     const modelList = await readJsonLine(fixture.official.stdin);
     expect(modelList).toMatchObject({ method: "model/list", params: {} });
     fixture.official.stdout.write(
@@ -1112,6 +1607,20 @@ describe("AppServerHost HarnessAdapter projection", () => {
         result: { data: [{ model: "gpt-5.6-luna", isDefault: true }] },
       })}\n`,
     );
+    await answerOfficialAccountRead(fixture, {
+      type: "chatgpt",
+      email: "a@example.com",
+      accountId: "account-a",
+    });
+    const configRead = await readJsonLine(fixture.official.stdin);
+    expect(configRead).toMatchObject({
+      method: "config/read",
+      params: { includeLayers: false, cwd: "/synthetic" },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: configRead.id, result: { config: {}, origins: {} } })}\n`,
+    );
+    await answerOfficialParentCwd(fixture);
     const threadStart = await readJsonLine(fixture.official.stdin);
     expect(threadStart).toMatchObject({
       method: "thread/start",
@@ -1144,6 +1653,815 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
+  it("reports official Codex unavailable when account/read reports no account", async () => {
+    let delegationApi: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+    });
+    await fixture.ready;
+    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    if (!delegationApi) throw new Error("Delegation API was not registered");
+
+    const inspection = delegationApi.inspect({ harnessId: "codex" });
+    const modelList = await readJsonLine(fixture.official.stdin);
+    expect(modelList).toMatchObject({ method: "model/list", params: {} });
+    fixture.official.stdout.write(
+      `${JSON.stringify({
+        id: modelList.id,
+        result: { data: [{ model: "gpt-5", displayName: "GPT-5" }] },
+      })}\n`,
+    );
+    await answerOfficialAccountRead(fixture, null);
+    await expect(inspection).resolves.toMatchObject({
+      harnessId: "codex",
+      inspection: {
+        status: "unavailable",
+        error: { code: "authenticationRequired", retryable: false },
+      },
+    });
+    await expect(readJsonLine(fixture.official.stdin)).rejects.toThrow();
+    await stopFixture(fixture);
+  });
+
+  it("stays ready when account/read needs no OpenAI auth and reports no account", async () => {
+    let delegationApi: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+    });
+    await fixture.ready;
+    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    if (!delegationApi) throw new Error("Delegation API was not registered");
+
+    const inspection = delegationApi.inspect({ harnessId: "codex" });
+    const modelList = await readJsonLine(fixture.official.stdin);
+    expect(modelList).toMatchObject({ method: "model/list", params: {} });
+    fixture.official.stdout.write(
+      `${JSON.stringify({
+        id: modelList.id,
+        result: { data: [{ model: "gpt-5", displayName: "GPT-5", isDefault: true }] },
+      })}\n`,
+    );
+    await answerOfficialAccountRead(fixture, null, false);
+    const inspectConfig = await readJsonLine(fixture.official.stdin);
+    expect(inspectConfig).toMatchObject({
+      method: "config/read",
+      params: { includeLayers: false },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: inspectConfig.id, result: { config: {}, origins: {} } })}\n`,
+    );
+    await expect(inspection).resolves.toMatchObject({
+      harnessId: "codex",
+      inspection: { status: "ready" },
+    });
+    await stopFixture(fixture);
+  });
+
+  it("returns the existing child on a ~fast replay after logout hides the catalog", async () => {
+    let delegationApi: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+    });
+    await fixture.ready;
+    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    if (!delegationApi) throw new Error("Delegation API was not registered");
+    const start = {
+      harnessId: "codex" as const,
+      task: "review auth",
+      cwd: "/synthetic",
+      parentThreadId: "parent-thread",
+      requestId: "fast-replay-request",
+      model: "gpt-5~fast",
+    };
+    const answerModelList = async () => {
+      const modelList = await readJsonLine(fixture.official.stdin);
+      expect(modelList).toMatchObject({ method: "model/list", params: {} });
+      fixture.official.stdout.write(
+        `${JSON.stringify({
+          id: modelList.id,
+          result: {
+            data: [
+              {
+                model: "gpt-5",
+                displayName: "GPT-5",
+                isDefault: true,
+                serviceTiers: [{ id: "priority" }],
+              },
+            ],
+          },
+        })}\n`,
+      );
+    };
+
+    const pending = delegationApi.start(start);
+    await answerModelList();
+    await answerOfficialAccountRead(fixture, {
+      type: "chatgpt",
+      email: "a@example.com",
+      accountId: "account-a",
+    });
+    const inspectConfig = await readJsonLine(fixture.official.stdin);
+    expect(inspectConfig).toMatchObject({ method: "config/read" });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: inspectConfig.id, result: { config: {}, origins: {} } })}\n`,
+    );
+    await answerOfficialParentCwd(fixture);
+    const threadStart = await readJsonLine(fixture.official.stdin);
+    expect(threadStart).toMatchObject({
+      method: "thread/start",
+      params: { model: "gpt-5", serviceTier: "priority" },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: threadStart.id, result: { thread: { id: "fast-child" } } })}\n`,
+    );
+    await answerOfficialChildName(fixture);
+    const turnStart = await readJsonLine(fixture.official.stdin);
+    expect(turnStart).toMatchObject({ method: "turn/start" });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: turnStart.id, result: { turn: { id: "fast-turn" } } })}\n`,
+    );
+    await expect(pending).resolves.toMatchObject({ threadId: "fast-child", turnId: "fast-turn" });
+
+    const replay = delegationApi.start(start);
+    await answerModelList();
+    await answerOfficialAccountRead(fixture, null);
+    await expect(replay).resolves.toMatchObject({ threadId: "fast-child", turnId: "fast-turn" });
+    expect(fixture.official.stdin.readableLength).toBe(0);
+
+    const crossParent = delegationApi.start({ ...start, parentThreadId: "other-parent" });
+    await answerModelList();
+    await answerOfficialAccountRead(fixture, null);
+    await expect(crossParent).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await stopFixture(fixture);
+  });
+
+  it("returns the existing child on an object-form legacy model replay after logout", async () => {
+    let delegationApi: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+    });
+    await fixture.ready;
+    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    if (!delegationApi) throw new Error("Delegation API was not registered");
+    const start = {
+      harnessId: "codex" as const,
+      task: "review auth",
+      cwd: "/synthetic",
+      parentThreadId: "parent-thread",
+      requestId: "legacy-object-replay-request",
+      model: { id: "codex-fast-model-v1.Z3B0LTU" },
+    };
+    const answerModelList = async () => {
+      const modelList = await readJsonLine(fixture.official.stdin);
+      expect(modelList).toMatchObject({ method: "model/list", params: {} });
+      fixture.official.stdout.write(
+        `${JSON.stringify({
+          id: modelList.id,
+          result: {
+            data: [{ model: "codex-fast-model-v1.Z3B0LTU", displayName: "Legacy GPT-5" }],
+          },
+        })}\n`,
+      );
+    };
+
+    const pending = delegationApi.start(start);
+    await answerModelList();
+    await answerOfficialAccountRead(fixture, {
+      type: "chatgpt",
+      email: "a@example.com",
+      accountId: "account-a",
+    });
+    const inspectConfig = await readJsonLine(fixture.official.stdin);
+    expect(inspectConfig).toMatchObject({ method: "config/read" });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: inspectConfig.id, result: { config: {}, origins: {} } })}\n`,
+    );
+    await answerOfficialParentCwd(fixture);
+    const threadStart = await readJsonLine(fixture.official.stdin);
+    expect(threadStart).toMatchObject({
+      method: "thread/start",
+      params: { model: "codex-fast-model-v1.Z3B0LTU" },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: threadStart.id, result: { thread: { id: "legacy-child" } } })}\n`,
+    );
+    await answerOfficialChildName(fixture);
+    const turnStart = await readJsonLine(fixture.official.stdin);
+    expect(turnStart).toMatchObject({ method: "turn/start" });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: turnStart.id, result: { turn: { id: "legacy-turn" } } })}\n`,
+    );
+    await expect(pending).resolves.toMatchObject({
+      threadId: "legacy-child",
+      turnId: "legacy-turn",
+    });
+
+    const replay = delegationApi.start(start);
+    await answerModelList();
+    await answerOfficialAccountRead(fixture, null);
+    await expect(replay).resolves.toMatchObject({
+      threadId: "legacy-child",
+      turnId: "legacy-turn",
+    });
+    expect(fixture.official.stdin.readableLength).toBe(0);
+    await stopFixture(fixture);
+  });
+
+  it("rejects a ~fast replay that resolves differently while the catalog is ready", async () => {
+    let delegationApi: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+    });
+    await fixture.ready;
+    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    if (!delegationApi) throw new Error("Delegation API was not registered");
+    const start = {
+      harnessId: "codex" as const,
+      task: "review auth",
+      cwd: "/synthetic",
+      parentThreadId: "parent-thread",
+      requestId: "literal-fast-request",
+      model: "gpt-5~fast",
+    };
+    const answerModelList = async (withPriority: boolean) => {
+      const modelList = await readJsonLine(fixture.official.stdin);
+      expect(modelList).toMatchObject({ method: "model/list", params: {} });
+      fixture.official.stdout.write(
+        `${JSON.stringify({
+          id: modelList.id,
+          result: {
+            data: [
+              {
+                model: "gpt-5",
+                displayName: "GPT-5",
+                isDefault: true,
+                ...(withPriority ? { serviceTiers: [{ id: "priority" }] } : {}),
+              },
+              { model: "gpt-5~fast", displayName: "GPT-5 Fast (literal)" },
+            ],
+          },
+        })}\n`,
+      );
+    };
+    const answerInspect = async () => {
+      await answerOfficialAccountRead(fixture, {
+        type: "chatgpt",
+        email: "a@example.com",
+        accountId: "account-a",
+      });
+      const inspectConfig = await readJsonLine(fixture.official.stdin);
+      expect(inspectConfig).toMatchObject({ method: "config/read" });
+      fixture.official.stdout.write(
+        `${JSON.stringify({ id: inspectConfig.id, result: { config: {}, origins: {} } })}\n`,
+      );
+    };
+
+    const pending = delegationApi.start(start);
+    await answerModelList(false);
+    await answerInspect();
+    await answerOfficialParentCwd(fixture);
+    const threadStart = await readJsonLine(fixture.official.stdin);
+    expect(threadStart).toMatchObject({
+      method: "thread/start",
+      params: { model: "gpt-5~fast" },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: threadStart.id, result: { thread: { id: "literal-child" } } })}\n`,
+    );
+    await answerOfficialChildName(fixture);
+    const turnStart = await readJsonLine(fixture.official.stdin);
+    expect(turnStart).toMatchObject({ method: "turn/start" });
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: turnStart.id, result: { turn: { id: "literal-turn" } } })}\n`,
+    );
+    await expect(pending).resolves.toMatchObject({
+      threadId: "literal-child",
+      turnId: "literal-turn",
+    });
+
+    const replay = delegationApi.start(start);
+    await answerModelList(true);
+    await answerInspect();
+    await expect(replay).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await stopFixture(fixture);
+  });
+
+  it.each([
+    { cwd: "/synthetic", expected: "project-a", otherProjectRoot: undefined },
+    { cwd: "/synthetic/", expected: "project-a", otherProjectRoot: undefined },
+    { cwd: "/elsewhere", expected: "project-a", otherProjectRoot: undefined },
+    { cwd: "/other-project", expected: undefined, otherProjectRoot: "/other-project" },
+  ])(
+    "preserves the external parent's project when delegating Codex in $cwd",
+    async ({ cwd, expected, otherProjectRoot }) => {
+      let api: DelegationControlApi | undefined;
+      const fixture = createFixture({
+        onDelegationApi(value) {
+          api = value;
+          return undefined;
+        },
+      });
+      try {
+        await fixture.ready;
+        if (!api) throw new Error("Missing delegation API");
+        if (otherProjectRoot) {
+          const codexHome = path.join(fixture.mappingStoreDirectory, ".codex");
+          mkdirSync(codexHome, { recursive: true });
+          writeFileSync(
+            path.join(codexHome, ".codex-global-state.json"),
+            JSON.stringify({
+              "project-order": ["legacy-b"],
+              "local-projects": {
+                "legacy-b": {
+                  id: "legacy-b",
+                  name: "Other Project",
+                  rootPaths: [path.resolve(otherProjectRoot)],
+                },
+              },
+              "app-server-project-id-by-legacy-project-id-by-host": {
+                [`local:${path.resolve(codexHome)}`]: {
+                  "legacy-b": "project-b",
+                },
+              },
+            }),
+          );
+        }
+        const parent = await fixture.mappingStore.createProvisional({
+          hostThreadId: hostThreadIdSchema.parse("external-parent"),
+          createRequestId: "external-parent",
+          harnessId: harnessIdSchema.parse("pi"),
+          cwd: "/synthetic",
+          projectId: "project-a",
+          title: "Parent",
+          transportModelId: "codexhost/pi-native",
+          ephemeral: false,
+          historyMode: "paginated",
+        });
+        const started = api.start({
+          harnessId: "codex",
+          parentThreadId: parent.hostThreadId,
+          task: "review",
+          cwd,
+        });
+        const request = await readJsonLine(fixture.official.stdin);
+        const rejected = expect(started).rejects.toThrow();
+        fixture.official.stdout.write(
+          JSON.stringify({ id: request.id, error: { code: -32000, message: "fixture stop" } }) +
+            "\n",
+        );
+        await rejected;
+        expect(request.method).toBe("thread/start");
+        expect((request.params as JsonObject).projectId).toBe(expected);
+      } finally {
+        await stopFixture(fixture);
+      }
+    },
+  );
+
+  it("uses native project/list and SQLite assignments for external, official null-project, stale-parent, and worktree delegations", async () => {
+    let api: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi(value) {
+        api = value;
+        return undefined;
+      },
+    });
+    const repoDir = mkdtempSync(path.join(tmpdir(), "codexhost-worktree-proj-"));
+    try {
+      await fixture.ready;
+      if (!api) throw new Error("Missing delegation API");
+
+      // Create a real Git repository registered under native project "project-dolibarr".
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], {
+        cwd: repoDir,
+        stdio: "ignore",
+      });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+      writeFileSync(path.join(repoDir, "README.md"), "# repo\n");
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+      const nativeOnlyRoot = path.resolve("/projects/native-only-b");
+      const codexHome = path.join(fixture.mappingStoreDirectory, ".codex");
+      mkdirSync(codexHome, { recursive: true });
+      // Note: legacy local-projects intentionally omits native-only project B and only keeps
+      // a migration alias + SQLite assignments for legacy-parent and official-parent.
+      writeDesktopGlobalStateDatabase(codexHome, [
+        [
+          "global",
+          "app-server-project-id-by-legacy-project-id-by-host",
+          {
+            [`local:${path.resolve(codexHome)}`]: {
+              "legacy-dolibarr": "project-dolibarr",
+            },
+          },
+        ],
+        [
+          "global",
+          "thread-project-assignments",
+          {
+            "legacy-parent": { projectKind: "local", projectId: "legacy-dolibarr" },
+            "official-parent": { projectKind: "local", projectId: "legacy-dolibarr" },
+          },
+        ],
+      ]);
+
+      const nativeProjects = [
+        { id: "project-dolibarr", name: "dolibarr", roots: [{ path: repoDir }] },
+        { id: "project-native-b", name: "native-b", roots: [{ path: nativeOnlyRoot }] },
+      ];
+      const threadStartProjectIds: Array<{ cwd: string; projectId: unknown }> = [];
+      let officialCounter = 0;
+      const officialRequests = new JsonLineCollector(fixture.official.stdin);
+      fixture.official.stdin.on("data", () => {
+        for (const req of officialRequests.messages.splice(0)) {
+          if (req.id === undefined) continue;
+          const params = messageParams(req);
+          if (req.method === "initialize") {
+            fixture.official.stdout.write(
+              `${JSON.stringify({ id: req.id, result: { userAgent: "fake" } })}\n`,
+            );
+          } else if (req.method === "project/list") {
+            fixture.official.stdout.write(
+              `${JSON.stringify({ id: req.id, result: { data: nativeProjects, nextCursor: null } })}\n`,
+            );
+          } else if (req.method === "thread/read") {
+            fixture.official.stdout.write(
+              `${JSON.stringify({
+                id: req.id,
+                result: {
+                  thread: {
+                    id: params.threadId,
+                    cwd: repoDir,
+                    name: "Official Parent",
+                    projectId: null,
+                  },
+                },
+              })}\n`,
+            );
+          } else if (req.method === "thread/start") {
+            officialCounter += 1;
+            threadStartProjectIds.push({
+              cwd: String(params.cwd ?? ""),
+              projectId: params.projectId,
+            });
+            fixture.official.stdout.write(
+              `${JSON.stringify({
+                id: req.id,
+                result: {
+                  thread: {
+                    id: `official-child-${officialCounter}`,
+                    cwd: params.cwd,
+                    projectId: params.projectId ?? null,
+                  },
+                },
+              })}\n`,
+            );
+          } else if (req.method === "thread/name/set") {
+            fixture.official.stdout.write(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+          } else if (req.method === "turn/start") {
+            fixture.official.stdout.write(
+              `${JSON.stringify({ id: req.id, result: { turn: { id: `turn-${officialCounter}` } } })}\n`,
+            );
+          } else {
+            fixture.official.stdout.write(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+          }
+        }
+      });
+
+      // Complete Desktop initialize handshake so official project/list is active.
+      writeRequest(fixture.desktopInput, { id: 901, method: "initialize", params: {} });
+      await fixture.collector.waitFor((message) => requestId(message, 901));
+
+      await fixture.mappingStore.createProvisional({
+        hostThreadId: hostThreadIdSchema.parse("legacy-parent"),
+        createRequestId: "legacy-parent",
+        harnessId: harnessIdSchema.parse("pi"),
+        cwd: repoDir,
+        title: "Legacy Parent",
+        transportModelId: "codexhost/pi-native",
+        ephemeral: false,
+        historyMode: "paginated",
+      });
+      await fixture.mappingStore.createProvisional({
+        hostThreadId: hostThreadIdSchema.parse("stale-parent"),
+        createRequestId: "stale-parent",
+        harnessId: harnessIdSchema.parse("pi"),
+        cwd: repoDir,
+        projectId: "deleted-project",
+        title: "Stale Parent",
+        transportModelId: "codexhost/pi-native",
+        ephemeral: false,
+        historyMode: "paginated",
+      });
+
+      // 1) External child in unregistered checkout inherits migrated SQLite assignment.
+      const extChild = await api.start({
+        harnessId: "pi",
+        parentThreadId: "legacy-parent",
+        task: "review cross-directory checkout",
+        cwd: path.resolve("/scratch/review-checkout"),
+      });
+      const extRecord = await fixture.mappingStore.getThread(
+        hostThreadIdSchema.parse(extChild.threadId),
+      );
+      expect(extRecord?.projectId).toBe("project-dolibarr");
+      await expect(
+        fixture.collector.waitFor(
+          (message) =>
+            method(message, "thread/started") &&
+            (messageParams(message).thread as JsonObject | undefined)?.id === extChild.threadId,
+        ),
+      ).resolves.toMatchObject({
+        params: { thread: { id: extChild.threadId, projectId: "project-dolibarr" } },
+      });
+
+      // 2) External child in native-only project B (absent from legacy local-projects) yields undefined.
+      const otherExtChild = await api.start({
+        harnessId: "pi",
+        parentThreadId: "legacy-parent",
+        task: "work in native-only project B",
+        cwd: nativeOnlyRoot,
+      });
+      const otherExtRecord = await fixture.mappingStore.getThread(
+        hostThreadIdSchema.parse(otherExtChild.threadId),
+      );
+      expect(otherExtRecord?.projectId).toBeUndefined();
+
+      // 3) Official parent with thread/read projectId: null + SQLite assignment: unregistered checkout
+      // inherits project-dolibarr, while native-only project B yields undefined.
+      await api.start({
+        harnessId: "codex",
+        parentThreadId: "official-parent",
+        task: "codex review outside project",
+        cwd: path.resolve("/scratch/review-checkout"),
+      });
+      await api.start({
+        harnessId: "codex",
+        parentThreadId: "official-parent",
+        task: "codex review in native-only project B",
+        cwd: nativeOnlyRoot,
+      });
+
+      // 4) Stale persisted parent projectId (deleted without notification) is omitted on both
+      // same-directory external and cross-directory Codex delegations.
+      const staleExtChild = await api.start({
+        harnessId: "pi",
+        parentThreadId: "stale-parent",
+        task: "same-dir child of stale parent",
+        cwd: repoDir,
+      });
+      expect(
+        (await fixture.mappingStore.getThread(hostThreadIdSchema.parse(staleExtChild.threadId)))
+          ?.projectId,
+      ).toBeUndefined();
+      await api.start({
+        harnessId: "codex",
+        parentThreadId: "stale-parent",
+        task: "cross-dir codex child of stale parent",
+        cwd: path.resolve("/scratch/review-checkout"),
+      });
+
+      // 5) Real Git --worktree delegation inherits the parent's project despite its managed worktree cwd.
+      const worktreeChild = await api.start({
+        harnessId: "pi",
+        parentThreadId: "legacy-parent",
+        task: "isolated worktree review",
+        cwd: repoDir,
+        worktree: "review/project-inherit",
+      });
+      expect(worktreeChild.cwd).not.toBe(repoDir);
+      expect(
+        (await fixture.mappingStore.getThread(hostThreadIdSchema.parse(worktreeChild.threadId)))
+          ?.projectId,
+      ).toBe("project-dolibarr");
+
+      expect(threadStartProjectIds).toEqual([
+        { cwd: path.resolve("/scratch/review-checkout"), projectId: "project-dolibarr" },
+        { cwd: nativeOnlyRoot, projectId: undefined },
+        { cwd: path.resolve("/scratch/review-checkout"), projectId: undefined },
+      ]);
+    } finally {
+      await stopFixture(fixture);
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps querying native project/list for delegations after official backend recovery", async () => {
+    const mappingStoreDirectory = mkdtempSync(
+      path.join(tmpdir(), "codexhost-delegation-recovery-"),
+    );
+    const codexHome = path.join(mappingStoreDirectory, ".codex");
+    mkdirSync(codexHome, { recursive: true });
+    const repoDir = path.resolve("/projects/dolibarr");
+    const nativeOnlyRoot = path.resolve("/projects/native-only-b");
+    writeDesktopGlobalStateDatabase(codexHome, [
+      [
+        "global",
+        "app-server-project-id-by-legacy-project-id-by-host",
+        {
+          [`local:${path.resolve(codexHome)}`]: {
+            "legacy-dolibarr": "project-dolibarr",
+          },
+        },
+      ],
+      [
+        "global",
+        "thread-project-assignments",
+        {
+          "legacy-parent": { projectKind: "local", projectId: "legacy-dolibarr" },
+        },
+      ],
+    ]);
+
+    const nativeProjects = [
+      { id: "project-dolibarr", name: "dolibarr", roots: [{ path: repoDir }] },
+      { id: "project-native-b", name: "native-b", roots: [{ path: nativeOnlyRoot }] },
+    ];
+    const generations: Array<{
+      exit: PromiseWithResolvers<OfficialAppServerExit>;
+      connections: OfficialAppServerConnection[];
+    }> = [];
+    const createConnection = (): OfficialAppServerConnection => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const closed = Promise.withResolvers<OfficialAppServerExit>();
+      let buffer = "";
+      stdin.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("utf8");
+        let newline: number;
+        while ((newline = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (!line) continue;
+          const req = JSON.parse(line) as JsonObject;
+          if (req.id === undefined) continue;
+          if (req.method === "initialize") {
+            stdout.write(`${JSON.stringify({ id: req.id, result: { userAgent: "fake" } })}\n`);
+          } else if (req.method === "project/list") {
+            stdout.write(
+              `${JSON.stringify({ id: req.id, result: { data: nativeProjects, nextCursor: null } })}\n`,
+            );
+          } else {
+            stdout.write(`${JSON.stringify({ id: req.id, result: {} })}\n`);
+          }
+        }
+      });
+      return {
+        stdin,
+        stdout,
+        stderr,
+        closed: closed.promise,
+        close: () => {
+          stdin.end();
+          stdout.end();
+          stderr.end();
+          closed.resolve({ code: 0, signal: null });
+        },
+      };
+    };
+
+    const scope = new OfficialRuntimeScope({
+      permanentHome: codexHome,
+      diagnosticOutput: new PassThrough(),
+      recovery: { delaysMs: [5] },
+      createBackend: (): OwnedOfficialBackend => {
+        const exit = Promise.withResolvers<OfficialAppServerExit>();
+        const connections: OfficialAppServerConnection[] = [];
+        generations.push({ exit, connections });
+        return {
+          closed: exit.promise,
+          async start() {},
+          async connect() {
+            const conn = createConnection();
+            connections.push(conn);
+            return conn;
+          },
+          async stop() {
+            for (const conn of connections) conn.close();
+            exit.resolve({ code: 0, signal: null });
+          },
+        };
+      },
+    });
+
+    await scope.start();
+    let api: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      mappingStoreDirectory,
+      officialRuntimeScope: scope,
+      onDelegationApi(value) {
+        api = value;
+        return undefined;
+      },
+    });
+    try {
+      await fixture.ready;
+      if (!api) throw new Error("Missing delegation API");
+
+      // Desktop sends initialize once against generation 1.
+      writeRequest(fixture.desktopInput, {
+        id: 901,
+        method: "initialize",
+        params: { clientInfo: { name: "codex_desktop", version: "synthetic" } },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 901));
+      writeRequest(fixture.desktopInput, { method: "initialized" });
+
+      await fixture.mappingStore.createProvisional({
+        hostThreadId: hostThreadIdSchema.parse("legacy-parent"),
+        createRequestId: "legacy-parent",
+        harnessId: harnessIdSchema.parse("pi"),
+        cwd: repoDir,
+        title: "Legacy Parent",
+        transportModelId: "codexhost/pi-native",
+        ephemeral: false,
+        historyMode: "paginated",
+      });
+
+      // Crash generation 1 and wait for automatic recovery into generation 2 without Desktop re-initializing.
+      generations[0]?.exit.resolve({ code: 1, signal: null });
+      await vi.waitFor(() => {
+        expect(scope.owner.generation).toBe(2);
+        expect(scope.gate.phase).toBe("ready");
+      });
+
+      const inheritedChild = await api.start({
+        harnessId: "pi",
+        parentThreadId: "legacy-parent",
+        task: "delegate after backend recovery",
+        cwd: path.resolve("/scratch/after-recovery"),
+      });
+      expect(
+        (await fixture.mappingStore.getThread(hostThreadIdSchema.parse(inheritedChild.threadId)))
+          ?.projectId,
+      ).toBe("project-dolibarr");
+
+      const otherProjectChild = await api.start({
+        harnessId: "pi",
+        parentThreadId: "legacy-parent",
+        task: "delegate into native-only project B after recovery",
+        cwd: nativeOnlyRoot,
+      });
+      expect(
+        (await fixture.mappingStore.getThread(hostThreadIdSchema.parse(otherProjectChild.threadId)))
+          ?.projectId,
+      ).toBeUndefined();
+    } finally {
+      fixture.host.close();
+      await fixture.running;
+      await scope.close();
+      rmSync(mappingStoreDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects native delegation when its parent's project cannot be read", async () => {
+    let api: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi(value) {
+        api = value;
+        return undefined;
+      },
+    });
+    try {
+      await fixture.ready;
+      if (!api) throw new Error("Missing delegation API");
+      const pending = api.start({
+        harnessId: "codex",
+        task: "Review",
+        parentThreadId: "parent-thread",
+        cwd: "/synthetic",
+      });
+      const request = await readJsonLine(fixture.official.stdin);
+      expect(request.method).toBe("thread/read");
+      const rejected = expect(pending).rejects.toMatchObject({ code: "DELEGATION_FAILED" });
+      fixture.official.stdout.write(
+        JSON.stringify({ id: request.id, error: { code: -32000, message: "Parent unavailable" } }) +
+          "\n",
+      );
+      await rejected;
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
   it("delegates to native Codex through brokered official requests without echoing internal responses", async () => {
     let delegationApi: DelegationControlApi | undefined;
     const fixture = createFixture({
@@ -1164,12 +2482,13 @@ describe("AppServerHost HarnessAdapter projection", () => {
       parentThreadId: "parent-thread",
       requestId: "native-request-1",
     });
-    await answerOfficialParentCwd(fixture, "parent-thread", "Main review");
+    await answerOfficialParentCwd(fixture, "parent-thread", "Main review", " project-a ");
     const threadStart = await readJsonLine(fixture.official.stdin);
     expect(threadStart).toMatchObject({
       method: "thread/start",
       params: {
-        cwd: "/synthetic",
+        cwd: path.resolve("/synthetic"),
+        projectId: "project-a",
         approvalPolicy: "never",
         sandbox: "danger-full-access",
       },
@@ -1177,7 +2496,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     fixture.official.stdout.write(
       `${JSON.stringify({ id: threadStart.id, result: { thread: { id: "native-child" } } })}\n`,
     );
-    await answerOfficialChildName(fixture, "Auth review · Main review");
+    await answerOfficialChildName(fixture, "Auth review");
     const turnStart = await readJsonLine(fixture.official.stdin);
     expect(turnStart).toMatchObject({
       method: "turn/start",
@@ -1224,8 +2543,30 @@ describe("AppServerHost HarnessAdapter projection", () => {
       parentThreadId: "parent-thread",
       requestId: "native-request-1",
     });
-    await answerOfficialParentCwd(fixture, "parent-thread", "Renamed parent");
-    await expect(duplicate).resolves.toMatchObject({ threadId: "native-child" });
+    const duplicateRead = await readJsonLine(fixture.official.stdin);
+    expect(duplicateRead).toMatchObject({
+      method: "thread/read",
+      params: { threadId: "native-child", includeTurns: true },
+    });
+    fixture.official.stdout.write(
+      `${JSON.stringify({
+        id: duplicateRead.id,
+        result: { thread: { id: "native-child", turns: [{ id: "native-turn" }] } },
+      })}\n`,
+    );
+    await expect(duplicate).resolves.toMatchObject({
+      threadId: "native-child",
+      turnId: "native-turn",
+    });
+    await expect(
+      delegationApi.start({
+        harnessId: "codex",
+        task: "different task",
+        cwd: "/synthetic",
+        parentThreadId: "parent-thread",
+        requestId: "native-request-1",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     expect(fixture.official.stdin.readableLength).toBe(0);
 
     const implicitPending = delegationApi.start({
@@ -1251,7 +2592,6 @@ describe("AppServerHost HarnessAdapter projection", () => {
       cwd: "/synthetic",
       parentThreadId: "parent-thread",
     });
-    await answerOfficialParentCwd(fixture);
     await expect(implicitDuplicate).resolves.toMatchObject({ threadId: "implicit-child" });
     expect(fixture.official.stdin.readableLength).toBe(0);
     await stopFixture(fixture);
@@ -1325,11 +2665,6 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const threadStart = await readJsonLine(fixture.official.stdin);
     fixture.official.stdout.write(
       `${JSON.stringify({ id: threadStart.id, result: { thread: { id: "native-child" } } })}\n`,
-    );
-    await answerOfficialChildName(fixture);
-    const turnStart = await readJsonLine(fixture.official.stdin);
-    fixture.official.stdout.write(
-      `${JSON.stringify({ id: turnStart.id, result: { turn: { id: "native-turn" } } })}\n`,
     );
     const deletion = await readJsonLine(fixture.official.stdin);
     expect(deletion).toMatchObject({
@@ -1495,7 +2830,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
       environment: {
         CODEXHOST_CLI_PATH: "/opt/codexhost",
         CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:43123",
-        CODEXHOST_RUNTIME_TOKEN: "token",
+        CODEXHOST_RUNTIME_TOKEN: boundDelegationToken("token", threadId),
         CODEXHOST_THREAD_ID: threadId,
       },
     });
@@ -1612,6 +2947,18 @@ describe("AppServerHost HarnessAdapter projection", () => {
       for (const line of chunk.toString("utf8").split("\n")) {
         if (!line) continue;
         const message = JSON.parse(line) as JsonObject;
+        if (message.method === "account/read") {
+          fixture.official.stdout.write(
+            `${JSON.stringify({
+              id: message.id,
+              result: {
+                requiresOpenaiAuth: true,
+                account: { type: "chatgpt", email: "a@example.com", accountId: "account-a" },
+              },
+            })}\n`,
+          );
+          continue;
+        }
         if (message.method !== "account/rateLimits/read") continue;
         fixture.official.stdout.write(
           `${JSON.stringify({
@@ -1774,6 +3121,22 @@ describe("AppServerHost HarnessAdapter projection", () => {
           accounts: [],
         }),
       },
+    });
+    fixture.official.stdin.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").split("\n")) {
+        if (!line) continue;
+        const message = JSON.parse(line) as JsonObject;
+        if (message.method !== "account/read") continue;
+        fixture.official.stdout.write(
+          `${JSON.stringify({
+            id: message.id,
+            result: {
+              requiresOpenaiAuth: true,
+              account: { type: "chatgpt", email: "a@example.com", accountId: "account-a" },
+            },
+          })}\n`,
+        );
+      }
     });
     fixture.official.stdout.write(
       `${JSON.stringify({
@@ -2050,6 +3413,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const turnId = await startPiTurn(fixture, threadId, 48);
     const session = fixture.adapter.sessions[0];
     if (!session) throw new Error("Fake Pi Session was not opened");
+    const close = vi.spyOn(session, "close");
     await fixture.collector.waitFor((message) => turnEvent(message, "turn/started", turnId));
     const before = await fixture.mappingStore.getThread(hostThreadIdSchema.parse(threadId));
 
@@ -2077,6 +3441,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     session.appendText("still running after archive");
     session.succeedTurn();
     await fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", turnId));
+    expect(close).not.toHaveBeenCalled();
 
     writeRequest(fixture.desktopInput, {
       id: 50,
@@ -2366,6 +3731,47 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
+  it("resolves an official Item anchor on the first history request after a Turn completes", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startExternalThread(fixture, "codexhost/pi-native", 1, {
+        historyMode: "paginated",
+      });
+      const turnId = await completePiTurn(fixture, threadId, 2);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Fake Pi Session was not opened");
+      const snapshot = session.persistedSnapshot();
+      const turn = snapshot.turns[0];
+      if (!turn) throw new Error("Fake Pi Session did not persist the Turn");
+      // This Item exists in native history but was not streamed to the Host.
+      const itemId = hostItemIdSchema.parse("native-history-anchor");
+      turn.items.push({
+        item: { type: "agentMessage", itemId, text: "native follow-up" },
+        outcome: { status: "succeeded" },
+      });
+      vi.spyOn(session, "readSnapshot").mockResolvedValue({ ok: true, value: snapshot });
+
+      writeRequest(fixture.desktopInput, {
+        id: 3,
+        method: "thread/items/list",
+        params: { threadId, turnId, sortDirection: "desc", cursor: { type: "item", itemId } },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 3)),
+      ).resolves.toMatchObject({
+        result: {
+          data: [
+            { turnId, item: { type: "agentMessage", text: "answer 2" } },
+            { turnId, item: { type: "userMessage" } },
+          ],
+          nextCursor: null,
+        },
+      });
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
   it("selects an existing Pi Thread Model from ordered Session state", async () => {
     const fixture = createFixture();
     const officialWrite = vi.fn();
@@ -2377,7 +3783,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     writeRequest(fixture.desktopInput, {
       id: 31,
       method: "codexhost/thread/model/select",
-      params: { threadId, model },
+      params: jsonObjectSchema.parse({ threadId, model }),
     });
     await expect(
       fixture.collector.waitFor((message) => requestId(message, 31)),

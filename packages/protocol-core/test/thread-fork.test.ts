@@ -47,6 +47,13 @@ describe("Codex thread/fork protocol boundary", () => {
         params: { threadId: "thread-1", beforeTurnId: "turn-2" },
       }),
     ).toMatchObject({ beforeTurnId: "turn-2", excludeTurns: false });
+    expect(
+      decodeThreadForkRequest({
+        id: 4,
+        method: "thread/fork",
+        params: { threadId: "thread-1", attachToSource: true, excludeTurns: true },
+      }),
+    ).toMatchObject({ attachToSource: true, excludeTurns: true });
     expect(decodeThreadForkRequest({ id: 3, method: "thread/read", params: {} })).toBeNull();
   });
 
@@ -65,6 +72,13 @@ describe("Codex thread/fork protocol boundary", () => {
         params: { threadId: "thread-1", excludeTurns: "yes" },
       }),
     ).toThrow("excludeTurns must be boolean");
+    expect(() =>
+      decodeThreadForkRequest({
+        id: 3,
+        method: "thread/fork",
+        params: { threadId: "thread-1", attachToSource: true, ephemeral: true },
+      }),
+    ).toThrow("cannot combine attachToSource with ephemeral");
   });
 
   it("decodes the current paginated thread/revert boundary", () => {
@@ -124,17 +138,174 @@ describe("Codex thread/fork protocol boundary", () => {
     ).toEqual({ code: -32080, message: "External Fork Checkpoint is unavailable" });
   });
 
-  it("maps missing Harness configuration without exposing native diagnostics", () => {
+  it("retains sanitized, bounded resume failure diagnostics without leaking secrets or home paths", () => {
+    const bearerToken = "fake-bearer-token-1";
+    const mapped = mapExternalThreadHarnessError(
+      {
+        code: "nativeFailure",
+        message: "session/load failed: api_key=fixture-value-123",
+        retryable: true,
+        stderrTail: `Authorization: Bearer ${bearerToken} path=/Users/alice/.doubao/session.log`,
+      },
+      "resume",
+    );
+    expect(mapped).toMatchObject({
+      code: -32076,
+      message: "External Thread resume failed",
+    });
+    expect(mapped.diagnostic).toContain("message: session/load failed: api_key=[redacted]");
+    expect(mapped.diagnostic).toContain("stderr: Authorization: [redacted]");
+    expect(mapped.diagnostic).toContain("[home]/.doubao/session.log");
+    expect(mapped.diagnostic).not.toContain("fixture-value-123");
+    expect(mapped.diagnostic).not.toContain(bearerToken);
+    expect(mapped.diagnostic).not.toContain("/Users/alice");
+
+    const long = mapExternalThreadHarnessError(
+      {
+        code: "processExited",
+        message: `prefix-${"m".repeat(600)}`,
+        retryable: false,
+        stderrTail: `${"s".repeat(600)}-stderr-tail`,
+      },
+      "resume",
+    );
+    const diagnostic = long.diagnostic ?? "";
+    expect(diagnostic).toContain("message: prefix-");
+    expect(diagnostic).not.toContain("m".repeat(400));
+    expect(diagnostic).toContain("… | stderr:");
+    expect(diagnostic.endsWith("-stderr-tail")).toBe(true);
+    expect(diagnostic.length).toBeLessThanOrEqual(800);
+  });
+
+  it.each([
+    [
+      "quoted JSON credential",
+      JSON.stringify({ access_token: `synthetic-access-${"X".repeat(450)}` }),
+      /synthetic-access|X{8,}/u,
+    ],
+    [
+      "URL parameter",
+      `redirect to https://example.invalid/session?state=${"Q".repeat(450)}`,
+      /Q{8,}/u,
+    ],
+  ] as const)(
+    "redacts a long %s in stderr before taking its tail",
+    (_label, stderrTail, secret) => {
+      const mapped = mapExternalThreadHarnessError(
+        { code: "nativeFailure", message: "session/load failed", retryable: true, stderrTail },
+        "resume",
+      );
+      expect(mapped.diagnostic).not.toMatch(secret);
+      expect(mapped.diagnostic).toContain("[redacted]");
+    },
+  );
+
+  it.each([
+    [
+      "quoted Windows path",
+      '"C:\\Users\\Synthetic Person\\.doubao\\session.log"',
+      "[home]\\.doubao\\session.log",
+    ],
+    [
+      "quoted macOS path",
+      '"/Users/Synthetic Person/.doubao/session.log"',
+      "[home]/.doubao/session.log",
+    ],
+    [
+      "JSON-escaped Windows path",
+      JSON.stringify({ path: "C:\\Users\\Synthetic Person\\.doubao\\session.log" }),
+      '{"path":"[home]\\\\.doubao\\\\session.log"}',
+    ],
+    [
+      "tail of a long stderr",
+      `${"x".repeat(600)} "C:\\Users\\Synthetic Person\\.doubao\\session.log"`,
+      "[home]\\.doubao\\session.log",
+    ],
+    [
+      "double-quoted Windows path with an apostrophe",
+      `"C:\\Users\\Synthetic O'Connor\\.doubao\\session.log"`,
+      `"[home]\\.doubao\\session.log"`,
+    ],
+    [
+      "JSON-escaped Windows path with an apostrophe",
+      JSON.stringify({ path: "C:\\Users\\Synthetic O'Connor\\.doubao\\session.log" }),
+      `{"path":"[home]\\\\.doubao\\\\session.log"}`,
+    ],
+    [
+      "double-quoted Windows path with consecutive spaces",
+      '"C:\\Users\\Synthetic  Person\\.doubao\\session.log"',
+      '"[home]\\.doubao\\session.log"',
+    ],
+    [
+      "unquoted Windows path with an apostrophe",
+      "C:\\Users\\Synthetic O'Connor\\.doubao\\session.log",
+      "[home]\\.doubao\\session.log",
+    ],
+    [
+      "unquoted macOS path with consecutive spaces",
+      "/Users/Synthetic  Person/.doubao/session.log",
+      "[home]/.doubao/session.log",
+    ],
+  ] as const)("redacts a spaced home directory (%s)", (_label, stderrTail, expected) => {
+    const mapped = mapExternalThreadHarnessError(
+      { code: "nativeFailure", message: "session/load failed", retryable: true, stderrTail },
+      "resume",
+    );
+    expect(mapped.diagnostic).toContain(expected);
+    expect(mapped.diagnostic).not.toContain("Synthetic");
+    expect(mapped.diagnostic).not.toContain("O'Connor");
+    expect(mapped.diagnostic).not.toContain("Connor");
+    expect(mapped.diagnostic).not.toContain("Person");
+  });
+
+  it("distinguishes Harness setup failures without exposing native diagnostics", () => {
+    for (const [code, message] of [
+      ["notInstalled", "External Harness CLI is not installed. Install it and retry."],
+      [
+        "authenticationRequired",
+        "External Harness requires authentication. Sign in to its CLI and retry.",
+      ],
+      [
+        "configurationRequired",
+        "External Harness requires configuration. Check its CLI settings and retry.",
+      ],
+    ] as const) {
+      expect(
+        mapExternalThreadHarnessError(
+          { code, message: "private credentials and native configuration", retryable: false },
+          "create",
+        ),
+      ).toEqual({ code: -32077, message });
+    }
     expect(
       mapExternalThreadHarnessError(
-        {
-          code: "configurationRequired",
-          message: "private model configuration",
-          retryable: false,
-        },
-        "create",
+        { code: "rateLimited", message: "private rate-limit detail", retryable: true },
+        "turn",
       ),
-    ).toEqual({ code: -32077, message: "External Harness is unavailable" });
+    ).toEqual({ code: -32077, message: "External Harness rate limit reached" });
+    expect(
+      mapExternalThreadHarnessError(
+        { code: "quotaExhausted", message: "private quota detail", retryable: true },
+        "turn",
+      ),
+    ).toEqual({ code: -32077, message: "External Harness quota exhausted" });
+  });
+
+  it("explains a busy native resume without exposing diagnostics or changing active-Turn errors", () => {
+    const error = {
+      code: "sessionBusy" as const,
+      message: "private native Session path and diagnostics",
+      retryable: true,
+    };
+    expect(mapExternalThreadHarnessError(error, "resume")).toEqual({
+      code: -32072,
+      message:
+        "External Native Session is busy. Close it in the other client or wait for its active operation to finish, then retry.",
+    });
+    expect(mapExternalThreadHarnessError(error, "turn")).toEqual({
+      code: -32072,
+      message: "External Thread has an active operation",
+    });
   });
 
   it("builds the paginated ThreadRevertResponse without embedding history", () => {

@@ -20,6 +20,10 @@ export class KiroTurnOutput {
   #message: Extract<HostItem, { type: "agentMessage" }> | undefined;
   #messageId: string | undefined;
   #messageIndex = 0;
+  #reasoning: Extract<HostItem, { type: "reasoning" }> | undefined;
+  #reasoningId: string | undefined;
+  #reasoningIndex = 0;
+  #reasoningBuffer = "";
   #finished = false;
   readonly #text = new KiroVisibleText();
   #leadingWhitespace = "";
@@ -35,6 +39,20 @@ export class KiroTurnOutput {
   }
 
   #complete(item: HostItem, outcome: HostItemOutcome): void {
+    if (item.type === "subagentDelegation") {
+      item = {
+        ...item,
+        subagents: item.subagents.map((child) => ({
+          ...child,
+          status:
+            outcome.status === "cancelled"
+              ? "interrupted"
+              : outcome.status === "failed"
+                ? "failed"
+                : child.status,
+        })),
+      };
+    }
     this.emit({
       kind: "event",
       event: {
@@ -43,6 +61,25 @@ export class KiroTurnOutput {
         snapshot: { item, outcome },
       },
     });
+    if (item.type === "subagentDelegation")
+      for (const child of item.subagents)
+        if (child.nativeSubagentId) {
+          this.emit({
+            kind: "event",
+            event: {
+              type: "subagent.state.changed",
+              nativeSubagentId: child.nativeSubagentId,
+              status: child.status,
+            },
+          });
+          this.emit({
+            kind: "event",
+            event: {
+              type: "subagent.transcript.changed",
+              nativeSubagentId: child.nativeSubagentId,
+            },
+          });
+        }
   }
 
   #completeMessage(outcome: HostItemOutcome, phase: "commentary" | "final_answer"): void {
@@ -51,6 +88,42 @@ export class KiroTurnOutput {
     this.#message = undefined;
     this.#messageId = undefined;
     this.#leadingWhitespace = "";
+  }
+
+  #completeReasoning(outcome: HostItemOutcome): void {
+    if (this.#reasoning) this.#complete(this.#reasoning, outcome);
+    this.#reasoning = undefined;
+    this.#reasoningId = undefined;
+    this.#reasoningBuffer = "";
+  }
+
+  #appendReasoning(text: string): void {
+    if (!text) return;
+    if (!this.#reasoning) {
+      text = this.#reasoningBuffer + text;
+      // Match history.ts: ignore whitespace or ellipsis-only placeholders until real thought arrives.
+      if (!text.trim() || /^[.\s\u2026]+$/u.test(text)) {
+        this.#reasoningBuffer = text;
+        return;
+      }
+      this.#reasoningBuffer = "";
+      this.#reasoning = {
+        type: "reasoning",
+        itemId: hostItemIdSchema.parse(`reasoning-${this.turnId}-${this.#reasoningIndex++}`),
+        text: "",
+      };
+      this.#start(this.#reasoning);
+    }
+    this.#reasoning = { ...this.#reasoning, text: this.#reasoning.text + text };
+    this.emit({
+      kind: "event",
+      event: {
+        type: "item.updated",
+        turnId: this.turnId,
+        itemId: this.#reasoning.itemId,
+        update: { type: "text.append", text },
+      },
+    });
   }
 
   #fileOutput(tool: ToolState, content: unknown, outcome?: HostItemOutcome): void {
@@ -117,7 +190,19 @@ export class KiroTurnOutput {
 
   accept(event: KiroTransportEvent): void {
     if (this.#finished) return;
-    if (event.type === "agent.text") {
+    if (event.type === "agent.thought") {
+      this.#completeMessage({ status: "succeeded" }, "commentary");
+      if (
+        event.messageId !== undefined &&
+        this.#reasoningId !== undefined &&
+        event.messageId !== this.#reasoningId
+      ) {
+        this.#completeReasoning({ status: "succeeded" });
+      }
+      if (event.messageId !== undefined) this.#reasoningId = event.messageId;
+      this.#appendReasoning(event.text);
+    } else if (event.type === "agent.text") {
+      this.#completeReasoning({ status: "succeeded" });
       if (
         event.messageId !== undefined &&
         this.#messageId !== undefined &&
@@ -131,7 +216,10 @@ export class KiroTurnOutput {
       const previous = this.#tools.get(event.callId);
       // A completion without a start belongs to Session initialization, not this Prompt.
       if (previous?.done || (!previous && event.type === "tool.update")) return;
-      if (!previous) this.#completeMessage({ status: "succeeded" }, "commentary");
+      if (!previous) {
+        this.#completeReasoning({ status: "succeeded" });
+        this.#completeMessage({ status: "succeeded" }, "commentary");
+      }
       const merged = {
         ...previous?.event,
         ...Object.fromEntries(
@@ -148,6 +236,21 @@ export class KiroTurnOutput {
       const tool: ToolState = { ...previous, event: merged, item, done };
       this.#tools.set(event.callId, tool);
       if (!done) {
+        if (
+          previous?.item.type === "subagentDelegation" &&
+          item.type === "subagentDelegation" &&
+          JSON.stringify(previous.item.subagents) !== JSON.stringify(item.subagents)
+        ) {
+          this.emit({
+            kind: "event",
+            event: {
+              type: "item.updated",
+              turnId: this.turnId,
+              itemId: item.itemId,
+              update: { type: "subagents.replace", subagents: item.subagents },
+            },
+          });
+        }
         this.#fileOutput(tool, event.content);
         return;
       }
@@ -166,6 +269,7 @@ export class KiroTurnOutput {
   finish(outcome: TurnOutcome): void {
     if (this.#finished) return;
     this.#finished = true;
+    this.#completeReasoning(outcome);
     this.#completeMessage(outcome, outcome.status === "succeeded" ? "final_answer" : "commentary");
     for (const tool of this.#tools.values()) {
       if (!tool.done) {

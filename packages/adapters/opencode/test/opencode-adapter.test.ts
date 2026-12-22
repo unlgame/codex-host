@@ -16,6 +16,7 @@ import type {
 } from "@opencode-ai/sdk/v2";
 import type { HarnessOutput, HarnessSession } from "@codexhost/harness-adapter";
 import {
+  harnessModelRefSchema,
   hostTurnIdSchema,
   nativeCheckpointRefSchema,
   nativeSessionRefSchema,
@@ -30,6 +31,7 @@ import {
   type OpenCodeProviderCatalog,
 } from "../src/model-catalog.js";
 import { OpenCodeAdapter, type OpenCodeAdapterDependencies } from "../src/opencode-adapter.js";
+import { OpenCodeAdapter as VersionedOpenCodeAdapter } from "../src/versioned-adapter.js";
 import type {
   OpenCodePromptInput,
   OpenCodeTransport,
@@ -726,7 +728,7 @@ describe("OpenCode HarnessAdapter", () => {
 
   it("opens the SDK Session with native configuration and selectable permissions", async () => {
     const transport = new FakeOpenCodeTransport();
-    const adapter = new OpenCodeAdapter(
+    const adapter = new VersionedOpenCodeAdapter(
       {},
       {
         createConnection: () => ({
@@ -738,7 +740,15 @@ describe("OpenCode HarnessAdapter", () => {
         randomUUID: () => "uuid-1",
       },
     );
-    const model = encodeOpenCodeModelRef({ providerID: "provider-1", modelID: "model-1" });
+    const model = harnessModelRefSchema.parse({ id: "provider-1/model-1" });
+    const inspected = await adapter.inspect({ cwd });
+    if (inspected.status !== "ready") throw new Error(inspected.error.message);
+    const saved = harnessModelRefSchema.parse({
+      id: "opencode-model-v1.WyJwcm92aWRlci0xIiwibW9kZWwtMSJd",
+    });
+    expect(adapter.normalizeStoredModelRef(saved, structuredClone(inspected.catalog))).toEqual(
+      model,
+    );
     const thinkingOptionId = encodeOpenCodeVariant("high");
     const opened = await adapter.open({ kind: "create", cwd, model, thinkingOptionId });
     if (!opened.ok) throw new Error(opened.error.message);
@@ -875,7 +885,7 @@ describe("OpenCode HarnessAdapter", () => {
   it("applies dynamic Model and Thinking selection to the next native prompt", async () => {
     const { adapter, session, transport } = await openFixture();
     const iterator = session.outputs[Symbol.asyncIterator]();
-    const model = encodeOpenCodeModelRef({ providerID: "provider-1", modelID: "model-1" });
+    const model = harnessModelRefSchema.parse({ id: "provider-1/model-1" });
     const thinkingOptionId = encodeOpenCodeVariant("high");
 
     await session.execute(turn("in-progress", "before switching"));
@@ -949,6 +959,54 @@ describe("OpenCode HarnessAdapter", () => {
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 20)),
     ]);
     expect(settled).toBe(false);
+    await session.close();
+    await adapter.close();
+  });
+
+  it("refreshes the OpenCode Provider catalog once when selecting a newly added Model", async () => {
+    const transport = new FakeOpenCodeTransport();
+    const { adapter, session } = await openFixture(transport);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    const updatedCatalog = providerCatalog();
+    const addedProvider = updatedCatalog.all[0];
+    if (!addedProvider) throw new Error("Missing synthetic provider");
+    const baseModel = addedProvider.models["model-1"];
+    if (!baseModel) throw new Error("Missing synthetic base model");
+    addedProvider.models["model-added"] = {
+      ...baseModel,
+      id: "model-added",
+      api: { ...baseModel.api, id: "model-added" },
+      name: "Added Model",
+      variants: { high: {} },
+    };
+    const providersSpy = vi.spyOn(transport, "providers").mockResolvedValue(updatedCatalog);
+
+    const addedRef = encodeOpenCodeModelRef({
+      providerID: addedProvider.id,
+      modelID: "model-added",
+    });
+    await expect(session.execute({ type: "model.select", model: addedRef })).resolves.toEqual({
+      ok: true,
+      value: { completed: true },
+    });
+    expect(providersSpy).toHaveBeenCalledTimes(1);
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "session.state.changed",
+      state: { effectiveModel: addedRef },
+    });
+
+    // A genuinely invalid Model refreshes at most once and returns invalidRequest.
+    const missingRef = encodeOpenCodeModelRef({
+      providerID: addedProvider.id,
+      modelID: "does-not-exist",
+    });
+    await expect(
+      session.execute({ type: "model.select", model: missingRef }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: "invalidRequest" },
+    });
+    expect(providersSpy).toHaveBeenCalledTimes(2);
     await session.close();
     await adapter.close();
   });
@@ -1032,6 +1090,218 @@ describe("OpenCode HarnessAdapter", () => {
     expect(await nextEvent(iterator)).toMatchObject({ type: "item.completed" });
     expect(await nextEvent(iterator)).toMatchObject({ type: "turn.completed" });
     expect(transport.summarizeCalls).toEqual(["session-1"]);
+    await session.close();
+    await adapter.close();
+  });
+
+  it("completes auto contextCompaction on session.compacted and fallback parts before turn end", async () => {
+    const { adapter, session, transport } = await openFixture();
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    const active = turn("auto-compact");
+    await session.execute(active);
+    expect(await nextEvent(iterator)).toMatchObject({ type: "turn.started" });
+    const prompt = transport.promptCalls.at(-1)!;
+
+    transport.status = { type: "busy" };
+    transport.emit({
+      id: "busy-1",
+      type: "session.status",
+      properties: { sessionID: "session-1", status: transport.status },
+    });
+    const assistant = assistantMessage("assistant-live", prompt.messageID);
+    assistant.info.time = { created: 2 };
+    delete assistant.info.finish;
+    transport.emit({
+      id: "assistant-1",
+      type: "message.updated",
+      properties: { sessionID: "session-1", info: assistant.info },
+    });
+
+    const compact1: Part = {
+      id: "compact-1",
+      sessionID: "session-1",
+      messageID: "assistant-live",
+      type: "compaction",
+      auto: true,
+    };
+    transport.emit({
+      id: "part-compact-1",
+      type: "message.part.updated",
+      properties: { part: compact1 },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "contextCompaction", itemId: "compact-1" },
+    });
+
+    // Native session.compacted settles compact-1 immediately while the turn keeps running.
+    transport.emit({
+      id: "compacted-1",
+      type: "session.compacted",
+      properties: { sessionID: "session-1" },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: { type: "contextCompaction", itemId: "compact-1" },
+        outcome: { status: "succeeded" },
+      },
+    });
+
+    const editTool: Part = {
+      id: "tool-edit-1",
+      sessionID: "session-1",
+      messageID: "assistant-live",
+      type: "tool",
+      callID: "call-edit-1",
+      tool: "edit",
+      state: { status: "running", input: { filePath: "a.ts" }, time: { start: 2 } },
+    };
+    transport.emit({
+      id: "part-edit-1",
+      type: "message.part.updated",
+      properties: { part: editTool },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "toolExecution", itemId: "tool-edit-1", toolName: "edit" },
+    });
+
+    // Fallback: a subsequent new non-compaction Part settles an unfinished compaction even without session.compacted.
+    const compact2: Part = {
+      id: "compact-2",
+      sessionID: "session-1",
+      messageID: "assistant-live",
+      type: "compaction",
+      auto: true,
+    };
+    transport.emit({
+      id: "part-compact-2",
+      type: "message.part.updated",
+      properties: { part: compact2 },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "contextCompaction", itemId: "compact-2" },
+    });
+
+    const textAfter: Part = {
+      id: "text-after-2",
+      sessionID: "session-1",
+      messageID: "assistant-live",
+      type: "text",
+      text: "Continuing after compaction.",
+    };
+    transport.emit({
+      id: "part-text-after-2",
+      type: "message.part.updated",
+      properties: { part: textAfter },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: { type: "contextCompaction", itemId: "compact-2" },
+        outcome: { status: "succeeded" },
+      },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "agentMessage", itemId: "text-after-2" },
+    });
+
+    const completedEdit: Part = {
+      ...editTool,
+      state: {
+        status: "completed",
+        input: { filePath: "a.ts" },
+        output: "ok",
+        title: "edit",
+        metadata: {},
+        time: { start: 2, end: 3 },
+      },
+    };
+    appendTerminal(transport, [compact1, completedEdit, compact2, textAfter]);
+    await completeAfterBusy(transport);
+    const tail = [];
+    for (;;) {
+      const event = await nextEvent(iterator);
+      tail.push(event);
+      if (event.type === "turn.completed") break;
+    }
+    const duplicateCompactionCompletions = tail.filter(
+      (event) =>
+        event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+    );
+    expect(duplicateCompactionCompletions).toEqual([]);
+    await session.close();
+    await adapter.close();
+  });
+
+  it("keeps an unfinished compaction cancelled when the turn is cancelled mid-compaction", async () => {
+    const { adapter, session, transport } = await openFixture();
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    const active = turn("cancel-mid-compact");
+    await session.execute(active);
+    expect(await nextEvent(iterator)).toMatchObject({ type: "turn.started" });
+    const prompt = transport.promptCalls.at(-1)!;
+
+    const assistant = assistantMessage("assistant-live", prompt.messageID);
+    assistant.info.time = { created: 2 };
+    delete assistant.info.finish;
+    transport.emit({
+      id: "assistant-1",
+      type: "message.updated",
+      properties: { sessionID: "session-1", info: assistant.info },
+    });
+    const shellTool: Part = {
+      id: "tool-shell-1",
+      sessionID: "session-1",
+      messageID: "assistant-live",
+      type: "tool",
+      callID: "call-shell-1",
+      tool: "shell",
+      state: {
+        status: "completed",
+        input: { command: "ls" },
+        output: "ok",
+        title: "shell",
+        metadata: {},
+        time: { start: 1, end: 2 },
+      },
+    };
+    const compact: Part = {
+      id: "compact-cancel",
+      sessionID: "session-1",
+      messageID: "assistant-live",
+      type: "compaction",
+      auto: true,
+    };
+    transport.emit({ id: "p1", type: "message.part.updated", properties: { part: shellTool } });
+    expect(await nextEvent(iterator)).toMatchObject({ type: "item.started" });
+    expect(await nextEvent(iterator)).toMatchObject({ type: "item.updated" });
+    expect(await nextEvent(iterator)).toMatchObject({ type: "item.completed" });
+    transport.emit({ id: "p2", type: "message.part.updated", properties: { part: compact } });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "contextCompaction", itemId: "compact-cancel" },
+    });
+
+    assistant.parts.push(shellTool, compact);
+    transport.messages.get("session-1")?.push(assistant);
+    await session.execute({ type: "turn.cancel", turnId: active.turnId });
+    transport.emit({ id: "idle", type: "session.idle", properties: { sessionID: "session-1" } });
+
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: { type: "contextCompaction", itemId: "compact-cancel" },
+        outcome: { status: "cancelled" },
+      },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "turn.completed",
+      outcome: { status: "cancelled" },
+    });
     await session.close();
     await adapter.close();
   });
@@ -1345,6 +1615,127 @@ describe("OpenCode HarnessAdapter", () => {
     },
   );
 
+  it("streams live output when message.updated carries sessionID only on properties.info while isolating other sessions", async () => {
+    const { adapter, session, transport } = await openFixture();
+    const outputs: HarnessOutput[] = [];
+    const consumed = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const legacyMessageUpdated = (id: string, info: AssistantMessage): Event =>
+      ({
+        id,
+        type: "message.updated",
+        properties: { info },
+      }) as Event;
+
+    try {
+      await session.execute(turn("legacy-message-updated-stream"));
+      const promptID = transport.promptCalls.at(-1)?.messageID;
+      if (!promptID) throw new Error("OpenCode prompt has no Message ID");
+
+      // Another session's message.updated without outer properties.sessionID must remain isolated.
+      const otherInfo = assistantMessage("assistant-other", promptID).info;
+      if (otherInfo.role !== "assistant") throw new Error("Expected an Assistant Message");
+      otherInfo.sessionID = "session-other";
+      otherInfo.time = { created: 2 };
+      delete otherInfo.finish;
+      transport.emit(legacyMessageUpdated("assistant-other-stream", otherInfo));
+      transport.emit({
+        id: "part-other-start",
+        type: "message.part.updated",
+        properties: {
+          sessionID: "session-1",
+          part: {
+            id: "part-other",
+            sessionID: "session-1",
+            messageID: "assistant-other",
+            type: "text",
+            text: "leaked",
+            time: { start: 1 },
+          },
+          time: 1,
+        },
+      });
+
+      // Current session's message.updated with sessionID only on properties.info must register for live streaming.
+      const info = assistantMessage("assistant-live", promptID).info;
+      if (info.role !== "assistant") throw new Error("Expected an Assistant Message");
+      info.time = { created: 2 };
+      delete info.finish;
+      transport.emit(legacyMessageUpdated("assistant-live-stream", info));
+
+      const part: Extract<Part, { type: "text" }> = {
+        id: "part-live",
+        sessionID: "session-1",
+        messageID: "assistant-live",
+        type: "text",
+        text: "",
+        time: { start: 1 },
+      };
+      transport.emit({
+        id: "part-live-start",
+        type: "message.part.updated",
+        properties: { sessionID: "session-1", part, time: 1 },
+      });
+      for (const delta of ["hello", " world"]) {
+        transport.emit({
+          id: `delta-${delta}`,
+          type: "message.part.delta",
+          properties: {
+            sessionID: "session-1",
+            messageID: "assistant-live",
+            partID: part.id,
+            field: "text",
+            delta,
+          },
+        });
+      }
+
+      await vi.waitFor(() =>
+        expect(
+          outputs.filter(
+            (output) => output.kind === "event" && output.event.type === "item.updated",
+          ),
+        ).toHaveLength(2),
+      );
+      expect(
+        outputs.some((output) => output.kind === "event" && output.event.type === "turn.completed"),
+      ).toBe(false);
+      expect(
+        outputs.filter((output) => output.kind === "event" && output.event.type === "item.started"),
+      ).toMatchObject([{ event: { item: { type: "agentMessage", itemId: "part-live" } } }]);
+      expect(
+        outputs.filter((output) => output.kind === "event" && output.event.type === "item.updated"),
+      ).toMatchObject([
+        { event: { itemId: "part-live", update: { type: "text.append", text: "hello" } } },
+        { event: { itemId: "part-live", update: { type: "text.append", text: " world" } } },
+      ]);
+
+      transport.emit({
+        id: "part-live-end",
+        type: "message.part.updated",
+        properties: {
+          sessionID: "session-1",
+          part: { ...part, text: "hello world", time: { start: 1, end: 2 } },
+          time: 2,
+        },
+      });
+      appendTerminal(transport, [{ ...part, text: "hello world", time: { start: 1, end: 2 } }]);
+      await completeAfterBusy(transport);
+      await vi.waitFor(() =>
+        expect(
+          outputs.some(
+            (output) => output.kind === "event" && output.event.type === "turn.completed",
+          ),
+        ).toBe(true),
+      );
+    } finally {
+      await session.close();
+      await adapter.close();
+      await consumed;
+    }
+  });
+
   it("waits for Part identity before projecting an early delta", async () => {
     const { adapter, session, transport } = await openFixture();
     const iterator = session.outputs[Symbol.asyncIterator]();
@@ -1649,6 +2040,21 @@ describe("OpenCode HarnessAdapter", () => {
       ok: true,
       value: { turns: [{ input: [{ text: "one" }] }] },
     });
+    vi.spyOn(rollbackTransport, "getMessages").mockRejectedValueOnce(
+      new Error("native transcript unavailable"),
+    );
+    await expect(rollbackFixture.session.readSnapshot()).resolves.toMatchObject({
+      ok: false,
+      error: { code: "nativeFailure", message: "native transcript unavailable" },
+    });
+    rollbackTransport.messages.set("session-fork", [
+      userMessage("user-1", "updated native prompt"),
+      assistantMessage("assistant-1", "user-1"),
+    ]);
+    await expect(rollbackFixture.session.readSnapshot()).resolves.toMatchObject({
+      ok: true,
+      value: { turns: [{ input: [{ text: "updated native prompt" }] }] },
+    });
     expect(rollbackTransport.sessions.get("session-1")?.revert).toBeUndefined();
     expect(rollbackTransport.messages.get("session-1")).toEqual(sourceMessages);
     await rollbackFixture.session.close();
@@ -1905,6 +2311,58 @@ describe("OpenCode HarnessAdapter", () => {
       await adapter.close();
     });
   }
+
+  it("bypasses an in-flight inspection when refresh: true is requested", async () => {
+    const staleGate = Promise.withResolvers<ReturnType<typeof providerCatalog>>();
+    const initialTransport = new FakeOpenCodeTransport();
+    vi.spyOn(initialTransport, "providers").mockImplementation(() => staleGate.promise);
+    const refreshedCatalog = providerCatalog();
+    refreshedCatalog.all[0]!.models["model-2"] = {
+      ...refreshedCatalog.all[0]!.models["model-1"]!,
+      id: "model-2",
+      name: "Model Two",
+    };
+    const refreshedTransport = new FakeOpenCodeTransport();
+    vi.spyOn(refreshedTransport, "providers").mockResolvedValue(refreshedCatalog);
+    const createTransport = vi
+      .fn()
+      .mockReturnValueOnce(initialTransport)
+      .mockReturnValueOnce(refreshedTransport);
+    const adapter = new OpenCodeAdapter(
+      {},
+      {
+        createConnection: () => ({
+          stderrTail: "",
+          client: async () => ({}) as never,
+          close: async () => undefined,
+        }),
+        createTransport,
+        randomUUID: () => "uuid-1",
+      },
+    );
+    const stale = adapter.inspect({ cwd });
+    const refreshed = await adapter.inspect({ cwd, refresh: true });
+    expect(createTransport).toHaveBeenCalledTimes(2);
+    expect(refreshed).toMatchObject({
+      status: "ready",
+      catalog: {
+        models: expect.arrayContaining([
+          expect.objectContaining({ label: "Provider One / Model Two" }),
+        ]),
+      },
+    });
+    staleGate.resolve(providerCatalog());
+    await stale;
+    await expect(adapter.inspect({ cwd })).resolves.toMatchObject({
+      status: "ready",
+      catalog: {
+        models: expect.arrayContaining([
+          expect.objectContaining({ label: "Provider One / Model Two" }),
+        ]),
+      },
+    });
+    await adapter.close();
+  });
 });
 
 function adapterFor(transport: FakeOpenCodeTransport): OpenCodeAdapter {

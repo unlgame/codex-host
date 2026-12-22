@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseHostUsage, parseHostUsageRequest } from "../src/index.js";
+import { nativeUsageForPublication, parseHostUsage, parseHostUsageRequest } from "../src/index.js";
 
 it("preserves and validates declarative Composer countdowns", () => {
   const composerIndicators = [{ kind: "countdown", id: "cache", expiresAtUnix: 1234 }];
@@ -11,6 +11,32 @@ it("preserves and validates declarative Composer countdowns", () => {
 });
 
 describe("Harness Usage", () => {
+  it("publishes only validated native fallback fields, without mutating the Adapter snapshot", () => {
+    const native = {
+      tokenUsageUnknown: true as const,
+      contextUsagePercent: 20,
+      totalCredits: 3,
+      totalCostUsd: 0.1,
+      sessionCacheHitRatePercent: 90,
+      sessionCacheUsage: { inputTokens: 100, cachedInputTokens: 90 },
+    };
+    expect(nativeUsageForPublication(native)).toEqual({
+      contextUsagePercent: 20,
+      totalCredits: 3,
+      totalCostUsd: 0.1,
+    });
+    expect(native).toHaveProperty("tokenUsageUnknown", true);
+    expect(nativeUsageForPublication({ tokenUsageUnknown: true })).toBeNull();
+    expect(nativeUsageForPublication({ cacheHitRatePercent: -1 })).toBeNull();
+    expect(nativeUsageForPublication(null)).toBeNull();
+  });
+  it("accepts explicit unknown tokens alongside independent telemetry but rejects contradictory totals", () => {
+    const usage = { tokenUsageUnknown: true, cacheHitRatePercent: 25 };
+    expect(parseHostUsage(usage)).toEqual(usage);
+    expect(parseHostUsage({ tokenUsageUnknown: true })).toEqual({ tokenUsageUnknown: true });
+    expect(() => parseHostUsage({ tokenUsageUnknown: false })).toThrow();
+    expect(() => parseHostUsage({ tokenUsageUnknown: true, inputTokens: 0 })).toThrow();
+  });
   it("accepts complete normalized session cache totals independently of billing", () => {
     const sessionCacheUsage = { inputTokens: 100, cachedInputTokens: 40 };
     expect(parseHostUsage({ sessionCacheUsage })).toEqual({ sessionCacheUsage });
@@ -29,7 +55,7 @@ describe("Harness Usage", () => {
       expect(() => parseHostUsage({ sessionCacheUsage: invalid })).toThrow();
     }
   });
-  it.each(["outputTokensPerSecond", "apiOutputTokensPerSecond"])(
+  it.each(["outputTokensPerSecond", "apiOutputTokensPerSecond", "sessionOutputTokensPerSecond"])(
     "accepts fractional %s without relaxing token counts",
     (field) => {
       expect(parseHostUsage({ [field]: 42.7 })).toEqual({ [field]: 42.7 });
@@ -158,7 +184,24 @@ describe("Harness Usage request", () => {
     expect(parseHostUsageRequest(base)).toEqual(base);
   });
 
+  it.each([0, 15, 20])(
+    "accepts timed output Tokens within the output total: %i",
+    (timedOutputTokens) => {
+      const request = { ...base, timedOutputTokens, startedAtMs: 1_000, completedAtMs: 2_000 };
+      expect(parseHostUsageRequest(request)).toEqual(request);
+    },
+  );
+
   it.each([
+    { ...base, timedOutputTokens: 15 },
+    { ...base, timedOutputTokens: 15, startedAtMs: 1_000 },
+    { ...base, timedOutputTokens: 15, completedAtMs: 2_000 },
+    ...[-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "15", 21].map((timedOutputTokens) => ({
+      ...base,
+      timedOutputTokens,
+      startedAtMs: 1_000,
+      completedAtMs: 2_000,
+    })),
     { ...base, requestId: "" },
     { ...base, inputTokens: undefined },
     { ...base, outputTokens: -1 },

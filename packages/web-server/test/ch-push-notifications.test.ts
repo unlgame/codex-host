@@ -1,0 +1,509 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import type { HostClientUpdate } from "@codexhost/desktop-control";
+import type { ClientInteraction } from "@codexhost/shared-contracts";
+import {
+  ChPushNotifications,
+  type ChPushNotificationOptions,
+} from "../src/ch-push-notifications.ts";
+import type { PushMessage } from "../src/push.ts";
+import { remoteGroupRoomId } from "../src/groups.ts";
+import { remoteSessionId } from "../src/remote-sessions.ts";
+import { FakeChChannel } from "./support/ch-channel.ts";
+
+function fixture(options?: ChPushNotificationOptions) {
+  const host = new FakeChChannel();
+  const row = host.add("thread/id", "/workspace", "My task");
+  const messages: PushMessage[] = [];
+  const push = {
+    subscriptionCount: 1,
+    async notify(message: PushMessage) {
+      messages.push(message);
+      return 1;
+    },
+  };
+  const notifications = new ChPushNotifications(host.realtime, push, options);
+  const emit = (event: HostClientUpdate) => {
+    for (const listener of host.listeners) listener(event);
+  };
+  return { host, row, push, messages, notifications, emit };
+}
+
+for (const owner of ["external", "codex"])
+  it(`pushes ${owner} completion without any browser or history follower`, async (t) => {
+    const f = fixture();
+    t.after(() => f.notifications.close());
+    if (owner === "codex") f.row.modelProvider = "openai";
+    await delay(0);
+    assert.equal(f.messages.length, 0, "startup must not notify for old history");
+    assert.equal(f.host.snapshots, 0);
+    f.host.changed(f.row.id, "turn/completed");
+    await delay(0);
+    assert.deepEqual(f.messages, [
+      {
+        kind: "turn",
+        title: "My task",
+        body: "已回复",
+        tag: f.row.id,
+        sessionId: f.row.id,
+        url: "./?session=thread%2Fid",
+      },
+    ]);
+    assert.deepEqual(f.host.snapshotOptions, [{ truncateToolOutput: true }]);
+    assert.equal(f.host.answers.length, 0, "notifications must not answer interactions");
+  });
+
+it("reports failures, ignores interrupted turns and deduplicates terminal invalidations", async (t) => {
+  const f = fixture();
+  t.after(() => f.notifications.close());
+  f.row.turns = [{ id: "failed", status: "failed", items: [] }];
+  f.host.changed(f.row.id, "turn/completed");
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.deepEqual(
+    f.messages.map((message) => message.kind),
+    ["error"],
+  );
+  assert.equal(f.messages[0]?.title, "My task");
+  assert.equal(f.messages[0]?.body, "运行失败");
+  f.row.turns = [{ id: "cancelled", status: "interrupted", items: [] }];
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.equal(f.messages.length, 1);
+  f.row.turns = [
+    { id: "failed", status: "failed", items: [] },
+    { id: "next", status: "completed", items: [] },
+    { id: "queued", status: "inProgress", items: [] },
+  ];
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.deepEqual(
+    f.messages.map((message) => message.kind),
+    ["error", "turn"],
+  );
+});
+
+it("delivers restored notifications once per original turn", async (t) => {
+  const f = fixture();
+  t.after(() => f.notifications.close());
+  const emit = (method: string, status: string) =>
+    f.emit({
+      type: "changed",
+      cursor: { epoch: f.host.epoch, sequence: ++f.host.sequence },
+      threadId: f.row.id,
+      method,
+      completedTurn: { id: status, status },
+    });
+  for (const status of ["failed", "completed"]) emit("codexhost/turn/notification", status);
+  await delay(0);
+  assert.deepEqual(
+    f.messages.map(({ kind }) => kind),
+    ["error", "turn"],
+  );
+  emit("turn/completed", "failed");
+  emit("codexhost/turn/notification", "completed");
+  await delay(0);
+  assert.equal(f.messages.length, 2);
+});
+
+it("reports the parent's failure if a suppressed success overtakes its snapshot read", async (t) => {
+  const f = fixture();
+  t.after(() => f.notifications.close());
+  const failure = { id: "draft", status: "failed" };
+  const success = { id: "follow-up", status: "completed" };
+  for (const turn of [failure, success]) {
+    f.row.turns.push({ ...turn, items: [] });
+    f.emit({
+      type: "changed",
+      cursor: { epoch: f.host.epoch, sequence: ++f.host.sequence },
+      threadId: f.row.id,
+      method: "turn/completed",
+      completedTurn: turn,
+      ...(turn === success ? { delegationNotificationSuppressed: true } : {}),
+    });
+  }
+  await delay(0);
+  assert.deepEqual(
+    f.messages.map(({ kind }) => kind),
+    ["error"],
+  );
+});
+
+it("keeps pending interactions on delegation-suppressed completions for online and push subscribers", async (t) => {
+  const online: PushMessage[] = [];
+  const f = fixture({ onNotification: (message) => online.push(message) });
+  t.after(() => f.notifications.close());
+  for (const status of ["completed", "failed"] as const) {
+    f.row.turns = [{ id: status, status, items: [] }];
+    f.host.pending =
+      status === "completed"
+        ? [
+            {
+              threadId: f.row.id,
+              requestId: 1,
+              kind: "approval",
+              interaction: { type: "approval", title: "Allow?", actions: [] },
+              request: { method: "item/commandExecution/requestApproval" },
+            },
+          ]
+        : [
+            {
+              threadId: f.row.id,
+              requestId: 2,
+              kind: "question",
+              interaction: { type: "question", title: "Which option?", questions: [] },
+              request: { method: "item/tool/requestUserInput" },
+            },
+          ];
+    f.emit({
+      type: "changed",
+      cursor: { epoch: f.host.epoch, sequence: ++f.host.sequence },
+      threadId: f.row.id,
+      method: "turn/completed",
+      delegationNotificationSuppressed: true,
+    });
+    await delay(0);
+  }
+  assert.deepEqual(
+    f.messages.map(({ kind }) => kind),
+    ["approval", "question"],
+  );
+  assert.deepEqual(online, f.messages);
+});
+
+for (const [method, kind] of [
+  ["item/commandExecution/requestApproval", "approval"],
+  ["item/fileChange/requestApproval", "approval"],
+  ["mcpServer/elicitation/request", "approval"],
+  ["item/tool/requestUserInput", "question"],
+  ["codexhost/thread/questions/updated", "question"],
+] as const)
+  it(`pushes current ${kind} on ${method}, only once per request`, async (t) => {
+    const f = fixture();
+    t.after(() => f.notifications.close());
+    const pending: ClientInteraction = {
+      threadId: f.row.id,
+      requestId: -42,
+      kind,
+      interaction:
+        kind === "approval"
+          ? { type: "approval", title: "Allow command?", actions: [] }
+          : { type: "question", title: "Choose an option", questions: [] },
+      request: { method },
+    };
+    f.host.pending = [pending];
+    f.host.changed(f.row.id, method);
+    f.host.changed(f.row.id, method);
+    await delay(0);
+    assert.equal(f.messages.length, 1);
+    assert.equal(f.messages[0]?.kind, kind);
+    assert.equal(f.messages[0]?.title, "My task");
+    assert.equal(f.messages[0]?.body, kind === "approval" ? "待授权" : "待回答");
+    assert.equal(f.host.answers.length, 0);
+    f.host.pending = [];
+    f.host.changed(f.row.id, method);
+    await delay(0);
+    assert.equal(f.messages.length, 1, "resolved interactions must not notify");
+    f.host.pending = [{ ...pending, requestId: -43 }];
+    f.host.changed(f.row.id, method);
+    await delay(0);
+    assert.equal(f.messages.length, 2);
+  });
+
+it("does not read token deltas or read any state without push subscribers", async (t) => {
+  const f = fixture();
+  t.after(() => f.notifications.close());
+  for (let n = 0; n < 100; n++) f.host.changed(f.row.id);
+  f.push.subscriptionCount = 0;
+  f.host.changed(f.row.id, "turn/completed");
+  f.host.changed(f.row.id, "item/tool/requestUserInput");
+  await delay(0);
+  assert.equal(f.host.snapshots, 0);
+  assert.equal(f.messages.length, 0);
+  f.push.subscriptionCount = 1;
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.equal(f.messages.length, 1);
+});
+
+it("accepts journal replay after reconnect without resending a completed turn", async (t) => {
+  const f = fixture();
+  t.after(() => f.notifications.close());
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  f.emit({ type: "connection", online: false });
+  f.emit({ type: "connection", online: true });
+  const cursor = { epoch: f.host.epoch, sequence: 2 };
+  f.emit({ type: "hello", version: 1, cursor, reset: false });
+  f.emit({ type: "changed", cursor, threadId: f.row.id, method: "turn/completed" });
+  await delay(0);
+  assert.equal(f.messages.length, 1);
+  // A duplicate delivery of the same event must not even read a snapshot.
+  const snapshots = f.host.snapshots;
+  f.emit({ type: "changed", cursor, threadId: f.row.id, method: "turn/completed" });
+  await delay(0);
+  assert.equal(f.host.snapshots, snapshots);
+  f.row.turns.push({ id: "new", status: "completed", items: [] });
+  const next = { epoch: f.host.epoch, sequence: 3 };
+  f.emit({ type: "hello", version: 1, cursor: next, reset: false });
+  f.emit({ type: "changed", cursor: next, threadId: f.row.id, method: "turn/completed" });
+  await delay(0);
+  assert.equal(f.messages.length, 2, "unseen completions in replay still notify");
+});
+
+for (const action of ["disconnect", "epoch", "close"])
+  it(`discards an in-flight snapshot on ${action}`, async (t) => {
+    const f = fixture();
+    t.after(() => f.notifications.close());
+    const gate = Promise.withResolvers<undefined>();
+    f.host.delaySnapshot = () => gate.promise;
+    f.host.changed(f.row.id, "turn/completed");
+    await delay(0);
+    assert.equal(f.host.snapshots, 1);
+    if (action === "disconnect") f.host.connection(false);
+    else if (action === "epoch") {
+      f.host.epoch = randomUUID();
+      f.host.connection(true);
+    } else f.notifications.close();
+    gate.resolve(undefined);
+    await delay(0);
+    assert.equal(f.messages.length, 0);
+    if (action === "close") assert.equal(f.host.listeners.size, 0);
+  });
+
+it("broadcasts deduplicated notifications to online listeners even with zero Web Push subscriptions", async (t) => {
+  const online: PushMessage[] = [];
+  let connectedClients = 0;
+  const f = fixture({
+    onNotification: (message) => online.push(message),
+    hasListeners: () => connectedClients > 0,
+  });
+  t.after(() => f.notifications.close());
+
+  f.push.subscriptionCount = 0;
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.equal(
+    f.host.snapshots,
+    0,
+    "must skip snapshot when neither push nor online listeners exist",
+  );
+  assert.equal(online.length, 0);
+  assert.equal(f.messages.length, 0);
+
+  connectedClients = 1;
+  f.host.changed(f.row.id, "turn/completed");
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.equal(f.messages.length, 0, "must not call push.notify when subscriptionCount is 0");
+  assert.deepEqual(online, [
+    {
+      kind: "turn",
+      title: "My task",
+      body: "已回复",
+      tag: f.row.id,
+      sessionId: f.row.id,
+      url: "./?session=thread%2Fid",
+    },
+  ]);
+
+  f.push.subscriptionCount = 1;
+  f.row.turns.push({ id: "turn-2", status: "failed", items: [] });
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+  assert.equal(online.length, 2);
+  assert.equal(f.messages.length, 1);
+  assert.equal(online[1]?.kind, "error");
+  assert.equal(f.messages[0]?.kind, "error");
+});
+
+it("maps remote Peer notifications with remoteSessionId to avoid local threadId collisions", async (t) => {
+  const online: PushMessage[] = [];
+  const hostId = "remote-peer:peer-42";
+  const f = fixture({
+    onNotification: (message) => online.push(message),
+    hasListeners: () => true,
+    sessionId: (threadId) => remoteSessionId(hostId, threadId),
+  });
+  t.after(() => f.notifications.close());
+  f.push.subscriptionCount = 0;
+
+  f.host.changed(f.row.id, "turn/completed");
+  await delay(0);
+
+  const expectedId = remoteSessionId(hostId, f.row.id);
+  assert.notEqual(expectedId, f.row.id);
+  assert.deepEqual(online, [
+    {
+      kind: "turn",
+      title: "My task",
+      body: "已回复",
+      tag: expectedId,
+      sessionId: expectedId,
+      url: `./?session=${encodeURIComponent(expectedId)}`,
+    },
+  ]);
+});
+
+it("routes group-originated completions to roomId, suppresses silent [[NO_REPLY]], and maps remote rooms", async (t) => {
+  const online: PushMessage[] = [];
+  const hostId = "remote-peer:peer-42";
+  const f = fixture({
+    onNotification: (message) => online.push(message),
+    hasListeners: () => true,
+    sessionId: (threadId) => remoteSessionId(hostId, threadId),
+    roomId: (roomId) => remoteGroupRoomId(hostId, roomId),
+  });
+  t.after(() => f.notifications.close());
+
+  // Pending group turn/completed must wait for group-turn-notification instead of firing a 1:1 push.
+  const seq1 = ++f.host.sequence;
+  f.emit({
+    type: "changed",
+    cursor: { epoch: f.host.epoch, sequence: seq1 },
+    threadId: f.row.id,
+    method: "turn/completed",
+    groupNotificationPending: true,
+  });
+  await delay(0);
+  assert.equal(f.messages.length, 0);
+  assert.equal(online.length, 0);
+
+  // Silent [[NO_REPLY]] settlement suppresses the notification completely.
+  const seq2 = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seq2 },
+    threadId: f.row.id,
+    turnId: "turn-1",
+    roomId: "room-abc",
+    silent: true,
+  });
+  await delay(0);
+  assert.equal(f.messages.length, 0);
+  assert.equal(online.length, 0);
+
+  // Legacy group-turn-notification missing turnId AND failed must not fall back to an older turn.
+  const seqMissingLegacy = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seqMissingLegacy },
+    threadId: f.row.id,
+    turnId: "missing-legacy-turn",
+    roomId: "room-abc",
+    silent: false,
+  });
+  await delay(0);
+  assert.equal(f.messages.length, 0);
+  assert.equal(online.length, 0);
+
+  // Replayed group-turn-notification whose turnId scrolled past the 5-turn turnsPage still
+  // generates exact completed/failed notifications from event.failed and deduplicates by turnId.
+  const seqOverflowDone = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seqOverflowDone },
+    threadId: f.row.id,
+    turnId: "overflow-turn-done",
+    roomId: "room-abc",
+    silent: false,
+    failed: false,
+  });
+  const seqOverflowDoneDup = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seqOverflowDoneDup },
+    threadId: f.row.id,
+    turnId: "overflow-turn-done",
+    roomId: "room-abc",
+    silent: false,
+    failed: false,
+  });
+  const seqOverflowFailed = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seqOverflowFailed },
+    threadId: f.row.id,
+    turnId: "overflow-turn-failed",
+    roomId: "room-abc",
+    silent: false,
+    failed: true,
+  });
+  await delay(0);
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.messages[0]?.kind, "turn");
+  assert.equal(f.messages[0]?.body, "已回复");
+  assert.equal(f.messages[1]?.kind, "error");
+  assert.equal(f.messages[1]?.body, "运行失败");
+  f.messages.length = 0;
+  online.length = 0;
+
+  // Non-silent group reply attaches mapped remote roomId and `./?room=...` URL.
+  f.row.turns.push({ id: "turn-2", status: "completed", items: [] });
+  const seq3 = ++f.host.sequence;
+  f.emit({
+    type: "changed",
+    cursor: { epoch: f.host.epoch, sequence: seq3 },
+    threadId: f.row.id,
+    method: "turn/completed",
+    groupNotificationPending: true,
+  });
+  const seq4 = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seq4 },
+    threadId: f.row.id,
+    turnId: "turn-2",
+    roomId: "room-abc",
+    silent: false,
+  });
+  await delay(0);
+
+  const expectedSessionId = remoteSessionId(hostId, f.row.id);
+  const expectedRoomId = remoteGroupRoomId(hostId, "room-abc");
+  const expectedMessage: PushMessage = {
+    kind: "turn",
+    title: "My task",
+    body: "已回复",
+    tag: expectedSessionId,
+    sessionId: expectedSessionId,
+    roomId: expectedRoomId,
+    url: `./?room=${encodeURIComponent(expectedRoomId)}`,
+  };
+  assert.deepEqual(f.messages, [expectedMessage]);
+  assert.deepEqual(online, [expectedMessage]);
+
+  // Synchronous groupNotificationSuppressed on changed also suppresses without reading snapshot.
+  const snapshotsBefore = f.host.snapshots;
+  const seq5 = ++f.host.sequence;
+  f.emit({
+    type: "changed",
+    cursor: { epoch: f.host.epoch, sequence: seq5 },
+    threadId: f.row.id,
+    method: "turn/completed",
+    groupNotificationSuppressed: true,
+  });
+  await delay(0);
+  assert.equal(f.host.snapshots, snapshotsBefore);
+  assert.equal(f.messages.length, 1);
+
+  // Failed group-turn-notification attaches mapped roomId and `./?room=...` URL.
+  f.row.turns.push({ id: "turn-3", status: "failed", items: [] });
+  const seq6 = ++f.host.sequence;
+  f.emit({
+    type: "group-turn-notification",
+    cursor: { epoch: f.host.epoch, sequence: seq6 },
+    threadId: f.row.id,
+    turnId: "turn-3",
+    roomId: "room-abc",
+    silent: false,
+    failed: true,
+  });
+  await delay(0);
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.messages[1]?.kind, "error");
+  assert.equal(f.messages[1]?.roomId, expectedRoomId);
+  assert.equal(f.messages[1]?.url, `./?room=${encodeURIComponent(expectedRoomId)}`);
+});

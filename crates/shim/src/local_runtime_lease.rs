@@ -1,5 +1,5 @@
-use std::env;
 use std::error::Error;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,14 +9,10 @@ use std::time::{Duration, Instant};
 
 use codexhost_platform::{
     PlatformError, ProcessSnapshot, atomic_replace_file, process_exists, process_snapshot,
-    terminate_process_group_instance, terminate_process_instance,
 };
 use fs2::FileExt;
 
-use crate::process_identity::{
-    RecordedProcessObservation, current_process_snapshot, recorded_process_identity,
-    recorded_process_snapshot,
-};
+use crate::process_identity::{LeaseProcesses, MAPPING_STORE_NODE_STEM, configured_host_node_name};
 
 const OWNER_DIRECTORY_NAME: &str = "local-host-runtime-owner-v1";
 const OWNER_LOCK_NAME: &str = "local-host-runtime-owner.lock";
@@ -58,8 +54,7 @@ enum StoredOwnerRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnerShimState {
     Valid,
-    Missing,
-    Reused,
+    Absent,
     MismatchedExecutable,
 }
 
@@ -114,6 +109,18 @@ impl OwnerRecord {
     }
 }
 
+/// Another live Codex Desktop process owns the local Host Runtime for this data directory.
+#[derive(Debug)]
+pub(crate) struct OtherDesktopOwnsRuntime(String);
+
+impl fmt::Display for OtherDesktopOwnsRuntime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for OtherDesktopOwnsRuntime {}
+
 pub(crate) struct LocalRuntimeLease {
     data_directory: PathBuf,
     directory: PathBuf,
@@ -161,7 +168,10 @@ impl Drop for OwnerMutationLock {
 }
 
 impl LocalRuntimeLease {
-    pub(crate) fn acquire(data_directory: &Path) -> Result<Self, Box<dyn Error>> {
+    fn acquire(
+        data_directory: &Path,
+        processes: &LeaseProcesses<'_>,
+    ) -> Result<Self, Box<dyn Error>> {
         fs::create_dir_all(data_directory)?;
         // Serialize observation, retirement, removal, and publication as one cross-process
         // mutation. Without this lock, a delayed contender can delete a newer contender's lease.
@@ -207,6 +217,7 @@ impl LocalRuntimeLease {
                     if let Err(error) = retire_legacy_mapping_store_owner(
                         data_directory,
                         lease.record.desktop_process_id,
+                        processes,
                     ) {
                         let _ =
                             remove_owner_if_matches(lease_lock, &lease.directory, &lease.record);
@@ -235,7 +246,8 @@ impl LocalRuntimeLease {
                     continue;
                 }
                 StoredOwnerRecord::VersionOne(owner) => {
-                    let Some(owner) = migrate_version_one_owner(&mutation_lock, &directory, owner)?
+                    let Some(owner) =
+                        migrate_version_one_owner(&mutation_lock, &directory, owner, processes)?
                     else {
                         remove_stored_owner_if_matches(&mutation_lock, &directory, &stored_owner)?;
                         continue;
@@ -246,15 +258,15 @@ impl LocalRuntimeLease {
             if owner.process_id == process_id {
                 return Err("current codexhost Shim already owns the local Host Runtime".into());
             }
-            match owner_shim_state(&owner)? {
+            match owner_shim_state(&owner, processes)? {
                 OwnerShimState::Valid => {}
-                OwnerShimState::Missing | OwnerShimState::Reused => {
+                OwnerShimState::Absent => {
                     // A migrated exact record remains authoritative for its child after its Shim
                     // exits, even if the Shim PID has since been reused. Retire that exact child
                     // before admitting a replacement; never signal the absent or reused Shim PID.
                     // The record has no Desktop start identity. Once the verified Shim is gone,
                     // its PID-only parent can be stale or reused and must not block orphan cleanup.
-                    stop_orphaned_owner_child(&owner)?;
+                    stop_orphaned_owner_child(&owner, processes)?;
                     remove_owner_if_matches(&mutation_lock, &directory, &owner)?;
                     continue;
                 }
@@ -267,14 +279,14 @@ impl LocalRuntimeLease {
             }
 
             if is_live_other_desktop(owner.desktop_process_id, desktop_process_id) {
-                return Err(format!(
+                return Err(OtherDesktopOwnsRuntime(format!(
                     "another Codex Desktop process owns the local Host Runtime (Shim PID {}, Desktop PID {})",
                     owner.process_id, owner.desktop_process_id,
-                )
+                ))
                 .into());
             }
 
-            stop_owner(&owner)?;
+            stop_owner(&owner, processes)?;
             remove_owner_if_matches(&mutation_lock, &directory, &owner)?;
         }
     }
@@ -319,6 +331,42 @@ impl Drop for LocalRuntimeLease {
             return;
         };
         let _ = remove_owner_if_matches(&mutation_lock, &self.directory, &self.record);
+    }
+}
+
+pub(crate) enum LocalRuntimeAdmission {
+    Owner(LocalRuntimeLease),
+    OfficialCli(String),
+}
+
+/// Admits this invocation as the local Host Runtime owner, or routes it to the official CLI.
+///
+/// Only Codex Desktop's main app-server may own the local Host Runtime. A caller that is
+/// positively not Desktop, such as an auxiliary service whose Launcher metadata went stale,
+/// must not fail when another live process already owns the Host state: it falls back to the
+/// official CLI like any other Desktop helper. Desktop itself keeps the explicit failure.
+pub(crate) fn admit_local_runtime(
+    data_directory: &Path,
+    desktop_caller: &crate::desktop_invocation::DesktopCaller,
+    current_executable: &Path,
+) -> Result<LocalRuntimeAdmission, Box<dyn Error>> {
+    let host_node_name = configured_host_node_name();
+    let processes = LeaseProcesses::new(current_executable, host_node_name.as_deref());
+    let non_desktop_caller = desktop_caller.is_non_desktop();
+    if non_desktop_caller && let Some(owner) = live_mapping_store_owner(data_directory, &processes)?
+    {
+        return Ok(LocalRuntimeAdmission::OfficialCli(format!(
+            "Host Runtime PID {owner} already owns the Mapping Store"
+        )));
+    }
+    match LocalRuntimeLease::acquire(data_directory, &processes) {
+        Ok(lease) => Ok(LocalRuntimeAdmission::Owner(lease)),
+        Err(error)
+            if non_desktop_caller && error.downcast_ref::<OtherDesktopOwnsRuntime>().is_some() =>
+        {
+            Ok(LocalRuntimeAdmission::OfficialCli(error.to_string()))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -429,7 +477,10 @@ fn executable_file_name_matches(observed: &Path, expected: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_no_live_version_one_child(_owner: &VersionOneOwnerRecord) -> Result<(), Box<dyn Error>> {
+fn ensure_no_live_version_one_child(
+    _owner: &VersionOneOwnerRecord,
+    _processes: &LeaseProcesses<'_>,
+) -> Result<(), Box<dyn Error>> {
     // Released Windows Shims spawn the Host Runtime only after assigning it to their
     // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE Job. Once the Shim process is gone, that child cannot
     // legitimately remain alive; a live process at the PID-only v1 child ID is therefore PID
@@ -438,11 +489,17 @@ fn ensure_no_live_version_one_child(_owner: &VersionOneOwnerRecord) -> Result<()
 }
 
 #[cfg(not(target_os = "windows"))]
-fn ensure_no_live_version_one_child(owner: &VersionOneOwnerRecord) -> Result<(), Box<dyn Error>> {
+fn ensure_no_live_version_one_child(
+    owner: &VersionOneOwnerRecord,
+    processes: &LeaseProcesses<'_>,
+) -> Result<(), Box<dyn Error>> {
     let Some(child_process_id) = owner.child_process_id else {
         return Ok(());
     };
-    if current_process_snapshot(child_process_id)?.is_some() {
+    if processes
+        .child(child_process_id, owner.process_id, None)?
+        .is_some()
+    {
         return Err(format!(
             "version-one local Host Runtime child PID {child_process_id} remains live without a verified Shim process instance; refusing unsafe takeover",
         )
@@ -472,14 +529,14 @@ fn validate_version_one_shim_snapshot(
 fn stabilize_version_one_owner(
     directory: &Path,
     initial: &VersionOneOwnerRecord,
+    processes: &LeaseProcesses<'_>,
 ) -> Result<Option<VersionOneMigrationCandidate>, Box<dyn Error>> {
-    let current_executable = env::current_exe()?;
-    let Some(initial_snapshot) = current_process_snapshot(initial.process_id)? else {
-        ensure_no_live_version_one_child(initial)?;
+    let Some(initial_snapshot) = processes.shim(initial.process_id, None)? else {
+        ensure_no_live_version_one_child(initial, processes)?;
         return Ok(None);
     };
-    if !validate_version_one_shim_snapshot(initial, &initial_snapshot, &current_executable)? {
-        ensure_no_live_version_one_child(initial)?;
+    if !validate_version_one_shim_snapshot(initial, &initial_snapshot, processes.shim_executable)? {
+        ensure_no_live_version_one_child(initial, processes)?;
         return Ok(None);
     }
     if initial.child_process_id.is_some() {
@@ -503,14 +560,17 @@ fn stabilize_version_one_owner(
         {
             return Ok(None);
         }
-        let Some(shim_snapshot) =
-            recorded_process_snapshot(initial_snapshot.id, initial_snapshot.started_at_micros)?
+        let Some(shim_snapshot) = processes.shim(
+            initial_snapshot.id,
+            Some(initial_snapshot.started_at_micros),
+        )?
         else {
-            ensure_no_live_version_one_child(&current)?;
+            ensure_no_live_version_one_child(&current, processes)?;
             return Ok(None);
         };
-        if !validate_version_one_shim_snapshot(&current, &shim_snapshot, &current_executable)? {
-            ensure_no_live_version_one_child(&current)?;
+        if !validate_version_one_shim_snapshot(&current, &shim_snapshot, processes.shim_executable)?
+        {
+            ensure_no_live_version_one_child(&current, processes)?;
             return Ok(None);
         }
         if current.child_process_id.is_some() {
@@ -534,8 +594,9 @@ fn migrate_version_one_owner(
     mutation_lock: &OwnerMutationLock,
     directory: &Path,
     legacy: &VersionOneOwnerRecord,
+    processes: &LeaseProcesses<'_>,
 ) -> Result<Option<OwnerRecord>, Box<dyn Error>> {
-    let Some(candidate) = stabilize_version_one_owner(directory, legacy)? else {
+    let Some(candidate) = stabilize_version_one_owner(directory, legacy, processes)? else {
         return Ok(None);
     };
     let legacy = candidate.record;
@@ -544,19 +605,18 @@ fn migrate_version_one_owner(
     // still provable, and publish both exact instances before sending any signal. Once captured,
     // the child snapshot remains authoritative if the Shim exits and the child is reparented.
     let child_snapshot = match legacy.child_process_id {
-        Some(child_process_id) => match current_process_snapshot(child_process_id)? {
-            Some(snapshot) if snapshot.parent_id == legacy.process_id => Some(snapshot),
-            Some(_) => {
-                return Err(format!(
-                    "live version-one local Host Runtime child PID {child_process_id} no longer belongs to Shim PID {}; refusing unsafe takeover",
-                    legacy.process_id,
-                )
-                .into());
-            }
-            None => None,
-        },
+        Some(pid) => processes.child(pid, legacy.process_id, None)?,
         None => None,
     };
+    if let Some(child) = &child_snapshot
+        && child.parent_id != legacy.process_id
+    {
+        return Err(format!(
+            "live version-one local Host Runtime child PID {} no longer belongs to Shim PID {}; refusing unsafe takeover",
+            child.id, legacy.process_id,
+        )
+        .into());
+    }
     let migrated =
         migrated_owner_record(&legacy, &candidate.shim_snapshot, child_snapshot.as_ref());
 
@@ -586,19 +646,18 @@ fn migrated_owner_record(
     }
 }
 
-fn owner_shim_state(owner: &OwnerRecord) -> Result<OwnerShimState, Box<dyn Error>> {
-    let owner_snapshot =
-        match recorded_process_identity(owner.process_id, owner.process_started_at_micros)? {
-            RecordedProcessObservation::Matching(snapshot) => snapshot,
-            RecordedProcessObservation::Missing => return Ok(OwnerShimState::Missing),
-            RecordedProcessObservation::Reused => return Ok(OwnerShimState::Reused),
-        };
-    let current_executable = env::current_exe()?;
+fn owner_shim_state(
+    owner: &OwnerRecord,
+    processes: &LeaseProcesses<'_>,
+) -> Result<OwnerShimState, Box<dyn Error>> {
+    let Some(owner_snapshot) = recorded_shim(owner, processes)? else {
+        return Ok(OwnerShimState::Absent);
+    };
     // npm upgrades and candidate packages can move the same Shim to another absolute path.
     // PID plus start time is the process-instance identity. The basename additionally rejects a
     // corrupt lease without making an in-place npm upgrade impossible.
     Ok(
-        if executable_file_name_matches(&owner_snapshot.executable, &current_executable) {
+        if executable_file_name_matches(&owner_snapshot.executable, processes.shim_executable) {
             OwnerShimState::Valid
         } else {
             OwnerShimState::MismatchedExecutable
@@ -606,19 +665,59 @@ fn owner_shim_state(owner: &OwnerRecord) -> Result<OwnerShimState, Box<dyn Error
     )
 }
 
-fn retire_legacy_mapping_store_owner(
-    data_directory: &Path,
-    current_desktop_process_id: u32,
-) -> Result<(), Box<dyn Error>> {
-    let lock_path = MAPPING_STORE_LOCK_PATH
+fn mapping_store_lock_path(data_directory: &Path) -> PathBuf {
+    MAPPING_STORE_LOCK_PATH
         .iter()
         .fold(data_directory.to_path_buf(), |path, segment| {
             path.join(segment)
-        });
+        })
+}
+
+/// Returns the live Host Runtime process recorded in the Mapping Store lock, if any.
+///
+/// Missing lock records and absent or non-Node processes cannot identify a live owner.
+/// On macOS a readable start identity also excludes a reused PID, with Mapping Store's
+/// five-second tolerance. Missing or unparseable start identities retain legacy behavior.
+fn live_mapping_store_owner(
+    data_directory: &Path,
+    processes: &LeaseProcesses<'_>,
+) -> Result<Option<u32>, Box<dyn Error>> {
+    let Ok(contents) = fs::read_to_string(mapping_store_lock_path(data_directory)) else {
+        return Ok(None);
+    };
+    let Some(process_id) = mapping_store_lock_process_id(&contents) else {
+        return Ok(None);
+    };
+    if process_id == process::id() {
+        return Ok(None);
+    }
+    Ok(processes
+        .mapping_store(process_id)?
+        .filter(|snapshot| {
+            #[cfg(target_os = "macos")]
+            if let Some(started_at) = mapping_store_lock_started_at_micros(&contents)
+                && snapshot.started_at_micros.abs_diff(started_at) > 5_000_000
+            {
+                return false;
+            }
+            snapshot
+                .executable
+                .file_name()
+                .is_some_and(|name| is_node_executable_name(&name.to_string_lossy()))
+        })
+        .map(|snapshot| snapshot.id))
+}
+
+fn retire_legacy_mapping_store_owner(
+    data_directory: &Path,
+    current_desktop_process_id: u32,
+    processes: &LeaseProcesses<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let lock_path = mapping_store_lock_path(data_directory);
     let Some(runtime_process_id) = legacy_lock_process_id(&lock_path) else {
         return Ok(());
     };
-    let Some(runtime_snapshot) = current_process_snapshot(runtime_process_id)? else {
+    let Some(runtime_snapshot) = processes.mapping_store(runtime_process_id)? else {
         return Ok(());
     };
     if !runtime_snapshot
@@ -630,18 +729,17 @@ fn retire_legacy_mapping_store_owner(
     }
 
     let shim_process_id = runtime_snapshot.parent_id;
-    let Some(shim_snapshot) = current_process_snapshot(shim_process_id)? else {
+    let Some(shim_snapshot) = processes.shim(shim_process_id, None)? else {
         return Ok(());
     };
-    let current_executable = env::current_exe()?;
-    if !executable_file_name_matches(&shim_snapshot.executable, &current_executable) {
+    if !executable_file_name_matches(&shim_snapshot.executable, processes.shim_executable) {
         return Ok(());
     }
     let legacy_desktop_process_id = shim_snapshot.parent_id;
     if is_live_other_desktop(legacy_desktop_process_id, current_desktop_process_id) {
-        return Err(format!(
+        return Err(OtherDesktopOwnsRuntime(format!(
             "another Codex Desktop process owns the legacy local Host Runtime (Shim PID {shim_process_id}, Desktop PID {legacy_desktop_process_id})",
-        )
+        ))
         .into());
     }
 
@@ -655,7 +753,7 @@ fn retire_legacy_mapping_store_owner(
     eprintln!(
         "codexhost shim: retiring legacy local Host Runtime owned by Shim PID {shim_process_id}"
     );
-    stop_owner(&legacy_owner)
+    stop_owner(&legacy_owner, &processes.with_mapping_store_node())
 }
 
 fn is_live_other_desktop(process_id: u32, current_desktop_process_id: u32) -> bool {
@@ -673,8 +771,55 @@ fn is_live_other_desktop(process_id: u32, current_desktop_process_id: u32) -> bo
     process_exists(process_id)
 }
 
+// Node writes processStartedAt with Date.toISOString(): UTC with millisecond precision.
+// Other formats cannot disprove a live owner. Linux snapshots use monotonic, not epoch time.
+#[cfg(target_os = "macos")]
+fn mapping_store_lock_started_at_micros(contents: &str) -> Option<u64> {
+    let value = contents
+        .split_once("\"processStartedAt\"")?
+        .1
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?
+        .split_once('"')?
+        .0;
+    if value.len() != 24
+        || !value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b':',
+            19 => byte == b'.',
+            23 => byte == b'Z',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    let number = |start, end| value.get(start..end)?.parse::<u64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    let leap = u64::from(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+    let month_days = [31, 28 + leap, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if day == 0 || day > month_days[(month - 1) as usize] {
+        return None;
+    }
+    let days_through_year = |year: u64| 365 * year + year / 4 - year / 100 + year / 400;
+    let days = days_through_year(year - 1) - days_through_year(1969)
+        + month_days[..(month - 1) as usize].iter().sum::<u64>()
+        + day
+        - 1;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1_000_000 + number(20, 23)? * 1_000)
+}
+
 fn legacy_lock_process_id(path: &Path) -> Option<u32> {
-    let contents = fs::read_to_string(path).ok()?;
+    mapping_store_lock_process_id(&fs::read_to_string(path).ok()?)
+}
+
+fn mapping_store_lock_process_id(contents: &str) -> Option<u32> {
     let after_key = contents.split_once("\"pid\"")?.1;
     let after_colon = after_key.split_once(':')?.1.trim_start();
     let digits = after_colon
@@ -685,24 +830,45 @@ fn legacy_lock_process_id(path: &Path) -> Option<u32> {
 }
 
 fn is_node_executable_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("node") || name.eq_ignore_ascii_case("node.exe")
+    name.eq_ignore_ascii_case(MAPPING_STORE_NODE_STEM) || name.eq_ignore_ascii_case("node.exe")
 }
 
-fn stop_owner(owner: &OwnerRecord) -> Result<(), Box<dyn Error>> {
-    terminate_recorded_process(owner.process_id, owner.process_started_at_micros, false)?;
-    if wait_for_owner_exit(owner, HANDOFF_GRACE)? {
+fn recorded_shim(
+    owner: &OwnerRecord,
+    processes: &LeaseProcesses<'_>,
+) -> Result<Option<ProcessSnapshot>, Box<dyn Error>> {
+    processes.shim(owner.process_id, Some(owner.process_started_at_micros))
+}
+
+fn recorded_child(
+    owner: &OwnerRecord,
+    processes: &LeaseProcesses<'_>,
+) -> Result<Option<ProcessSnapshot>, Box<dyn Error>> {
+    match owner
+        .child_process_id
+        .zip(owner.child_process_started_at_micros)
+    {
+        Some((pid, started_at)) => processes.child(pid, owner.process_id, Some(started_at)),
+        None => Ok(None),
+    }
+}
+
+fn stop_owner(owner: &OwnerRecord, processes: &LeaseProcesses<'_>) -> Result<(), Box<dyn Error>> {
+    // Do not start the Windows handoff if the recorded child may still be live but cannot be
+    // inspected. Terminating its Shim also closes the Job that supervises the child.
+    #[cfg(target_os = "windows")]
+    let _ = recorded_child(owner, processes)?;
+    if let Some(snapshot) = recorded_shim(owner, processes)? {
+        (processes.terminate_instance)(&snapshot, false)?;
+    }
+    if wait_for_owner_exit(owner, processes, HANDOFF_GRACE)? {
         return Ok(());
     }
-    if let (Some(child_process_id), Some(child_process_started_at_micros)) = (
-        owner.child_process_id,
-        owner.child_process_started_at_micros,
-    ) && let Some(child_snapshot) =
-        recorded_process_snapshot(child_process_id, child_process_started_at_micros)?
-    {
-        terminate_process_group_instance(&child_snapshot, true)?;
+    terminate_recorded_child(owner, processes)?;
+    if let Some(snapshot) = recorded_shim(owner, processes)? {
+        (processes.terminate_instance)(&snapshot, true)?;
     }
-    terminate_recorded_process(owner.process_id, owner.process_started_at_micros, true)?;
-    if wait_for_owner_exit(owner, FORCE_GRACE)? {
+    if wait_for_owner_exit(owner, processes, FORCE_GRACE)? {
         return Ok(());
     }
     Err(format!(
@@ -712,16 +878,12 @@ fn stop_owner(owner: &OwnerRecord) -> Result<(), Box<dyn Error>> {
     .into())
 }
 
-fn stop_orphaned_owner_child(owner: &OwnerRecord) -> Result<(), Box<dyn Error>> {
-    if let (Some(child_process_id), Some(child_process_started_at_micros)) = (
-        owner.child_process_id,
-        owner.child_process_started_at_micros,
-    ) && let Some(child_snapshot) =
-        recorded_process_snapshot(child_process_id, child_process_started_at_micros)?
-    {
-        terminate_process_group_instance(&child_snapshot, true)?;
-    }
-    if wait_for_owner_exit(owner, FORCE_GRACE)? {
+fn stop_orphaned_owner_child(
+    owner: &OwnerRecord,
+    processes: &LeaseProcesses<'_>,
+) -> Result<(), Box<dyn Error>> {
+    terminate_recorded_child(owner, processes)?;
+    if wait_for_owner_exit(owner, processes, FORCE_GRACE)? {
         return Ok(());
     }
     Err(format!(
@@ -731,20 +893,25 @@ fn stop_orphaned_owner_child(owner: &OwnerRecord) -> Result<(), Box<dyn Error>> 
     .into())
 }
 
-fn wait_for_owner_exit(owner: &OwnerRecord, timeout: Duration) -> Result<bool, Box<dyn Error>> {
+fn terminate_recorded_child(
+    owner: &OwnerRecord,
+    processes: &LeaseProcesses<'_>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(snapshot) = recorded_child(owner, processes)? {
+        (processes.terminate_group)(&snapshot, true)?;
+    }
+    Ok(())
+}
+
+fn wait_for_owner_exit(
+    owner: &OwnerRecord,
+    processes: &LeaseProcesses<'_>,
+    timeout: Duration,
+) -> Result<bool, Box<dyn Error>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let owner_alive =
-            recorded_process_snapshot(owner.process_id, owner.process_started_at_micros)?.is_some();
-        let child_alive = match (
-            owner.child_process_id,
-            owner.child_process_started_at_micros,
-        ) {
-            (Some(process_id), Some(started_at_micros)) => {
-                recorded_process_snapshot(process_id, started_at_micros)?.is_some()
-            }
-            _ => false,
-        };
+        let owner_alive = recorded_shim(owner, processes)?.is_some();
+        let child_alive = recorded_child(owner, processes)?.is_some();
         if !owner_alive && !child_alive {
             return Ok(true);
         }
@@ -755,16 +922,9 @@ fn wait_for_owner_exit(owner: &OwnerRecord, timeout: Duration) -> Result<bool, B
     }
 }
 
-fn terminate_recorded_process(
-    process_id: u32,
-    started_at_micros: u64,
-    force: bool,
-) -> Result<(), Box<dyn Error>> {
-    if let Some(snapshot) = recorded_process_snapshot(process_id, started_at_micros)? {
-        terminate_process_instance(&snapshot, force)?;
-    }
-    Ok(())
-}
+#[cfg(test)]
+#[path = "local_runtime_lease_pid_reuse_tests.rs"]
+mod pid_reuse_tests;
 
 // Separate Windows handles and Linux open file descriptions contend even within one process, so
 // this focused unit test covers both platforms. Each boundary observation uses a freshly opened
@@ -774,6 +934,8 @@ fn terminate_recorded_process(
 // integration coverage there.
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use super::*;
 
     fn decode_released_version_one_owner(value: &str) -> Option<VersionOneOwnerRecord> {
@@ -802,7 +964,7 @@ mod tests {
         acquired
     }
 
-    fn temporary_data_directory() -> PathBuf {
+    pub(super) fn temporary_data_directory() -> PathBuf {
         static NEXT_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = NEXT_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         env::temp_dir().join(format!(
@@ -815,7 +977,10 @@ mod tests {
     #[test]
     fn holds_the_mutation_lock_until_child_identity_is_published() {
         let data_directory = temporary_data_directory();
-        let mut lease = LocalRuntimeLease::acquire(&data_directory).expect("acquire owner lease");
+        let executable = env::current_exe().expect("resolve current executable");
+        let processes = LeaseProcesses::new(&executable, None);
+        let mut lease =
+            LocalRuntimeLease::acquire(&data_directory, &processes).expect("acquire owner lease");
         let contender_acquired_before_publish = contender_can_acquire(&data_directory);
 
         lease

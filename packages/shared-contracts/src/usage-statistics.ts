@@ -22,6 +22,8 @@ const project = z.string().min(1).max(4096);
  */
 export const usageStatisticsParamsSchema = z.strictObject({
   range: z.enum(USAGE_STATISTICS_RANGES),
+  /** Follow-up read only. Wait up to two seconds for a running refresh before taking a snapshot. */
+  waitForRefresh: z.literal(true).optional(),
   /** Display timezone for ranges, dates and hourly buckets; omitted means the Host's local zone. */
   timeZone: z
     .string()
@@ -48,6 +50,7 @@ export const usageStatisticsParamsSchema = z.strictObject({
  * writes, output includes reasoning. Cache counts cover only the requests whose cache split is
  * known (`cacheKnownInputTokens` is their input), so input minus both cache counts is the input
  * that did not come from or go to the cache, plus the whole input of requests with unknown cache.
+ * Cache hit counts separately cover every request whose cache read is known.
  */
 export const usageStatisticsTotalsSchema = z.strictObject({
   requests: count,
@@ -55,6 +58,8 @@ export const usageStatisticsTotalsSchema = z.strictObject({
   cachedInputTokens: count,
   cacheWriteInputTokens: count,
   cacheKnownInputTokens: count,
+  cacheHitCachedInputTokens: count,
+  cacheHitInputTokens: count,
   outputTokens: count,
   reasoningOutputTokens: count,
   /** USD at the public price, summed over the priced requests only. */

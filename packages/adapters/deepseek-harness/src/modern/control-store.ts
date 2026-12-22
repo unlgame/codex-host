@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 
 import { ModernRemoteConnectionError } from "./remote-connection.js";
@@ -26,6 +27,8 @@ export interface ModernControlStreamSource {
     endpoint: string,
     args: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
+    /** Called at logical termination, before asynchronous transport cleanup. */
+    onTerminated?: () => void,
   ): AsyncIterable<T>;
 }
 
@@ -98,21 +101,27 @@ interface ParsedControlBaseline {
   readonly projections: Readonly<Record<string, ParsedProjectionBaseline>>;
 }
 
+interface ParsedProjectionChange {
+  readonly key: string;
+  readonly value: ModernControlJsonValue;
+  readonly bytes: number;
+}
+
 type ParsedControlFrame =
   | { readonly type: "baseline"; readonly value: ParsedControlBaseline }
   | {
       readonly type: "projection";
       readonly sessionId: string;
-      readonly key: string;
-      readonly value: ModernControlJsonValue;
       readonly seq: number;
-      readonly bytes: number;
+      readonly changes: readonly ParsedProjectionChange[];
     };
 
 const DEFAULT_MAX_SESSIONS = 1_024;
 const DEFAULT_MAX_KEYS_PER_SESSION = 256;
 const DEFAULT_MAX_WAITERS = 512;
 const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
+// Idle control streams are healthy too; a baseline or projection alone cannot prove stability.
+const RECOVERY_HEALTHY_MS = 10_000;
 const MAX_TIMER_MILLISECONDS = 2_147_483_647;
 const MAX_COLLECTION_ITEMS = 4_096;
 const MAX_JSON_DEPTH = 64;
@@ -465,13 +474,49 @@ function parseControlFrame(
     return {
       type: "projection",
       sessionId: value.sessionId,
-      key: value.key,
-      value: projection.value,
       seq: value.seq,
-      bytes: projection.bytes,
+      changes: [{ key: value.key, value: projection.value, bytes: projection.bytes }],
+    };
+  }
+  // DSH 0.2.2 sends every key one committed event changed in a single frame.
+  if (
+    value.type === "projection" &&
+    hasExactKeys(value, ["type", "sessionId", "seq", "changes"]) &&
+    validIdentifier(value.sessionId) &&
+    validSeq(value.seq)
+  ) {
+    return {
+      type: "projection",
+      sessionId: value.sessionId,
+      seq: value.seq,
+      changes: parseProjectionChanges(value.changes, maxKeys),
     };
   }
   throw storeError("protocolError", "DeepSeek Harness control stream emitted an invalid frame");
+}
+
+function parseProjectionChanges(value: unknown, maxKeys: number): ParsedProjectionChange[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw storeError("protocolError", "DeepSeek Harness control stream emitted an invalid frame");
+  }
+  if (value.length > maxKeys) {
+    throw storeError("resourceLimit", "DeepSeek Harness projection key limit was exceeded");
+  }
+  const keys = new Set<string>();
+  const budget = { nodes: 0 };
+  return value.map((change: unknown) => {
+    if (
+      !isRecord(change) ||
+      !hasExactKeys(change, ["key", "val"]) ||
+      !validProjectionKey(change.key) ||
+      keys.has(change.key)
+    ) {
+      throw storeError("protocolError", "DeepSeek Harness control stream emitted an invalid frame");
+    }
+    keys.add(change.key);
+    const projection = measureProjection(change.key, change.val, budget);
+    return { key: change.key, value: projection.value, bytes: projection.bytes };
+  });
 }
 
 function parseSeed(value: ModernProjectionSeed, maxKeys: number): ParsedProjectionBaseline {
@@ -736,11 +781,16 @@ export class ModernControlStore {
     let replacementUsed = false;
     while (!this.#closing) {
       let iterator: AsyncIterator<unknown> | undefined;
+      let generationOpenedAt: number | undefined;
+      let generationEndedAt: number | undefined;
       try {
         const iterable = this.#source.openStream<unknown>(
           "session/control",
           {},
           this.#lifetime.signal,
+          () => {
+            generationEndedAt = performance.now();
+          },
         );
         iterator = iterable[Symbol.asyncIterator]();
         this.#iterator = iterator;
@@ -773,14 +823,17 @@ export class ModernControlStore {
               );
             }
             this.#replace(frame.value, this.#opened);
+            generationOpenedAt = performance.now();
             generationOpened = true;
             if (!this.#opened) {
               this.#opened = true;
               this.#readyResolve?.();
             }
           } else {
-            this.#apply(frame.sessionId, frame.key, frame.value, frame.seq, frame.bytes);
-            if (this.#fault) return;
+            for (const change of frame.changes) {
+              this.#apply(frame.sessionId, change.key, change.value, frame.seq, change.bytes);
+              if (this.#fault) return;
+            }
           }
         }
       } catch (error) {
@@ -794,7 +847,14 @@ export class ModernControlStore {
                   "unavailable",
                   "DeepSeek Harness control stream failed",
                 );
-        if (this.#opened && !replacementUsed && failure.code === "unavailable") {
+        const stableGeneration =
+          generationOpenedAt !== undefined &&
+          (generationEndedAt ?? performance.now()) - generationOpenedAt >= RECOVERY_HEALTHY_MS;
+        if (
+          this.#opened &&
+          failure.code === "unavailable" &&
+          (!replacementUsed || stableGeneration)
+        ) {
           replacementUsed = true;
           continue;
         }

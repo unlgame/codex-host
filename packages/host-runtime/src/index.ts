@@ -13,11 +13,21 @@ export type {
 } from "./harness-plugin-loader.js";
 export { HarnessPluginRegistry } from "./harness-plugin-registry.js";
 export { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
+export { ClientChannelEvents } from "./client-channel-events.js";
+export { startClientChannelServer } from "./client-channel-server.js";
+export type { ClientChannelTarget } from "./client-channel-server.js";
 export {
   AppServerHost,
   classifyCreateRequestRoute,
   officialEnvironment,
 } from "./app-server-host.js";
+export {
+  HostProductTelemetry,
+  isProductTelemetryMethod,
+  isTelemetryDisabledByEnvironment,
+  resolveProductTelemetryUrl,
+} from "./product-telemetry.js";
+export type { HostProductTelemetryOptions } from "./product-telemetry.js";
 export type { AppServerHostOptions } from "./app-server-host.js";
 export type { CodexAccountControl } from "./account/codex-account-control.js";
 export { OfficialRuntimeScope } from "./codex-runtime/official-runtime-scope.js";
@@ -36,6 +46,22 @@ export type {
 } from "./remote-app-server.js";
 export { runDelegationCli, DELEGATION_HELP } from "./delegation-cli.js";
 export { DelegationControlRegistry } from "./delegation-control-registry.js";
+export { createRemotePeerDelegationClient } from "./remote-peer-delegation.js";
+export type { RemotePeerDelegationClient } from "./remote-peer-delegation.js";
+export {
+  RemoteGroupMemberCoordinator,
+  createRemoteGroupMemberBridge,
+} from "./group-remote-members.js";
+export { GroupRoomHost } from "./group-room-host.js";
+export type {
+  RemoteGroupHostStatus,
+  RemoteGroupMemberBridge,
+  RemoteGroupMemberCoordinatorCallbacks,
+  RemoteGroupMemberCoordinatorOptions,
+  RemoteGroupThreadInfo,
+  RemoteGroupTurnState,
+  RemoteNewGroupThread,
+} from "./group-remote-members.js";
 export { startDelegationControlServer } from "./delegation-control-server.js";
 export { installDelegationSkills, CODEXHOST_DELEGATION_SKILL } from "./delegation-skill.js";
 export {
@@ -48,14 +74,18 @@ export {
 } from "./delegation-types.js";
 export type {
   DelegationControlApi,
+  DelegationPendingQuestion,
   DelegationStartInput,
   DelegationStartResult,
   DelegationThreadListResult,
   DelegationThreadSnapshot,
+  ThreadAnswerInput,
+  ThreadAnswerResult,
   ThreadListInput,
   ThreadReadInput,
   ThreadWaitInput,
 } from "./delegation-types.js";
+export type { ThreadExportInput, ThreadExportResult } from "./delegation-thread-export.js";
 export { hasLauncherManagedUpdateRuntime, runHostRuntime } from "./run-host-runtime.js";
 export { runClaudeAquaHarnessBroker } from "./aqua-harness-broker.js";
 export {
@@ -93,6 +123,11 @@ export type {
   RemoteHostStatus,
 } from "./remote-host-lifecycle.js";
 export { createHostUpdateCoordinator } from "./update-coordinator.js";
+export {
+  DEFAULT_DESKTOP_CATALOG_EXTENSIONS,
+  HostExtensionManager,
+  type DefaultDesktopCatalogExtension,
+} from "./host-extension-manager.js";
 export type {
   CreateHostUpdateCoordinatorOptions,
   HostUpdateCoordinator,

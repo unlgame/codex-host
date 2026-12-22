@@ -140,9 +140,9 @@ function parseCookiePayload(
   } catch {
     throw new TypeError("Modern DSH Web returned an invalid session cookie");
   }
+  // DSH 0.3.0 signs device and login metadata beside these facts; only its Host reads them.
   if (
     !isRecord(payload) ||
-    !hasExactKeys(payload, ["version", "authority", "issuedAt", "expiresAt"]) ||
     payload.version !== COOKIE_PAYLOAD_VERSION ||
     payload.authority !== authority ||
     !Number.isSafeInteger(payload.issuedAt) ||
@@ -182,9 +182,13 @@ export function parseSessionCookie(headers: Headers, authority: string): string 
   const maxAge = Number(attributes.get("max-age"));
   const expires = String(attributes.get("expires"));
   const now = Date.now();
+  // DSH distributions patched by dsh-purge hash the host without its port into
+  // the browser cookie name. The payload still binds the exact authority, so
+  // accepting the port-less spelling keeps the same security properties.
+  const portlessAuthority = authority.replace(/:[0-9]+$/u, "");
   if (
     !COOKIE_NAME.test(name) ||
-    name !== cookieName(authority) ||
+    (name !== cookieName(authority) && name !== cookieName(portlessAuthority)) ||
     attributes.size !== expectedAttributes.length ||
     expectedAttributes.some((attribute) => !attributes.has(attribute)) ||
     attributes.get("path") !== "/" ||

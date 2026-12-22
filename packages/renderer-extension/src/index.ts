@@ -25,6 +25,8 @@ export type {
 export {
   HARNESS_INSPECT_METHOD,
   THREAD_FORK_METHOD,
+  THREAD_HANDOFF_CAPABILITIES_METHOD,
+  THREAD_HANDOFF_METHOD,
   THREAD_INSPECT_METHOD,
   HARNESS_COMMANDS_INSPECT_METHOD,
   THREAD_COMMANDS_INSPECT_METHOD,
@@ -48,12 +50,19 @@ export {
 } from "./renderer-transcript-dom.js";
 export type { RendererTranscriptContractInspection } from "./renderer-transcript-dom.js";
 export {
+  REASONING_LIVE_OUTPUT_ATTRIBUTE,
+  REASONING_LIVE_OUTPUT_SELECTOR,
+  installReasoningTranscriptLiveOutput,
+} from "./renderer-reasoning-live-output.js";
+export type { ReasoningTranscriptLiveOutputOptions } from "./renderer-reasoning-live-output.js";
+export {
   inspectRendererComposerContract,
   isNativeContextUsageControlCandidate,
   nativeContextUsageControlForComposer,
 } from "./renderer-composer-dom.js";
 export type { RendererComposerContractInspection } from "./renderer-composer-dom.js";
 export {
+  formatRendererHandoffTurnsSummary,
   rendererHarnessCommandPresentation,
   rendererHarnessMessages,
   rendererPermissionModePresentation,
@@ -84,6 +93,21 @@ export type {
   RendererForkTarget,
 } from "./renderer-fork-control.js";
 export {
+  HANDOFF_CONTROL_ATTRIBUTE,
+  HANDOFF_DIVIDER_ATTRIBUTE,
+  HANDOFF_POPOVER_ATTRIBUTE,
+  createHandoffDividerElement,
+  ensureRendererHandoffStyle,
+  installRendererHandoffControl,
+  renderHandoffPopoverContent,
+} from "./renderer-handoff-control.js";
+export type {
+  HandoffDividerRenderOptions,
+  HandoffPopoverViewOptions,
+  RendererHandoffControl,
+  RendererHandoffControlOptions,
+} from "./renderer-handoff-control.js";
+export {
   draftPermissionMode,
   installRendererBindingProbe,
   isOwnershipSubmissionBlocked,
@@ -108,13 +132,10 @@ export {
   GROK_TRANSPORT_MODEL_PREFIX,
   OPENCODE_TRANSPORT_MODEL_ID,
   OPENCODE_TRANSPORT_MODEL_PREFIX,
-  antigravityTransportModelId,
   hermesTransportModelId,
-  claudeTransportModelId,
   decodeAntigravityTransportModelId,
   decodeClaudeTransportModelId,
   decodeDeepSeekHarnessTransportModelId,
-  deepSeekHarnessTransportModelId,
   decodeGrokTransportModelId,
   decodeOpenCodeTransportModelId,
   decodePiTransportModelId,
@@ -131,9 +152,6 @@ export {
   isOpenCodeTransportModelId,
   isPiTransportModelId,
   modelSelectionForAgent,
-  grokTransportModelId,
-  openCodeTransportModelId,
-  piTransportModelId,
   PI_TRANSPORT_MODEL_ID,
   PI_TRANSPORT_MODEL_PREFIX,
   DEEPSEEK_HARNESS_TRANSPORT_MODEL_ID,
@@ -151,6 +169,7 @@ export type {
 export {
   inspectRendererSidebarContract,
   SIDEBAR_AGENT_ICON_ATTRIBUTE,
+  SIDEBAR_ROLE_BADGE_ATTRIBUTE,
   SIDEBAR_THREAD_ROW_ATTRIBUTE,
   SIDEBAR_THREAD_ROW_SELECTOR,
 } from "./renderer-sidebar-agent-icons.js";
@@ -207,6 +226,8 @@ export type {
   RendererConnectionHostSnapshot,
   RendererConnectionSnapshot,
   RendererCodexAccountClient,
+  RendererDelegationClient,
+  RendererDesktopExtensionsClient,
   RendererUpdateClient,
 } from "./settings/pages.js";
 export {
@@ -225,6 +246,18 @@ export type {
   RendererSettingsMessages,
   RendererSettingsWritableLanguageSelection,
 } from "./settings/localization.js";
+export {
+  RELEASE_ANNOUNCEMENT_DIALOG_ATTRIBUTE,
+  formatReleaseAnnouncementContributors,
+  formatReleaseAnnouncementDate,
+  openReleaseAnnouncementDialog,
+  selectReleaseAnnouncementContent,
+} from "./settings/release-announcement-dialog.js";
+export type {
+  ReleaseAnnouncementDialogHandle,
+  ReleaseAnnouncementDialogOptions,
+  SelectedReleaseAnnouncementContent,
+} from "./settings/release-announcement-dialog.js";
 export {
   SETTINGS_SHELL_ATTRIBUTE,
   installRendererSettingsShell,

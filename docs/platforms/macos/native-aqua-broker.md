@@ -1,8 +1,13 @@
 # Native Harness plugins in the macOS Aqua session
 
 Native CLI credentials held by the login keychain may not be accessible from an
-SSH audit session. A managed remote plugin can use `BrokeredHarnessAdapter` to
-run its native CLI through the current user's Aqua LaunchAgent.
+SSH audit session. A plugin on a managed remote Host or an SSH-started shared
+Host can use `BrokeredHarnessAdapter` to run its native CLI through the current
+user's Aqua LaunchAgent.
+
+For an explicit inspection, the broker forwards the Host's optional
+`credentialAccess` hint. The Adapter can allow an initial prompt (`allow`) or
+retry a failed read (`retry`). Background checks that omit the hint leave it unset.
 
 The broker owns exactly one installed plugin. Its authenticated owner-only socket
 and descriptor are scoped to the plugin ID. Foreign Session/parent references
@@ -11,6 +16,13 @@ writer ownership checks remain in force across requests. A Fork reads its source
 without claiming or releasing that Session's writer, so an open source does not
 block it. The derived Session still needs its own unclaimed write identity;
 native checkpoint validation and cross-directory Fork limits remain Adapter-owned.
+
+Client requests remain limited to 8 MiB. Broker responses allow 32 MiB because
+the Adapter returns a complete native snapshot before the Host can page it.
+Both broker and client must load the updated response limit. A larger result is
+rejected explicitly; it is not truncated. Serialization and the size check finish
+before a response sequence is committed, so an oversized result cannot create a
+sequence gap and fault unrelated Sessions on that connection.
 
 A Session may expose `nativeWriterRef` to reserve the immutable identity it will
 write before a native Session exists. This does not confirm durable history and
@@ -47,8 +59,20 @@ wire protocol. Other plugins have distinct
 
 On macOS, a successful `codexhost remote install`, `stop`, `status` or `uninstall`
 applies the same broker command to every brokered plugin (Claude Code, CodeBuddy,
-WorkBuddy and Cursor CLI). Every broker runs even if an earlier one fails, and the
+WorkBuddy, Cursor CLI and Antigravity). Every broker runs even if an earlier one fails, and the
 command reports the first failure.
+
+When SSH starts the shared Host on a Mac with the same user logged in to the
+desktop, Claude Code and Antigravity use their respective Aqua brokers for model
+discovery and native Sessions. This also applies when Web recovery starts the
+Host over SSH after a local update. If the CLI is installed but its LaunchAgent
+is missing, the first request can prepare the missing plist from the current
+installation. Existing plists are preserved. The Host skips broker warmup.
+Local desktop launches and Macs without a matching console user continue to
+run the native CLIs directly.
+
+The Antigravity broker forwards native title and quota events, including per-Session quota.
+Before idle release the Host checks the native Session for background work.
 
 Brokers run only while needed:
 

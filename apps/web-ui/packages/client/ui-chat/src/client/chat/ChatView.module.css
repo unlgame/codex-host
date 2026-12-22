@@ -1,0 +1,480 @@
+.frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+
+  overflow-x: visible;
+  overflow-y: clip;
+}
+
+.scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  /* Never expose horizontal scrollable overflow: transient overlays or wide
+     inline elements must not alter the scroll range and jitter the transcript. */
+  overflow-x: clip;
+  overflow-y: auto;
+  overscroll-behavior-y: none;
+  /* Sides = composer clearance + 16px: on narrow viewports the transcript
+     stays exactly 32px narrower than the input card (the shared width rule).
+     Exposed as a custom property so wide markdown tables compute the exact
+     transcript content width from `--dsh-chat-viewport-width` published by
+     `WideTableRegistry`. */
+  --dsh-chat-scroll-pad-x: calc(var(--dsh-composer-side-clearance, 0px) + 16px);
+  /* Stop scrollport-external layout variables (consumed by TurnNavigator,
+     toBottomSlot, and width handles outside `.scroll`) from propagating into
+     the transcript subtree. */
+  --dsh-composer-height: initial;
+  --dsh-conversation-viewport-height: initial;
+  --dsh-summary-island-reserve: initial;
+  padding: 16px var(--dsh-chat-scroll-pad-x);
+}
+
+.scroll[data-session-preview-scroll] {
+  overflow-anchor: none;
+}
+
+/* Virtualized primary Chat owns its own scrollport directly inside the
+   non-scrolling host: vertical padding is supplied solely by TanStack Virtual's
+   `paddingStart` / `paddingEnd` spacers (zero double-counting), and native
+   `overflow-anchor` is disabled in both following and released modes so
+   TanStack Virtual / `follow-policy` remain the sole geometry owners. */
+.frame[data-chat-virtualized] .scroll {
+  position: relative;
+  padding: 0 var(--dsh-chat-scroll-pad-x);
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+  scroll-behavior: auto;
+}
+
+/* Out-of-flow older-history sentinel: never shifts transcript flow
+   when loading labels appear/disappear or when history exhausts. */
+.olderSentinel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.olderSentinel .older {
+  padding: 0;
+  pointer-events: auto;
+}
+
+.frame[data-chat-virtualized] .scroll::-webkit-scrollbar-track {
+  margin: 2px;
+}
+
+/* Message column: shared chat width (ConversationRoot --dsh-chat-content-width),
+   centered on the same axis as the input box (which caps at chat + 16px); the
+   scroller itself stays full-bleed. */
+.column {
+  position: relative;
+  max-width: var(--dsh-chat-content-width);
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Promote `.column` on Apple WebKit so scrolled-contents stays non-drawing and
+   does not leak WKCompositingLayer/CAIOSurface backing stores across switches
+   while preserving `position: sticky` and `position: fixed` semantics. */
+@supports (font: -apple-system-body) {
+  .scroll > .column {
+    will-change: opacity;
+  }
+}
+
+.topChrome {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+}
+
+.topChrome:empty {
+  display: none;
+}
+
+.virtualRow {
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+/* Direct-flow spacing for non-virtualized transcripts (ReadOnlyChatView / Side Chat). */
+.frame:not([data-chat-virtualized])
+  .column
+  > :where(:not([hidden]):not(.flowItem:is(:empty, [data-chat-empty]))) {
+  margin-top: var(--dsh-chat-flow-gap, 6px);
+}
+
+.frame:not([data-chat-virtualized]) .column > :first-child {
+  margin-top: 0;
+}
+
+/* Process rows sit 6px apart; an Assistant response is separated from its
+   neighbours by 12px. */
+.frame:not([data-chat-virtualized]) .flowItem[data-chat-group-part="response"] {
+  --dsh-chat-flow-gap: 12px;
+}
+
+.frame:not([data-chat-virtualized])
+  .column
+  > [data-chat-group-part="response"]:not([hidden]):not(:is(:empty, [data-chat-empty]))
+  + :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty])):not(.running) {
+  --dsh-chat-flow-gap: 12px;
+}
+
+/* Keep the vertical gap above assistant tail rows inside their hit box so
+   moving from the reply body to footer actions never crosses a dead margin. */
+.frame:not([data-chat-virtualized])
+  .column
+  > .flowItem:is([data-chat-flow-kind="turn-tail"], [data-chat-flow-kind="turn-max-tokens"]):not(
+    :first-child
+  ):not([hidden]):not(:empty):not([data-chat-empty]) {
+  margin-top: 0;
+  padding-top: var(--dsh-chat-flow-gap, 6px);
+}
+
+/* Settled-flow identity boundary. */
+.flowItem {
+  min-width: 0;
+}
+
+/* The Turn header has 16px clearance from its input and following content. */
+.frame:not([data-chat-virtualized]) .flowItem[data-chat-flow-kind="turn-process"],
+.frame:not([data-chat-virtualized]) .flowItem[data-turn-process-answer],
+.frame:not([data-chat-virtualized])
+  .column
+  > [data-chat-flow-kind="turn-process"]
+  + :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty])):not(.running) {
+  --dsh-chat-flow-gap: 16px;
+}
+
+/* Empty Seats, including retained empty slot anchors, preserve Turn lookup
+   without contributing height or the sibling gap. */
+.flowItem:is(:empty, [data-chat-empty]) {
+  height: 0;
+}
+
+.callRow {
+  border-radius: var(--dsw-radius-sm);
+}
+
+.syncing {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-block: 8px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .syncingIcon {
+    display: none;
+  }
+}
+
+.hint {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.running {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  --dsh-chat-flow-gap: 12px;
+  --dsw-alias-label-shimmer: var(--dsw-alias-label-deep-diving-shimmer);
+  color: var(--dsw-alias-label-deep-diving);
+  font-size: calc(var(--dsh-content-font-size, 14px) - 2px);
+  line-height: calc(22px + var(--dsh-content-font-delta, 0px));
+  -webkit-user-select: none;
+  user-select: none;
+  animation: runningReveal 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Virtualized Chat passes the explicit data attribute; non-virtualized views
+   derive the divider from direct DOM siblings. */
+.running[data-running-divider] > .runningDivider,
+.frame:not([data-chat-virtualized])
+  .column
+  > :nth-last-child(2 of :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty]))):is(
+    .flowItem:not([data-chat-flow-kind="user"]):not([data-chat-flow-kind="steering"]):not(
+        [data-chat-flow-kind="turn-trigger"]
+      ),
+    [data-chat-group-key]
+  )
+  ~ .running
+  > .runningDivider {
+  display: block;
+}
+
+.runningDivider {
+  display: none;
+  width: 100%;
+  height: 0.5px;
+  margin: 8px 0 10px;
+  background: color-mix(in srgb, var(--dsw-alias-border-l1) 75%, var(--dsw-alias-border-l2));
+  pointer-events: none;
+}
+
+.runningContent {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.runningText {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.runningProgress {
+  margin-top: 2px;
+  color: color-mix(in srgb, currentColor 78%, transparent);
+  font-size: calc(var(--dsh-content-font-size, 13px) - 3px);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.runningIcon {
+  display: inline-flex;
+  flex: none;
+  width: calc(16px + var(--dsh-content-font-delta, 0px));
+  height: calc(16px + var(--dsh-content-font-delta, 0px));
+  /* The fixed footprint contains the animation's layout and paint. */
+  contain: strict;
+  overflow: hidden;
+}
+
+.runningIconMotion {
+  display: inline-flex;
+  width: 100%;
+  height: 100%;
+  transform-origin: 50% 56%;
+}
+
+@keyframes runningReveal {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes runningIconSway {
+  0%,
+  100% {
+    transform: translateY(0.4px) rotate(-14deg);
+  }
+
+  50% {
+    transform: translateY(-0.5px) rotate(14deg);
+  }
+}
+
+@keyframes runningIconCoreBreathe {
+  0%,
+  100% {
+    opacity: 0.68;
+  }
+
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .runningIconMotion {
+    animation: runningIconSway 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  .runningIconCore {
+    animation: runningIconCoreBreathe 2.1s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .running {
+    animation: none;
+  }
+}
+
+.openError {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid
+    color-mix(in srgb, var(--dsw-alias-state-error-primary) 24%, var(--dsw-alias-border-l2));
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-error-primary) 6%,
+    var(--dsw-alias-bg-layer-1)
+  );
+  color: var(--dsw-alias-state-error-primary);
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+}
+
+.openErrorText {
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.openErrorAction {
+  flex: none;
+}
+
+.older {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 28px;
+  overflow-anchor: none;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.older button {
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.older button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.older button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* Floating return-to-bottom control sits outside the clipped transcript inside `.frame`. */
+.toBottomSlot {
+  position: absolute;
+  right: 0;
+  bottom: 14px;
+  left: 0;
+  /* Above transcript sticky chrome (CodeBlock banners 6, pinned compaction
+     header and turn rail 7) and below the composer seat (9, ConversationRoot),
+     so upward menus opened from the composer cover this control. */
+  z-index: 8;
+  height: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.frame[data-chat-virtualized] .toBottomSlot {
+  /* Clears the overlaid composer stack (docks + input card + stats): rides
+     --dsh-composer-height published on the outer host by ConversationContent. */
+  bottom: calc(var(--dsh-composer-height, 152px) + 12px);
+}
+
+.toBottom {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin-top: -32px;
+  padding: 0;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  border-radius: 100px;
+  corner-shape: round;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-button-floating-fill);
+  box-shadow: var(--dsw-elevation-panel);
+  cursor: pointer;
+  pointer-events: auto;
+  animation: toBottomEnter 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    background-color 140ms ease,
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 140ms ease;
+}
+
+@media (hover: hover) {
+  .toBottom:hover {
+    background: var(--dsw-alias-button-floating-hover);
+    transform: translateY(-1px);
+  }
+}
+
+.toBottom:active {
+  transform: scale(0.94);
+}
+
+@keyframes toBottomEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .older button,
+  .toBottom {
+    transition: none;
+    animation: none;
+  }
+}
+
+/* Host open-path refusal: same dialog family as the workspace folder error. */
+.modalAction {
+  min-width: 72px;
+}

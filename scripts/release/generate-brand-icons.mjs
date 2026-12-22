@@ -1,23 +1,36 @@
-// Regenerate Windows ICO frames from the reviewed PNG using macOS sips.
-// Usage (macOS): node scripts/release/generate-brand-icons.mjs
-import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
-import os from "node:os";
+// Generate native PNG and Windows ICO assets from the Satin Platinum app icon SVG.
+// Usage: node scripts/release/generate-brand-icons.mjs [--channel chrome|msedge]
+import { chromium } from "@playwright/test";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { parseArgs } from "node:util";
 
+const { values } = parseArgs({ options: { channel: { type: "string" } } });
 const assets = path.resolve(import.meta.dirname, "../../crates/launcher/assets");
+const desktopIcons = path.resolve(import.meta.dirname, "../../apps/desktop-shell/src-tauri/icons");
+const source = await readFile(
+  path.resolve(
+    import.meta.dirname,
+    "../../packages/renderer-extension/src/assets/codexhost-app-icon.svg",
+  ),
+  "utf8",
+);
 const sizes = [16, 24, 32, 48, 64, 128, 256];
-const temporary = await mkdtemp(path.join(os.tmpdir(), "codexhost-icons-"));
+const browser = await chromium.launch({ channel: values.channel });
 try {
+  const page = await browser.newPage({ deviceScaleFactor: 1 });
+  await page.setContent(`<!doctype html>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  body > svg { display: block; width: 100%; height: 100%; }
+</style>
+${source}`);
+  await page.setViewportSize({ width: 1024, height: 1024 });
+  await page.screenshot({ path: path.join(assets, "codexhost.png"), omitBackground: true });
   const images = [];
   for (const size of sizes) {
-    const output = path.join(temporary, `${size}.png`);
-    execFileSync(
-      "/usr/bin/sips",
-      ["-z", String(size), String(size), path.join(assets, "codexhost.png"), "--out", output],
-      { stdio: "ignore" },
-    );
-    images.push(await readFile(output));
+    await page.setViewportSize({ width: size, height: size });
+    images.push(await page.screenshot({ omitBackground: true }));
   }
   const directory = Buffer.alloc(6 + sizes.length * 16);
   directory.writeUInt16LE(1, 2);
@@ -33,7 +46,9 @@ try {
     directory.writeUInt32LE(offset, entry + 12);
     offset += images[index].length;
   }
-  await writeFile(path.join(assets, "codexhost.ico"), Buffer.concat([directory, ...images]));
+  const ico = Buffer.concat([directory, ...images]);
+  await writeFile(path.join(assets, "codexhost.ico"), ico);
+  await writeFile(path.join(desktopIcons, "icon.ico"), ico);
 } finally {
-  await rm(temporary, { recursive: true, force: true });
+  await browser.close();
 }

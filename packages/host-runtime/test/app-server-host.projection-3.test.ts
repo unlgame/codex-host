@@ -7,9 +7,8 @@ import { FakeHarnessAdapter } from "@codexhost/harness-adapter/testing";
 import { MappingStore } from "@codexhost/mapping-store";
 import {
   CLAUDE_CODE_NATIVE_TRANSPORT_MODEL_ID,
-  encodeClaudeTransportModel,
-  encodeGrokTransportModel,
-  encodePiTransportModel,
+  decodeExternalTransportSelection,
+  encodeExternalTransportSelection,
   type ExternalHarnessId,
   type JsonObject,
 } from "@codexhost/protocol-core";
@@ -17,10 +16,14 @@ import {
   encodeHarnessPluginRoute,
   harnessCommandDescriptorSchema,
   harnessIdSchema,
+  harnessModelCatalogSchema,
+  harnessModelRefSchema,
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
+  harnessThinkingOptionIdSchema,
   hostItemIdSchema,
   hostThreadIdSchema,
+  jsonObjectSchema,
   hostTurnIdSchema,
 } from "@codexhost/shared-contracts";
 
@@ -58,7 +61,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     writeRequest(fixture.desktopInput, {
       id: 33,
       method: "codexhost/thread/model/select",
-      params: { threadId, model },
+      params: jsonObjectSchema.parse({ threadId, model }),
     });
     await expect(
       fixture.collector.waitFor((message) => requestId(message, 33)),
@@ -68,6 +71,200 @@ describe("AppServerHost HarnessAdapter projection", () => {
     });
     expect(claude.sessions[0]?.state.effectiveModel).toEqual(model);
     expect(pi.sessions).toHaveLength(0);
+    await stopFixture(fixture);
+  });
+
+  it("confirms a requested Model that the native Session has not reported", async () => {
+    const adapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+    const open = adapter.open.bind(adapter);
+    adapter.open = async (input) => {
+      const opened = await open(input);
+      if (opened.ok) {
+        const { effectiveModel: _model, ...state } = opened.value.initialState;
+        Object.defineProperty(opened.value, "initialState", { value: state });
+      }
+      return opened;
+    };
+    const fixture = createFixture({ externalAdapters: new Map([["pi", adapter]]) });
+    try {
+      const model = adapter.catalog.defaultModel;
+      if (!model) {
+        throw new Error("Missing native Model");
+      }
+      const threadId = await startExternalThread(
+        fixture,
+        encodeExternalTransportSelection("pi", { model }),
+      );
+      adapter.sessions[0]?.rejectNextModelSelection({
+        code: "nativeFailure",
+        message: "Native Model selection rejected",
+        retryable: false,
+      });
+      await expect(
+        fixture.host.handleClientRequest("codexhost/thread/model/select", { threadId, model }),
+      ).resolves.toMatchObject({
+        error: { code: -32078, message: "Native Model selection rejected" },
+      });
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("updates or clears persisted Thinking when selecting a Model and fails if saving rejects", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "codexhost-host-model-thinking-"));
+    let failSave = false;
+    const mappingStore = new MappingStore({
+      directory,
+      beforeReplace(record) {
+        if (failSave && record.state === "ready") {
+          throw new Error("synthetic model save failure");
+        }
+      },
+    });
+    const catalog = harnessModelCatalogSchema.parse({
+      models: [
+        {
+          ref: { id: "thinking-model" },
+          label: "Thinking Model",
+          resolvedModelLabel: "thinking-model",
+          supportedThinkingOptionIds: ["xhigh", "low"],
+        },
+        {
+          ref: { id: "low-only-model" },
+          label: "Low Only",
+          resolvedModelLabel: "low-only-model",
+          supportedThinkingOptionIds: ["low"],
+        },
+        {
+          ref: { id: "no-thinking-model" },
+          label: "No Thinking",
+          resolvedModelLabel: "no-thinking-model",
+        },
+      ],
+      defaultModel: { id: "thinking-model" },
+      thinkingOptions: [
+        { id: "low", label: "Low" },
+        { id: "xhigh", label: "XHigh" },
+      ],
+      defaultThinkingOptionId: "xhigh",
+    });
+    const antigravity = new FakeHarnessAdapter(harnessIdSchema.parse("antigravity"), catalog);
+    const fixture = createFixture({
+      externalAdapters: new Map<ExternalHarnessId, FakeHarnessAdapter>([
+        ["antigravity", antigravity],
+      ]),
+      mappingStore,
+      mappingStoreDirectory: directory,
+    });
+    if (!catalog.defaultModel || !catalog.defaultThinkingOptionId) {
+      throw new Error("Custom catalog is missing default Model or Thinking option");
+    }
+    const startRoute = encodeHarnessPluginRoute({
+      harnessId: antigravity.harnessId,
+      model: catalog.defaultModel,
+      thinkingOptionId: catalog.defaultThinkingOptionId,
+    });
+    const threadId = await startExternalThread(fixture, startRoute, 70);
+
+    writeRequest(fixture.desktopInput, {
+      id: 71,
+      method: "codexhost/thread/model/select",
+      params: { threadId, model: { id: "low-only-model" } },
+    });
+    await expect(
+      fixture.collector.waitFor((message) => requestId(message, 71)),
+    ).resolves.toMatchObject({
+      id: 71,
+      result: {
+        effectiveModel: { id: "low-only-model" },
+        effectiveThinkingOptionId: "low",
+      },
+    });
+    const afterSecond = await mappingStore.getThread(hostThreadIdSchema.parse(threadId));
+    expect(decodeExternalTransportSelection("antigravity", afterSecond?.transportModelId)).toEqual({
+      model: { id: "low-only-model" },
+      thinkingOptionId: "low",
+    });
+
+    writeRequest(fixture.desktopInput, {
+      id: 72,
+      method: "codexhost/thread/model/select",
+      params: { threadId, model: { id: "no-thinking-model" } },
+    });
+    await expect(
+      fixture.collector.waitFor((message) => requestId(message, 72)),
+    ).resolves.toMatchObject({
+      id: 72,
+      result: {
+        effectiveModel: { id: "no-thinking-model" },
+        availableThinkingOptions: [],
+      },
+    });
+    const afterThird = await mappingStore.getThread(hostThreadIdSchema.parse(threadId));
+    expect(decodeExternalTransportSelection("antigravity", afterThird?.transportModelId)).toEqual({
+      model: { id: "no-thinking-model" },
+    });
+
+    failSave = true;
+    writeRequest(fixture.desktopInput, {
+      id: 73,
+      method: "codexhost/thread/model/select",
+      params: { threadId, model: { id: "thinking-model" } },
+    });
+    await expect(
+      fixture.collector.waitFor((message) => requestId(message, 73)),
+    ).resolves.toMatchObject({
+      id: 73,
+      error: { code: -32078, message: expect.stringContaining("could not be saved") },
+    });
+    const afterFailedSave = await mappingStore.getThread(hostThreadIdSchema.parse(threadId));
+    expect(
+      decodeExternalTransportSelection("antigravity", afterFailedSave?.transportModelId),
+    ).toEqual({
+      model: { id: "no-thinking-model" },
+    });
+
+    antigravity.sessions[0]?.rejectNextModelSelection({
+      code: "nativeFailure",
+      message: "Reapplying the same Model resets native settings",
+      retryable: false,
+    });
+    failSave = false;
+    writeRequest(fixture.desktopInput, {
+      id: 74,
+      method: "codexhost/thread/model/select",
+      params: { threadId, model: { id: "thinking-model" } },
+    });
+    await expect(
+      fixture.collector.waitFor((message) => requestId(message, 74)),
+    ).resolves.toMatchObject({
+      id: 74,
+      result: {
+        effectiveModel: { id: "thinking-model" },
+        effectiveThinkingOptionId: "low",
+      },
+    });
+    const afterRetry = await mappingStore.getThread(hostThreadIdSchema.parse(threadId));
+    expect(decodeExternalTransportSelection("antigravity", afterRetry?.transportModelId)).toEqual({
+      model: { id: "thinking-model" },
+      thinkingOptionId: "low",
+    });
+
+    failSave = true;
+    await expect(
+      fixture.host.handleClientRequest("codexhost/thread/thinking/select", {
+        threadId,
+        thinkingOptionId: "xhigh",
+      }),
+    ).resolves.toMatchObject({
+      error: {
+        code: -32078,
+        message: expect.stringContaining("Thinking was applied but could not be saved"),
+      },
+    });
+    expect(await mappingStore.getThread(hostThreadIdSchema.parse(threadId))).toMatchObject({
+      transportModelId: afterRetry?.transportModelId,
+    });
     await stopFixture(fixture);
   });
 
@@ -101,7 +298,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     const defaultMode = harnessPermissionModeIdSchema.parse("default");
     const threadId = await startExternalThread(
       fixture,
-      encodeClaudeTransportModel(model, defaultMode),
+      encodeExternalTransportSelection("claude-code", { model, permissionModeId: defaultMode }),
       36,
     );
     const auto = harnessPermissionModeIdSchema.parse("auto");
@@ -175,7 +372,10 @@ describe("AppServerHost HarnessAdapter projection", () => {
     if (!model) throw new Error("Fake Grok catalog has no default Model");
     const defaultMode = harnessPermissionModeIdSchema.parse("default");
     const alwaysApprove = harnessPermissionModeIdSchema.parse("always-approve");
-    const transportModelId = encodeGrokTransportModel(model, defaultMode);
+    const transportModelId = encodeExternalTransportSelection("grok", {
+      model,
+      permissionModeId: defaultMode,
+    });
     const threadId = await startExternalThread(fixture, transportModelId, 50);
     const session = grok.sessions[0];
     if (!session) throw new Error("Fake Grok Session was not opened");
@@ -240,25 +440,6 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await stopFixture(fixture);
   });
 
-  it("rejects fixed Model control for an unknown or Codex-owned Thread locally", async () => {
-    const fixture = createFixture();
-    const officialWrite = vi.fn();
-    fixture.official.stdin.on("data", officialWrite);
-    const model = fixture.adapter.catalog.models[0]?.ref;
-    if (!model) throw new Error("Fake catalog is empty");
-
-    writeRequest(fixture.desktopInput, {
-      id: 35,
-      method: "codexhost/thread/model/select",
-      params: { threadId: "official-thread", model },
-    });
-    await expect(
-      fixture.collector.waitFor((message) => requestId(message, 35)),
-    ).resolves.toMatchObject({ error: { code: -32078 } });
-    expect(officialWrite).not.toHaveBeenCalled();
-    await stopFixture(fixture);
-  });
-
   it("rejects a Pi Model selection while its Turn is active", async () => {
     const fixture = createFixture();
     const threadId = await startPiThread(fixture);
@@ -269,7 +450,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     writeRequest(fixture.desktopInput, {
       id: 32,
       method: "codexhost/thread/model/select",
-      params: { threadId, model },
+      params: jsonObjectSchema.parse({ threadId, model }),
     });
     await expect(
       fixture.collector.waitFor((message) => requestId(message, 32)),
@@ -298,7 +479,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     if (!model) throw new Error("Fake catalog has no secondary Model");
     const low = fixture.adapter.catalog.thinkingOptions.find(({ id }) => id === "low")?.id;
     if (!low) throw new Error("Fake catalog has no Low Thinking option");
-    const carrier = encodePiTransportModel(model, low);
+    const carrier = encodeExternalTransportSelection("pi", { model, thinkingOptionId: low });
     const threadId = await startPiThread(fixture, carrier);
 
     expect(fixture.adapter.sessions[0]?.initialState).toMatchObject({
@@ -739,7 +920,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
       params: { threadId, input: [{ type: "text", text: "reasoning" }] },
     });
     await fixture.collector.waitFor((message) => requestId(message, 2));
-    const reasoningId = session.startReasoning("visible ");
+    const reasoningId = session.startReasoning("Visible step. Then");
     await expect(
       fixture.collector.waitFor(
         (message) =>
@@ -753,14 +934,14 @@ describe("AppServerHost HarnessAdapter projection", () => {
     await fixture.collector.waitFor((message) =>
       method(message, "item/reasoning/summaryPartAdded"),
     );
-    session.appendReasoning(reasoningId, "analysis");
+    session.appendReasoning(reasoningId, " more.\n\nSecond step? Yes");
     await expect(
       fixture.collector.waitFor(
         (message) =>
           method(message, "item/reasoning/summaryTextDelta") &&
-          (message.params as JsonObject).delta === "analysis",
+          (message.params as JsonObject).delta === "**Second step?**\n\nYes",
       ),
-    ).resolves.toMatchObject({ params: { summaryIndex: 0 } });
+    ).resolves.toMatchObject({ params: { summaryIndex: 1 } });
     session.completeItem(reasoningId, { status: "succeeded" });
     await fixture.collector.waitFor(
       (message) =>
@@ -779,14 +960,14 @@ describe("AppServerHost HarnessAdapter projection", () => {
             {
               id: `${reasoningId}-summary`,
               type: "reasoning",
-              summary: ["visible analysis"],
+              summary: ["**Visible step**\n\nThen more.", "**Second step?**\n\nYes"],
               content: [],
             },
             {
               id: reasoningId,
               type: "commandExecution",
               command: "thinking",
-              aggregatedOutput: "visible analysis",
+              aggregatedOutput: "Visible step. Then more.\n\nSecond step? Yes",
             },
             { type: "agentMessage", text: "answer" },
           ],
@@ -811,14 +992,14 @@ describe("AppServerHost HarnessAdapter projection", () => {
                 {
                   id: `${reasoningId}-summary`,
                   type: "reasoning",
-                  summary: ["visible analysis"],
+                  summary: ["**Visible step**\n\nThen more.", "**Second step?**\n\nYes"],
                   content: [],
                 },
                 {
                   id: reasoningId,
                   type: "commandExecution",
                   command: "thinking",
-                  aggregatedOutput: "visible analysis",
+                  aggregatedOutput: "Visible step. Then more.\n\nSecond step? Yes",
                 },
                 { type: "agentMessage", text: "answer" },
               ],
@@ -1162,6 +1343,12 @@ describe("AppServerHost HarnessAdapter projection", () => {
       },
     });
     await vi.waitFor(() => expect(notifications()).toBe(beforeOutput + 2));
+    session.emitEvent({
+      type: "usage.request.timing",
+      turnId: hostTurnIdSchema.parse(turnId),
+      timing: { requestId: "native-2", requestStartedAtMs: 500, timeToFirstOutputMs: 500 },
+    });
+    await vi.waitFor(() => expect(notifications()).toBe(beforeOutput + 3));
     // No Context usage, native Token notification or Turn completion is required to refresh.
     expect(
       fixture.collector.messages.some((message) => method(message, "thread/tokenUsage/updated")),
@@ -1180,6 +1367,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
       costSource: "publicPrice",
       sessionCacheHitRatePercent: (2_000 / 3_000) * 100,
       outputTokensPerSecond: 100,
+      latestRequestTimeToFirstOutputMs: 500,
     });
     expect(response.result.usage.totalCostUsd).not.toBe(99);
     expect(response.result.usage.totalCostUsd).toBeGreaterThan(0);
@@ -1548,7 +1736,7 @@ describe("AppServerHost HarnessAdapter projection", () => {
     writeRequest(fixture.desktopInput, {
       id: 40,
       method: "codexhost/thread/model/select",
-      params: { threadId, model },
+      params: jsonObjectSchema.parse({ threadId, model }),
     });
     await fixture.collector.waitFor((message) => requestId(message, 40));
     writeRequest(fixture.desktopInput, {
@@ -2153,6 +2341,327 @@ describe("AppServerHost HarnessAdapter projection", () => {
     ).resolves.toMatchObject({ cwd: "/persisted-worktree" });
     expect(officialWrite).not.toHaveBeenCalled();
     await stopFixture(fixture);
+  });
+
+  it("preserves unavailable stored model and Thinking across fallback Thinking, Permission Mode, and passive state updates", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "codexhost-fallback-preserve-"));
+    const claudeId = harnessIdSchema.parse("claude-code");
+    const seed = new FakeHarnessAdapter(claudeId);
+    const permissionModes = harnessPermissionModeCatalogSchema.parse({
+      modes: [
+        { id: "default", label: "Default" },
+        { id: "auto", label: "Auto" },
+        { id: "bypassPermissions", label: "Bypass", dangerous: true },
+      ],
+      defaultModeId: "default",
+    });
+    const adapter = new FakeHarnessAdapter(
+      claudeId,
+      seed.catalog,
+      false,
+      false,
+      null,
+      permissionModes,
+    );
+    const defaultMode = harnessPermissionModeIdSchema.parse("default");
+    const autoMode = harnessPermissionModeIdSchema.parse("auto");
+    const bypassMode = harnessPermissionModeIdSchema.parse("bypassPermissions");
+    const lowThinking = harnessThinkingOptionIdSchema.parse("low");
+    const offThinking = harnessThinkingOptionIdSchema.parse("off");
+    const highThinking = harnessThinkingOptionIdSchema.parse("high");
+    const fallbackModel = adapter.catalog.defaultModel;
+    if (!fallbackModel) throw new Error("Fake adapter has no default Model");
+    const unavailableModel = harnessModelRefSchema.parse({ id: "unavailable-model-a" });
+
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: "/persisted",
+      model: fallbackModel,
+      thinkingOptionId: highThinking,
+      permissionModeId: defaultMode,
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const source = opened.value;
+    const fakeSource = adapter.sessions[0];
+    if (!fakeSource || !source.initialState.nativeRef) {
+      throw new Error("Fake fallback Session did not expose nativeRef");
+    }
+
+    const savedCarrier = encodeExternalTransportSelection("claude-code", {
+      model: unavailableModel,
+      thinkingOptionId: lowThinking,
+      permissionModeId: defaultMode,
+    });
+    const threadId = hostThreadIdSchema.parse("fallback-preserve-thread");
+    const store = new MappingStore({ directory });
+    await store.initialize();
+    await store.createProvisional({
+      hostThreadId: threadId,
+      createRequestId: "fallback-preserve-create",
+      harnessId: claudeId,
+      cwd: "/persisted",
+      title: "Fallback Preserve",
+      transportModelId: savedCarrier,
+      ephemeral: false,
+      historyMode: "legacy",
+    });
+    await store.commitReady({
+      hostThreadId: threadId,
+      nativeSessionRef: source.initialState.nativeRef,
+      turnMappings: [],
+    });
+    await store.close();
+
+    const fixture = createFixture({
+      externalAdapters: new Map<ExternalHarnessId, FakeHarnessAdapter>([["claude-code", adapter]]),
+      mappingStoreDirectory: directory,
+    });
+
+    try {
+      // 1. Resume triggers fallback to fallbackModel/high while preserving stored unavailableModel/low.
+      writeRequest(fixture.desktopInput, {
+        id: 70,
+        method: "thread/resume",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 70)),
+      ).resolves.toMatchObject({
+        result: {
+          model: encodeExternalTransportSelection("claude-code", {
+            model: fallbackModel,
+            thinkingOptionId: highThinking,
+            permissionModeId: defaultMode,
+          }),
+        },
+      });
+      await expect(fixture.mappingStore.getThread(threadId)).resolves.toMatchObject({
+        transportModelId: savedCarrier,
+      });
+
+      // 2. Changing Thinking on the live fallback model updates live state without touching stored model/Thinking.
+      writeRequest(fixture.desktopInput, {
+        id: 71,
+        method: "codexhost/thread/thinking/select",
+        params: { threadId, thinkingOptionId: offThinking },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 71)),
+      ).resolves.toMatchObject({
+        result: {
+          effectiveModel: fallbackModel,
+          effectiveThinkingOptionId: offThinking,
+          effectivePermissionModeId: defaultMode,
+        },
+      });
+      await expect(fixture.mappingStore.getThread(threadId)).resolves.toMatchObject({
+        transportModelId: savedCarrier,
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 72,
+        method: "thread/resume",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 72)),
+      ).resolves.toMatchObject({
+        result: {
+          model: encodeExternalTransportSelection("claude-code", {
+            model: fallbackModel,
+            thinkingOptionId: offThinking,
+            permissionModeId: defaultMode,
+          }),
+        },
+      });
+
+      // 3. Changing Permission Mode updates live state AND merges Permission Mode into the preserved stored record.
+      writeRequest(fixture.desktopInput, {
+        id: 73,
+        method: "codexhost/thread/permission-mode/select",
+        params: { threadId, permissionModeId: autoMode },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 73)),
+      ).resolves.toMatchObject({
+        result: {
+          effectiveModel: fallbackModel,
+          effectivePermissionModeId: autoMode,
+        },
+      });
+      const expectedAfterAuto = encodeExternalTransportSelection("claude-code", {
+        model: unavailableModel,
+        thinkingOptionId: lowThinking,
+        permissionModeId: autoMode,
+      });
+      await expect(fixture.mappingStore.getThread(threadId)).resolves.toMatchObject({
+        transportModelId: expectedAfterAuto,
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 74,
+        method: "thread/resume",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 74)),
+      ).resolves.toMatchObject({
+        result: {
+          model: encodeExternalTransportSelection("claude-code", {
+            model: fallbackModel,
+            thinkingOptionId: offThinking,
+            permissionModeId: autoMode,
+          }),
+        },
+      });
+
+      // 4a. Passive session.state.changed with unchanged Permission Mode still updates live
+      //     transportModelId (e.g. fallback Thinking changes from off to high) without writing disk.
+      fakeSource.emitEvent({
+        type: "session.state.changed",
+        state: {
+          ...fakeSource.state,
+          effectiveModel: fallbackModel,
+          effectiveThinkingOptionId: highThinking,
+          effectivePermissionModeId: autoMode,
+        },
+      });
+      await vi.waitFor(async () => {
+        const res = await fixture.host.handleClientRequest("thread/resume", { threadId });
+        expect(res).toMatchObject({
+          result: {
+            model: encodeExternalTransportSelection("claude-code", {
+              model: fallbackModel,
+              thinkingOptionId: highThinking,
+              permissionModeId: autoMode,
+            }),
+          },
+        });
+      });
+      expect((await fixture.mappingStore.getThread(threadId))?.transportModelId).toBe(
+        expectedAfterAuto,
+      );
+
+      // 4b. Passive session.state.changed moving fallback to model C without Thinking clears
+      //     stale fallback Thinking in live state while preserving stored model A + Thinking.
+      const fallbackModelC = { id: "claude-fallback-no-thinking" };
+      const initialThinkingOptions = fakeSource.state.availableThinkingOptions;
+      fakeSource.emitEvent({
+        type: "session.state.changed",
+        state: {
+          nativeRef: fakeSource.state.nativeRef,
+          effectiveModel: fallbackModelC,
+          effectivePermissionModeId: bypassMode,
+          ...(fakeSource.state.permissionModeCatalog
+            ? { permissionModeCatalog: fakeSource.state.permissionModeCatalog }
+            : {}),
+        },
+      });
+      const expectedAfterBypass = encodeExternalTransportSelection("claude-code", {
+        model: unavailableModel,
+        thinkingOptionId: lowThinking,
+        permissionModeId: bypassMode,
+      });
+      await vi.waitFor(async () => {
+        const current = await fixture.mappingStore.getThread(threadId);
+        expect(current?.transportModelId).toBe(expectedAfterBypass);
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 75,
+        method: "thread/resume",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 75)),
+      ).resolves.toMatchObject({
+        result: {
+          model: encodeExternalTransportSelection("claude-code", {
+            model: fallbackModelC,
+            permissionModeId: bypassMode,
+          }),
+        },
+      });
+
+      // 4c. Move back to fallbackModel/off before verifying permissionMode.select recovery uses
+      //     confirmed Thinking `low` (never leaking fallback `off`) when returning to stored A.
+      fakeSource.emitEvent({
+        type: "session.state.changed",
+        state: {
+          ...fakeSource.state,
+          ...(initialThinkingOptions ? { availableThinkingOptions: initialThinkingOptions } : {}),
+          effectiveModel: fallbackModel,
+          effectiveThinkingOptionId: offThinking,
+          effectivePermissionModeId: bypassMode,
+        },
+      });
+      await vi.waitFor(async () => {
+        const res = await fixture.host.handleClientRequest("thread/resume", { threadId });
+        expect(res).toMatchObject({
+          result: {
+            model: encodeExternalTransportSelection("claude-code", {
+              model: fallbackModel,
+              thinkingOptionId: offThinking,
+              permissionModeId: bypassMode,
+            }),
+          },
+        });
+      });
+
+      const originalExecute = fakeSource.execute.bind(fakeSource);
+      vi.spyOn(fakeSource, "execute").mockImplementationOnce(async (command) => {
+        if (command.type === "permissionMode.select") {
+          fakeSource.emitEvent({
+            type: "session.state.changed",
+            state: {
+              ...fakeSource.state,
+              availableThinkingOptions: adapter.catalog.thinkingOptions,
+              effectiveModel: unavailableModel,
+              effectiveThinkingOptionId: lowThinking,
+              effectivePermissionModeId: command.permissionModeId,
+            },
+          });
+          return { ok: true, value: undefined };
+        }
+        return originalExecute(command);
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 76,
+        method: "codexhost/thread/permission-mode/select",
+        params: { threadId, permissionModeId: autoMode },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 76)),
+      ).resolves.toMatchObject({
+        result: {
+          effectiveModel: unavailableModel,
+          effectiveThinkingOptionId: lowThinking,
+          effectivePermissionModeId: autoMode,
+        },
+      });
+      expect((await fixture.mappingStore.getThread(threadId))?.transportModelId).toBe(
+        expectedAfterAuto,
+      );
+
+      // 5. Fallback protection has cleared, so subsequent observed Thinking changes persist normally.
+      fakeSource.emitEvent({
+        type: "session.state.changed",
+        state: {
+          ...fakeSource.state,
+          effectiveModel: unavailableModel,
+          effectiveThinkingOptionId: highThinking,
+          effectivePermissionModeId: autoMode,
+        },
+      });
+      const expectedAfterRecoveryThinking = encodeExternalTransportSelection("claude-code", {
+        model: unavailableModel,
+        thinkingOptionId: highThinking,
+        permissionModeId: autoMode,
+      });
+      await vi.waitFor(async () => {
+        const current = await fixture.mappingStore.getThread(threadId);
+        expect(current?.transportModelId).toBe(expectedAfterRecoveryThinking);
+      });
+    } finally {
+      await stopFixture(fixture);
+    }
   });
 });
 

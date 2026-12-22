@@ -1,6 +1,5 @@
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
-import os from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable, Writable } from "node:stream";
 
@@ -24,6 +23,7 @@ import {
 } from "@agentclientprotocol/sdk";
 
 import { parseGrokAvailableCommands, type GrokAvailableCommand } from "./grok-slash-commands.js";
+import { parseGrokModelState } from "./grok-models.js";
 import { GrokExecutableError, grokInvocation, resolveGrokExecutable } from "./command.js";
 import {
   GROK_SESSION_DELETE_METHOD,
@@ -61,6 +61,14 @@ import {
   type GrokQuestionRequest,
   type GrokQuestionResponse,
 } from "./grok-questions.js";
+import {
+  grokHomeDir,
+  grokNativeSessionDirectory,
+  locateGrokNativeSessionInStores,
+  readGrokNativeSignals,
+  readUnifiedSessionHistory,
+  resolveGrokHistorySource,
+} from "./native-storage.js";
 
 export type GrokTransportFaultKind =
   "notInstalled" | "authenticationRequired" | "unavailable" | "protocolError" | "processExited";
@@ -286,7 +294,14 @@ function signalProcessTree(child: ChildProcessWithoutNullStreams, signal: NodeJS
   try {
     process.kill(-child.pid, signal);
   } catch (error) {
-    if (!isRecord(error) || error.code !== "ESRCH") throw error;
+    if (!isRecord(error) || error.code === "ESRCH") return;
+    // macOS can reject a negative-PID signal with EPERM after the detached
+    // group leader has exited; fall back to the child handle.
+    try {
+      child.kill(signal);
+    } catch (fallback) {
+      if (!isRecord(fallback) || fallback.code !== "ESRCH") throw fallback;
+    }
   }
 }
 
@@ -407,48 +422,7 @@ function transportEvent(
   }
 }
 
-export function grokHomeDir(options: Pick<GrokAcpTransportOptions, "environment">): string {
-  const environment = { ...process.env, ...options.environment };
-  const home = environment.HOME ?? environment.USERPROFILE ?? os.homedir();
-  return environment.GROK_HOME ?? path.join(home, ".grok");
-}
-
-export function grokNativeSessionDirectory(
-  options: Pick<GrokAcpTransportOptions, "cwd" | "environment">,
-  sessionId: string,
-): string {
-  return path.join(
-    grokHomeDir(options),
-    "sessions",
-    encodeURIComponent(path.resolve(options.cwd)),
-    sessionId,
-  );
-}
-
-function nativeSessionFile(
-  options: GrokAcpTransportOptions,
-  sessionId: string,
-  fileName: string,
-): string {
-  return path.join(grokNativeSessionDirectory(options, sessionId), fileName);
-}
-
-function nativeHistoryPath(options: GrokAcpTransportOptions, sessionId: string): string {
-  return nativeSessionFile(options, sessionId, "updates.jsonl");
-}
-
-async function readNativeSignals(
-  options: GrokAcpTransportOptions,
-  sessionId: string,
-): Promise<unknown | undefined> {
-  try {
-    return JSON.parse(
-      await readFile(nativeSessionFile(options, sessionId, "signals.json"), "utf8"),
-    );
-  } catch {
-    return undefined;
-  }
-}
+export { grokHomeDir, grokNativeSessionDirectory };
 
 function isMissingFile(error: unknown): boolean {
   return isRecord(error) && error.code === "ENOENT";
@@ -458,57 +432,13 @@ export async function locateGrokNativeSession(
   options: Pick<GrokAcpTransportOptions, "environment">,
   sessionId: string,
 ): Promise<GrokNativeSessionLocation | null> {
-  if (sessionId.length === 0) return null;
-  let entries: Array<{ name: string; isDirectory(): boolean }>;
   try {
-    entries = await readdir(path.join(grokHomeDir(options), "sessions"), { withFileTypes: true });
+    return await locateGrokNativeSessionInStores(options, sessionId);
   } catch (error) {
-    if (isMissingFile(error)) return null;
-    throw new GrokTransportError("unavailable", "Grok Native Session directory could not be read", {
+    throw new GrokTransportError("unavailable", "Grok Native Session metadata could not be read", {
       cause: error,
     });
   }
-  const matches: GrokNativeSessionLocation[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    let summaryRaw: string;
-    try {
-      summaryRaw = await readFile(
-        path.join(grokHomeDir(options), "sessions", entry.name, sessionId, "summary.json"),
-        "utf8",
-      );
-    } catch (error) {
-      if (isMissingFile(error) || (isRecord(error) && error.code === "ENOTDIR")) continue;
-      throw new GrokTransportError(
-        "unavailable",
-        "Grok Native Session metadata could not be read",
-        {
-          cause: error,
-        },
-      );
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(summaryRaw);
-    } catch {
-      continue;
-    }
-    if (!isRecord(parsed)) continue;
-    const info = parsed.info;
-    const cwd =
-      isRecord(info) && typeof info.cwd === "string" && info.cwd.length > 0
-        ? path.resolve(info.cwd)
-        : path.resolve(decodeURIComponent(entry.name));
-    const sourceWorkspaceDir =
-      typeof parsed.source_workspace_dir === "string" && parsed.source_workspace_dir.length > 0
-        ? path.resolve(parsed.source_workspace_dir)
-        : undefined;
-    matches.push({
-      cwd,
-      ...(sourceWorkspaceDir ? { sourceWorkspaceDir } : {}),
-    });
-  }
-  return matches.length === 1 ? (matches[0] ?? null) : null;
 }
 
 export async function readGrokNativeHistory(
@@ -516,13 +446,13 @@ export async function readGrokNativeHistory(
   sessionId: string,
 ): Promise<GrokTransportEvent[]> {
   try {
-    return parseNativeHistory(
-      await readFile(
-        nativeHistoryPath({ ...options, cwd: path.resolve(options.cwd) }, sessionId),
-        "utf8",
-      ),
-      sessionId,
-    );
+    const resolvedOptions = { ...options, cwd: path.resolve(options.cwd) };
+    const source = await resolveGrokHistorySource(resolvedOptions, sessionId);
+    if (!source) return [];
+    if (source.kind === "unified") {
+      return (await readUnifiedSessionHistory(source.sessionDirectory, sessionId)).events;
+    }
+    return parseNativeHistory(await readFile(source.updatesPath, "utf8"), sessionId);
   } catch (error) {
     if (isMissingFile(error)) return [];
     if (error instanceof GrokTransportError) throw error;
@@ -593,16 +523,31 @@ export class GrokAcpTransport {
     if (this.#sessionId) throw new Error("Grok ACP inspection cannot reuse an open Session");
     try {
       const initialize = await this.#ensureInitialized();
+      const connection = this.#connection;
+      if (!connection) throw new GrokTransportError("unavailable", "Grok ACP is unavailable");
       if (initialize.agentCapabilities?.sessionCapabilities?.list) {
-        const connection = this.#connection;
-        if (!connection) throw new GrokTransportError("unavailable", "Grok ACP is unavailable");
         await withTimeout(
           connection.listSessions({ cwd: this.#options.cwd }),
           this.#options.commandTimeoutMs,
           "Grok Session inspection",
         );
       }
-      return initialize;
+      // initialize can contain the fallback catalog from before authentication recovered.
+      // Read the native catalog again after the startup round trips have completed.
+      try {
+        const response = await withTimeout(
+          connection.request("_x.ai/models/list", {}),
+          this.#options.commandTimeoutMs,
+          "Grok Model inspection",
+        );
+        const modelState = isRecord(response) ? response.result : undefined;
+        if (!parseGrokModelState(modelState))
+          throw new GrokTransportError("protocolError", "Grok returned an invalid Model catalog");
+        return { ...initialize, _meta: { ...initialize._meta, modelState } };
+      } catch (error) {
+        if (isGrokMethodNotFound(error)) return initialize;
+        throw error;
+      }
     } catch (error) {
       const classified = classifyStartupError(error);
       await this.close().catch(() => undefined);
@@ -729,7 +674,7 @@ export class GrokAcpTransport {
       this.#replay = null;
       const signals =
         input.kind === "resume" || input.kind === "fork" || input.kind === "rewind"
-          ? await readNativeSignals(this.#options, sessionId)
+          ? await readGrokNativeSignals(this.#options, sessionId)
           : undefined;
       return {
         initialize,
@@ -781,11 +726,33 @@ export class GrokAcpTransport {
   async #forkSession(params: GrokForkParams): Promise<{ newSessionId: string }> {
     if (!this.#connection) throw new GrokTransportError("unavailable", "Grok ACP is unavailable");
     try {
-      const raw = await withTimeout(
-        this.#connection.request(GROK_SESSION_FORK_METHOD, params),
-        this.#options.commandTimeoutMs,
-        "Grok Session fork",
-      );
+      let raw: unknown;
+      try {
+        raw = await withTimeout(
+          this.#connection.request(GROK_SESSION_FORK_METHOD, params),
+          this.#options.commandTimeoutMs,
+          "Grok Session fork",
+        );
+      } catch (error) {
+        const isPlainForkOnly =
+          params.sessionKind !== undefined &&
+          params.sessionKind !== "fork" &&
+          error instanceof RequestError &&
+          error.code === -32602 &&
+          /sessionKind|plain fork/iu.test(
+            typeof error.data === "string" ? error.data : error.message,
+          );
+        if (!isPlainForkOnly) throw error;
+        const { sourceWorkspaceDir: _unused, ...plainParams } = params;
+        raw = await withTimeout(
+          this.#connection.request(GROK_SESSION_FORK_METHOD, {
+            ...plainParams,
+            sessionKind: "fork",
+          }),
+          this.#options.commandTimeoutMs,
+          "Grok Session fork",
+        );
+      }
       const parsed = parseGrokForkResponse(raw);
       if (!parsed) {
         throw new GrokTransportError("protocolError", "Grok Fork returned no Session identity");
@@ -818,15 +785,19 @@ export class GrokAcpTransport {
       environment: this.#options.environment ?? process.env,
     });
     const invocation = grokInvocation(executable, process.platform, this.#startupModelId);
+    const mergedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...this.#options.environment,
+      RUST_LOG: grokPermissionLogFilter(
+        this.#options.environment?.RUST_LOG ?? process.env.RUST_LOG,
+      ),
+    };
+    for (const [key, value] of Object.entries(mergedEnv)) {
+      if (value === undefined) delete mergedEnv[key];
+    }
     const child = spawn(invocation.command, invocation.arguments, {
       cwd: this.#options.cwd,
-      env: {
-        ...process.env,
-        ...this.#options.environment,
-        RUST_LOG: grokPermissionLogFilter(
-          this.#options.environment?.RUST_LOG ?? process.env.RUST_LOG,
-        ),
-      },
+      env: mergedEnv,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -979,10 +950,14 @@ export class GrokAcpTransport {
           : {}),
       },
     );
-    if (!isRecord(response) || !isRecord(response._meta) || !isRecord(response._meta.model)) {
+    if (!isRecord(response) || !isRecord(response._meta)) {
       throw new GrokTransportError("protocolError", "Grok rejected Model configuration");
     }
-    const selected = response._meta.model.Ok;
+    const selected = isRecord(response._meta.model)
+      ? response._meta.model.Ok
+      : isRecord(response._meta.modelState)
+        ? response._meta.modelState.currentModelId
+        : undefined;
     if (typeof selected !== "string" || selected.trim().length === 0) {
       throw new GrokTransportError("protocolError", "Grok rejected Model configuration");
     }
@@ -1007,34 +982,14 @@ export class GrokAcpTransport {
     if (this.#activePrompt || this.#activeCompact || this.#permissionConfirmation) {
       throw new GrokTransportError("unavailable", "Grok ACP Session has an active operation");
     }
-    const confirmation = new GrokPermissionConfirmation(mode);
-    this.#permissionConfirmation = confirmation;
     try {
-      await withTimeout(
-        Promise.all([
-          confirmation.completed,
-          (async () => {
-            const flags = grokPermissionModeSessionMeta(mode);
-            await connection.notify(GROK_PERMISSION_MODE_METHOD, {
-              yolo_mode: flags.yoloMode,
-              auto_mode: flags.autoMode,
-              permission_mode: mode,
-            });
-            // The actor round trip verifies that the target Session still exists
-            // and has processed its queued permission commands. Logs confirm their values.
-            const response = await connection.request("_x.ai/session/info", { sessionId });
-            if (
-              !isRecord(response) ||
-              !isRecord(response.result) ||
-              response.result.sessionId !== sessionId
-            ) {
-              throw new Error("Grok did not confirm the target Session");
-            }
-          })(),
-        ]),
-        this.#options.commandTimeoutMs,
-        "Grok Permission Mode confirmation",
-      );
+      const outcome = await this.#confirmPermissionMode(mode, sessionId);
+      if (outcome === "unchanged" && mode !== "ask") {
+        // Unified Grok also reports Unchanged when policy refuses a more permissive mode.
+        await this.#confirmPermissionMode("ask", sessionId);
+        if ((await this.#confirmPermissionMode(mode, sessionId)) !== "applied")
+          throw new Error("Grok did not apply the requested Permission Mode");
+      }
       if (this.#closed || this.#closing)
         throw new Error("Grok Session closed during configuration");
     } catch (cause) {
@@ -1049,6 +1004,41 @@ export class GrokAcpTransport {
     } finally {
       this.#permissionConfirmation = null;
     }
+  }
+
+  async #confirmPermissionMode(
+    mode: ReturnType<typeof decodeGrokPermissionModeId>,
+    sessionId: string,
+  ): Promise<"applied" | "unchanged"> {
+    const connection = this.#connection!;
+    const confirmation = new GrokPermissionConfirmation(mode, sessionId);
+    this.#permissionConfirmation = confirmation;
+    const [outcome] = await withTimeout(
+      Promise.all([
+        confirmation.completed,
+        (async () => {
+          const flags = grokPermissionModeSessionMeta(mode);
+          await connection.notify(GROK_PERMISSION_MODE_METHOD, {
+            sessionId,
+            yolo_mode: flags.yoloMode,
+            auto_mode: flags.autoMode,
+            permission_mode: mode,
+          });
+          const response = await connection.request("_x.ai/session/info", { sessionId });
+          if (
+            !isRecord(response) ||
+            !isRecord(response.result) ||
+            response.result.sessionId !== sessionId
+          ) {
+            throw new Error("Grok did not confirm the target Session");
+          }
+        })(),
+      ]),
+      this.#options.commandTimeoutMs,
+      "Grok Permission Mode confirmation",
+    );
+    if (this.#closed || this.#closing) throw new Error("Grok Session closed during configuration");
+    return outcome;
   }
 
   close(): Promise<void> {

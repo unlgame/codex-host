@@ -12,6 +12,7 @@ import {
 } from "@codexhost/protocol-core";
 import {
   permissionModeFixedAtCreate,
+  sameHarnessModelRef,
   type HostTurnId,
   type NativeCheckpointRef,
   type NativeSessionRef,
@@ -21,8 +22,9 @@ import {
   externalThreadValue,
   type ExternalThreadRepository,
 } from "./external-thread-repository.js";
-import { DELEGATION_THREAD_ID_ENV } from "./delegation-types.js";
+import { threadDelegationEnvironment } from "./bearer-token.js";
 import type { ExternalThread, ExternalThreadRuntime } from "./external-thread-runtime.js";
+import { ownTurns } from "./external-thread-side-chat.js";
 
 export type ExternalThreadRollbackResult =
   { ok: false; error: ExternalThreadRpcError } | { ok: true; thread: JsonObject };
@@ -54,7 +56,7 @@ function sameCurrentConfiguration(
   replacement: HarnessSessionState,
 ): boolean {
   return (
-    current.effectiveModel?.id === replacement.effectiveModel?.id &&
+    sameHarnessModelRef(current.effectiveModel, replacement.effectiveModel) &&
     current.effectiveThinkingOptionId === replacement.effectiveThinkingOptionId &&
     current.effectivePermissionModeId === replacement.effectivePermissionModeId
   );
@@ -134,10 +136,7 @@ async function executeCurrentLastTurnRollback(input: {
     opened = await adapter.open({
       kind: "rollbackLastTurn",
       cwd: current.cwd,
-      environment: {
-        ...(input.environment ?? process.env),
-        [DELEGATION_THREAD_ID_ENV]: current.id,
-      },
+      environment: threadDelegationEnvironment(input.environment ?? process.env, current.id),
       sourceRef: currentNativeRef as NativeSessionRef,
       ...(configuration.effectiveModel ? { model: configuration.effectiveModel } : {}),
       ...(configuration.effectiveThinkingOptionId
@@ -203,20 +202,226 @@ async function executeCurrentLastTurnRollback(input: {
       error: { code: -32081, message: "External rollback could not be persisted" },
     };
   }
+  // The response lists a Side Chat's own Turns; the runtime keeps the inherited ones as context.
   const thread = externalThreadValue({
     record: aligned.record,
-    turns: aligned.turns,
+    turns: ownTurns(aligned.record, aligned.turns),
     sessionId: current.sessionId,
   });
-  await runtime.replace(current, {
+  const replaced = await runtime.replace(current, {
     record: aligned.record,
     session,
     sessionId: current.sessionId,
     thread,
     turns: aligned.turns,
+    historicalPlans: aligned.historicalPlans,
     restoredState: replacementState,
   });
-  return { ok: true, thread };
+  return { ok: true, thread: replaced.thread };
+}
+
+async function executeCurrentMultiTurnRollback(input: {
+  current: ExternalThread;
+  numTurns: number;
+  adapters: Map<ExternalHarnessId, HarnessAdapter>;
+  repository: ExternalThreadRepository;
+  runtime: ExternalThreadRuntime;
+  environment?: NodeJS.ProcessEnv;
+}): Promise<ExternalThreadRollbackResult> {
+  const { current, numTurns, adapters, repository, runtime } = input;
+  const currentRecord = current.record;
+  const retainedCount = currentRecord.turnMappings.length - numTurns;
+  if (numTurns <= 0 || retainedCount < 0 || retainedCount >= currentRecord.turnMappings.length) {
+    return {
+      ok: false,
+      error: { code: -32080, message: "External Rewind boundary is out of range" },
+    };
+  }
+  const currentNativeRef = currentRecord.nativeSessionRef;
+  const adapter = adapters.get(current.harnessId);
+  if (!currentNativeRef || !adapter) {
+    return {
+      ok: false,
+      error: { code: -32079, message: "External Native Session is unavailable" },
+    };
+  }
+
+  const configuration = currentConfiguration(current);
+  const env = threadDelegationEnvironment(input.environment ?? process.env, current.id);
+  const configHints = {
+    ...(configuration.effectiveModel ? { model: configuration.effectiveModel } : {}),
+    ...(configuration.effectiveThinkingOptionId
+      ? { thinkingOptionId: configuration.effectiveThinkingOptionId }
+      : {}),
+    ...(configuration.effectivePermissionModeId
+      ? { permissionModeId: configuration.effectivePermissionModeId }
+      : {}),
+  };
+
+  let opened: Awaited<ReturnType<HarnessAdapter["open"]>>;
+  if (!current.session.capabilities.history.fork) {
+    return {
+      ok: false,
+      error: {
+        code: -32076,
+        message: "External Harness does not support rewinding to earlier Turns",
+      },
+    };
+  }
+  if (retainedCount === 0) {
+    try {
+      opened = await adapter.open({
+        kind: "create",
+        cwd: current.cwd,
+        environment: env,
+        ...configHints,
+      });
+    } catch {
+      return { ok: false, error: { code: -32076, message: "External Thread rewind failed" } };
+    }
+    // Lazy-ID Harnesses (e.g. Antigravity, Claude Code) leave `nativeRef` unset until the
+    // first Turn runs. Derive a materialized 0-Turn Session via `fork(turn 0) -> rollbackLastTurn`
+    // so the persisted record stays `ready` with a distinct Native Session ID.
+    if (opened.ok && !opened.value.initialState.nativeRef) {
+      await opened.value.close().catch(() => undefined);
+      const firstCheckpoint = currentRecord.turnMappings[0]?.nativeCheckpointRef;
+      if (current.session.capabilities.history.rollbackLastTurn && firstCheckpoint) {
+        let forkedOne: Awaited<ReturnType<HarnessAdapter["open"]>>;
+        try {
+          forkedOne = await adapter.open({
+            kind: "fork",
+            cwd: current.cwd,
+            environment: env,
+            sourceRef: currentNativeRef as NativeSessionRef,
+            checkpoint: firstCheckpoint as NativeCheckpointRef,
+            ...configHints,
+          });
+        } catch {
+          return { ok: false, error: { code: -32076, message: "External Thread rewind failed" } };
+        }
+        if (!forkedOne.ok) {
+          return { ok: false, error: mapExternalThreadHarnessError(forkedOne.error, "fork") };
+        }
+        const oneTurnRef = forkedOne.value.initialState.nativeRef;
+        await forkedOne.value.close().catch(() => undefined);
+        if (
+          !oneTurnRef ||
+          oneTurnRef.harnessId !== current.harnessId ||
+          oneTurnRef.nativeSessionId === currentNativeRef.nativeSessionId
+        ) {
+          return {
+            ok: false,
+            error: { code: -32076, message: "External rewind did not create a distinct Session" },
+          };
+        }
+        try {
+          opened = await adapter.open({
+            kind: "rollbackLastTurn",
+            cwd: current.cwd,
+            environment: env,
+            sourceRef: oneTurnRef,
+            ...configHints,
+          });
+        } catch {
+          return { ok: false, error: { code: -32076, message: "External Thread rewind failed" } };
+        }
+      }
+    }
+  } else {
+    const boundary = currentRecord.turnMappings[retainedCount - 1];
+    if (!boundary?.nativeCheckpointRef) {
+      return {
+        ok: false,
+        error: { code: -32080, message: "External Fork Checkpoint is unavailable" },
+      };
+    }
+    try {
+      opened = await adapter.open({
+        kind: "fork",
+        cwd: current.cwd,
+        environment: env,
+        sourceRef: currentNativeRef as NativeSessionRef,
+        checkpoint: boundary.nativeCheckpointRef as NativeCheckpointRef,
+        ...configHints,
+      });
+    } catch {
+      return { ok: false, error: { code: -32076, message: "External Thread rewind failed" } };
+    }
+  }
+
+  if (!opened.ok) {
+    return { ok: false, error: mapExternalThreadHarnessError(opened.error, "fork") };
+  }
+
+  const session = opened.value;
+  const finalNativeRef = session.initialState.nativeRef;
+  if (
+    !finalNativeRef ||
+    finalNativeRef.harnessId !== current.harnessId ||
+    finalNativeRef.nativeSessionId === currentNativeRef.nativeSessionId
+  ) {
+    await session.close().catch(() => undefined);
+    return {
+      ok: false,
+      error: { code: -32076, message: "External rewind did not create a distinct Session" },
+    };
+  }
+  const configurationError = await restoreCurrentConfiguration(session, configuration);
+  if (configurationError) {
+    await session.close().catch(() => undefined);
+    return { ok: false, error: configurationError };
+  }
+  const snapshot = await session.readSnapshot();
+  if (!snapshot.ok) {
+    await session.close().catch(() => undefined);
+    return { ok: false, error: mapExternalThreadHarnessError(snapshot.error, "read") };
+  }
+  if (snapshot.value.turns.length !== retainedCount) {
+    await session.close().catch(() => undefined);
+    return {
+      ok: false,
+      error: { code: -32080, message: "External rewind result does not match the target boundary" },
+    };
+  }
+  const replacementState = snapshot.value.state ?? session.initialState;
+  if (!sameCurrentConfiguration(configuration, replacementState)) {
+    await session.close().catch(() => undefined);
+    return {
+      ok: false,
+      error: { code: -32080, message: "External rewind changed configuration" },
+    };
+  }
+
+  let aligned;
+  try {
+    aligned = await repository.commitTurnPrefixRollback(
+      currentRecord,
+      finalNativeRef as NativeSessionRef,
+      snapshot.value,
+      retainedCount,
+    );
+  } catch {
+    await session.close().catch(() => undefined);
+    return {
+      ok: false,
+      error: { code: -32081, message: "External rewind could not be persisted" },
+    };
+  }
+  const thread = externalThreadValue({
+    record: aligned.record,
+    turns: ownTurns(aligned.record, aligned.turns),
+    sessionId: current.sessionId,
+  });
+  const replaced = await runtime.replace(current, {
+    record: aligned.record,
+    session,
+    sessionId: current.sessionId,
+    thread,
+    turns: aligned.turns,
+    historicalPlans: aligned.historicalPlans,
+    restoredState: replacementState,
+  });
+  return { ok: true, thread: replaced.thread };
 }
 
 export async function executeExternalThreadRollback(input: {
@@ -226,26 +431,97 @@ export async function executeExternalThreadRollback(input: {
   repository: ExternalThreadRepository;
   runtime: ExternalThreadRuntime;
   expectedLastTurnId?: HostTurnId;
+  rewindBeforeTurnId?: HostTurnId;
+  hasQueuedItems?: (threadId: ExternalThread["id"]) => boolean;
   environment?: NodeJS.ProcessEnv;
 }): Promise<ExternalThreadRollbackResult> {
-  const { derived, rollback, adapters, repository, runtime, expectedLastTurnId } = input;
-  if (derived.running) {
+  const {
+    derived,
+    rollback,
+    adapters,
+    repository,
+    runtime,
+    expectedLastTurnId,
+    rewindBeforeTurnId,
+    hasQueuedItems,
+  } = input;
+  if (derived.running || derived.admittingTurnId !== null) {
     return { ok: false, error: { code: -32072, message: "External Thread has an active Turn" } };
   }
-  // Native history may have split a steered Turn that Desktop still shows whole. Only the undone
-  // Turns matter: Turns after a split still map one-to-one to native Turns.
-  const undone = derived.record.turnMappings.slice(-rollback.numTurns);
-  if (undone.some((mapping) => derived.steeredTurnIds.has(mapping.hostTurnId))) {
+  if (hasQueuedItems?.(derived.id)) {
     return {
       ok: false,
-      error: {
-        code: -32080,
-        message: "A Turn here took steered input; reopen the Thread before undoing Turns",
-      },
+      error: { code: -32080, message: "Clear pending queued messages before rewinding history." },
     };
+  }
+  if (rewindBeforeTurnId === undefined) {
+    // Native history may have split a steered Turn that Desktop still shows whole. Only the undone
+    // Turns matter: Turns after a split still map one-to-one to native Turns.
+    const undone = derived.record.turnMappings.slice(-rollback.numTurns);
+    if (undone.some((mapping) => derived.steeredTurnIds.has(mapping.hostTurnId))) {
+      return {
+        ok: false,
+        error: {
+          code: -32080,
+          message: "A Turn here took steered input; reopen the Thread before undoing Turns",
+        },
+      };
+    }
   }
   const refreshError = await runtime.refresh(derived);
   if (refreshError) return { ok: false, error: refreshError };
+  let effectiveNumTurns = rollback.numTurns;
+  if (rewindBeforeTurnId !== undefined) {
+    const targetIndex = derived.record.turnMappings.findIndex(
+      (mapping) => mapping.hostTurnId === rewindBeforeTurnId,
+    );
+    if (targetIndex < 0) {
+      return {
+        ok: false,
+        error: { code: -32080, message: "External Rewind boundary is unavailable" },
+      };
+    }
+    effectiveNumTurns = derived.record.turnMappings.length - targetIndex;
+    const undone = derived.record.turnMappings.slice(-effectiveNumTurns);
+    if (undone.some((mapping) => derived.steeredTurnIds.has(mapping.hostTurnId))) {
+      return {
+        ok: false,
+        error: {
+          code: -32080,
+          message: "A Turn here took steered input; reopen the Thread before undoing Turns",
+        },
+      };
+    }
+  }
+  if (effectiveNumTurns >= 1 && derived.pendingIdentityTurns.length > 0) {
+    const pendingIds = new Set<string>(
+      derived.pendingIdentityTurns.map(({ hostTurnId }) => hostTurnId),
+    );
+    if (
+      derived.turns
+        .slice(-effectiveNumTurns)
+        .some((turn) => typeof turn.id === "string" && pendingIds.has(turn.id))
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: -32080,
+          message: "External rollback includes a Turn without a confirmed Native identity",
+        },
+      };
+    }
+  }
+  const displayedLastTurn = derived.turns.at(-1);
+  if (
+    rewindBeforeTurnId === undefined &&
+    displayedLastTurn &&
+    displayedLastTurn.id !== derived.record.turnMappings.at(-1)?.hostTurnId
+  ) {
+    return {
+      ok: false,
+      error: { code: -32080, message: "The last Turn has no Native history to roll back" },
+    };
+  }
   if (
     expectedLastTurnId !== undefined &&
     derived.record.turnMappings.at(-1)?.hostTurnId !== expectedLastTurnId
@@ -255,9 +531,29 @@ export async function executeExternalThreadRollback(input: {
       error: { code: -32080, message: "External Revert boundary is unavailable" },
     };
   }
-  if (rollback.numTurns === 1 && derived.session.capabilities.history.rollbackLastTurn) {
+  // A Side Chat lists only its own Turns, so only those can be undone.
+  const inherited = derived.record.attachedToThreadId
+    ? (derived.record.inheritedTurnCount ?? 0)
+    : 0;
+  if (inherited > 0 && effectiveNumTurns > derived.record.turnMappings.length - inherited) {
+    return {
+      ok: false,
+      error: { code: -32602, message: "A Side Chat cannot undo the history it inherited" },
+    };
+  }
+  if (effectiveNumTurns === 1 && derived.session.capabilities.history.rollbackLastTurn) {
     return executeCurrentLastTurnRollback({
       current: derived,
+      adapters,
+      repository,
+      runtime,
+      ...(input.environment ? { environment: input.environment } : {}),
+    });
+  }
+  if (rewindBeforeTurnId !== undefined) {
+    return executeCurrentMultiTurnRollback({
+      current: derived,
+      numTurns: effectiveNumTurns,
       adapters,
       repository,
       runtime,
@@ -298,7 +594,7 @@ export async function executeExternalThreadRollback(input: {
       error: { code: -32076, message: "External rollback source lineage is unsupported" },
     };
   }
-  if (!source.running) {
+  if (!source.running && !source.admittingTurnId) {
     const sourceRefreshError = await runtime.refresh(source);
     if (sourceRefreshError) return { ok: false, error: sourceRefreshError };
   }
@@ -344,10 +640,7 @@ export async function executeExternalThreadRollback(input: {
     opened = await adapter.open({
       kind: "fork",
       cwd: derived.cwd,
-      environment: {
-        ...(input.environment ?? process.env),
-        [DELEGATION_THREAD_ID_ENV]: derived.id,
-      },
+      environment: threadDelegationEnvironment(input.environment ?? process.env, derived.id),
       sourceRef: sourceNativeRef as NativeSessionRef,
       checkpoint: boundary.nativeCheckpointRef as NativeCheckpointRef,
     });
@@ -401,15 +694,16 @@ export async function executeExternalThreadRollback(input: {
   }
   const thread = externalThreadValue({
     record: aligned.record,
-    turns: aligned.turns,
+    turns: ownTurns(aligned.record, aligned.turns),
     sessionId: derived.sessionId,
   });
-  await runtime.replace(derived, {
+  const replaced = await runtime.replace(derived, {
     record: aligned.record,
     session,
     sessionId: derived.sessionId,
     thread,
     turns: aligned.turns,
+    historicalPlans: aligned.historicalPlans,
   });
-  return { ok: true, thread };
+  return { ok: true, thread: replaced.thread };
 }

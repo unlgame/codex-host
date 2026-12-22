@@ -6,7 +6,15 @@ import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
-import type { PermissionUpdate, Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  BackgroundTaskSummary,
+  PermissionUpdate,
+  Query,
+  SDKMessage,
+  SessionCronSummary,
+  StopHookInput,
+  query,
+} from "@anthropic-ai/claude-agent-sdk";
 import { harnessThinkingOptionIdSchema } from "@codexhost/shared-contracts";
 
 import {
@@ -179,6 +187,10 @@ describe("ClaudeSdkTransport context Usage", () => {
       maxTokens: 200,
       model: "runtime-model",
     });
+    expect(value.fakeQuery.getContextUsage).toHaveBeenLastCalledWith({ detail: "full" });
+
+    await value.transport.getContextUsage("summary");
+    expect(value.fakeQuery.getContextUsage).toHaveBeenLastCalledWith({ detail: "summary" });
 
     value.fakeQuery.getContextUsage.mockResolvedValueOnce({
       totalTokens: -1,
@@ -569,6 +581,13 @@ describe("ClaudeSdkTransport Tool interpretation", () => {
     const value = fixture();
     await value.transport.start();
     expect(options(value)).not.toHaveProperty("settingSources");
+    await value.transport.close();
+  });
+
+  it("uses the Claude Code default system prompt for formal sessions", async () => {
+    const value = fixture();
+    await value.transport.start();
+    expect(options(value).systemPrompt).toEqual({ type: "preset", preset: "claude_code" });
     await value.transport.close();
   });
 
@@ -964,10 +983,27 @@ describe("ClaudeSdkTransport live autonomous continuation", () => {
         "00000000-0000-4000-8000-0000000000b1",
         (event) => events.push(event),
       );
-      pushAssistantText(value.fakeQuery, "ANSWER", "00000000-0000-4000-8000-0000000000b2");
+      const assistantId = "00000000-0000-4000-8000-0000000000b2";
+      value.fakeQuery.push({
+        type: "stream_event",
+        uuid: assistantId,
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "thinking_delta", thinking: "Planning" },
+        },
+      } as unknown as SDKMessage);
+      const reasoning = {
+        type: "reasoning.delta",
+        messageId: `${assistantId}:thinking:0`,
+        delta: "Planning",
+      };
+      await vi.waitFor(() => expect(events).toContainEqual(reasoning));
+      pushAssistantText(value.fakeQuery, "ANSWER", assistantId);
       completeTurn(value.fakeQuery);
       await expect(requested).resolves.toEqual({ status: "succeeded" });
       expect(texts(events)).toEqual(["ANSWER"]);
+      expect(events.filter((event) => event.type === "reasoning.delta")).toEqual([reasoning]);
       expect(turns).toEqual([]);
 
       // The next continuation starts fresh instead of inheriting the abandoned Segment.
@@ -977,6 +1013,70 @@ describe("ClaudeSdkTransport live autonomous continuation", () => {
       await vi.waitFor(() => expect(ended(turns)).toHaveLength(1));
       expect(turns[0]).toMatchObject({ nativeTurnKey: "00000000-0000-4000-8000-0000000000c1" });
       expect(texts(turns[0]?.events ?? [])).toEqual(["PART-C"]);
+    } finally {
+      await value.transport.close();
+    }
+  });
+
+  it("starts an autonomous Turn on the first thinking delta and rejects requested takeover", async () => {
+    const value = fixture();
+    const turns = recordAutonomousTurns(value.transport);
+    value.transport.setThreadEventHandler(() => undefined);
+    await value.transport.start();
+    try {
+      const assistantId = "00000000-0000-4000-8000-0000000000d1";
+      value.fakeQuery.push({
+        type: "stream_event",
+        uuid: assistantId,
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "thinking_delta", thinking: "pending" },
+        },
+      } as unknown as SDKMessage);
+      const prefix = {
+        type: "reasoning.delta",
+        messageId: `${assistantId}:thinking:0`,
+        delta: "pending",
+      };
+      await vi.waitFor(() => expect(turns[0]?.events).toEqual([prefix]));
+      const requestedEvents: ClaudeTurnEvent[] = [];
+      await expect(
+        value.transport.runTurn("user message", "00000000-0000-4000-8000-0000000000d2", (event) =>
+          requestedEvents.push(event),
+        ),
+      ).rejects.toThrow("Claude SDK transport is busy");
+      value.fakeQuery.push({
+        type: "stream_event",
+        uuid: assistantId,
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "thinking_delta", thinking: " summary" },
+        },
+      } as unknown as SDKMessage);
+      const suffix = { ...prefix, delta: " summary" };
+      await vi.waitFor(() => expect(turns[0]?.events).toEqual([prefix, suffix]));
+      value.fakeQuery.push({
+        type: "assistant",
+        uuid: assistantId,
+        parent_tool_use_id: null,
+        message: {
+          content: [{ type: "thinking", thinking: "pending summary", signature: "unknown" }],
+        },
+      } as unknown as SDKMessage);
+      pushAssistantText(value.fakeQuery, "ANSWER", "00000000-0000-4000-8000-0000000000d3");
+      completeTurn(value.fakeQuery);
+
+      await vi.waitFor(() => expect(ended(turns)).toHaveLength(1));
+      const events = turns[0]?.events ?? [];
+      expect(events.filter((event) => event.type.startsWith("reasoning"))).toEqual([
+        prefix,
+        suffix,
+        { type: "reasoning.completed", messageId: `${assistantId}:thinking:0` },
+      ]);
+      expect(texts(events)).toEqual(["ANSWER"]);
+      expect(requestedEvents).toEqual([]);
     } finally {
       await value.transport.close();
     }
@@ -1068,20 +1168,282 @@ describe("ClaudeSdkTransport live autonomous continuation", () => {
       await value.transport.close();
     }
   });
+
+  it("routes AskUserQuestion on a live autonomous Turn and supersedes it on native Result", async () => {
+    const value = fixture();
+    const turns = recordAutonomousTurns(value.transport);
+    value.transport.setThreadEventHandler(() => undefined);
+    await value.transport.start();
+    try {
+      const canUseTool = options(value).canUseTool;
+      if (!canUseTool) throw new Error("SDK canUseTool callback was not configured");
+
+      // Without an autonomous Segment, out-of-Turn callbacks are still denied even with a handler.
+      await expect(
+        canUseTool("AskUserQuestion", questionInput(), {
+          signal: new AbortController().signal,
+          toolUseID: "idle-question-tool",
+          requestId: "idle-question-control",
+        }),
+      ).resolves.toMatchObject({ behavior: "deny", toolUseID: "idle-question-tool" });
+      expect(turns).toEqual([]);
+
+      pushTaskNotification(value.fakeQuery, "00000000-0000-4000-8000-0000000000a1", "bash-1");
+      pushAssistantText(
+        value.fakeQuery,
+        "Checking options",
+        "00000000-0000-4000-8000-0000000000a2",
+      );
+      await vi.waitFor(() => expect(turns).toHaveLength(1));
+
+      const answered = canUseTool("AskUserQuestion", questionInput(), {
+        signal: new AbortController().signal,
+        toolUseID: "auto-question-1",
+        requestId: "auto-question-control-1",
+      });
+      const firstRequest = turns[0]?.events.find(
+        (event) => event.type === "interaction.requested" && event.request.type === "question",
+      );
+      if (firstRequest?.type !== "interaction.requested") {
+        throw new Error("Autonomous Question was not emitted");
+      }
+      await value.transport.respondToInteraction({
+        type: "question",
+        requestId: firstRequest.request.requestId,
+        answers: { "Which path?": "Alpha" },
+      });
+      await expect(answered).resolves.toEqual({
+        behavior: "allow",
+        updatedInput: { ...questionInput(), answers: { "Which path?": "Alpha" } },
+        toolUseID: "auto-question-1",
+        decisionClassification: "user_temporary",
+      });
+      expect(turns[0]?.events.at(-1)).toEqual({
+        type: "interaction.closed",
+        requestId: firstRequest.request.requestId,
+        reason: "responded",
+      });
+
+      const superseded = canUseTool("AskUserQuestion", questionInput(), {
+        signal: new AbortController().signal,
+        toolUseID: "auto-question-2",
+        requestId: "auto-question-control-2",
+      });
+      const secondRequest = turns[0]?.events.findLast(
+        (event) => event.type === "interaction.requested" && event.request.type === "question",
+      );
+      if (secondRequest?.type !== "interaction.requested") {
+        throw new Error("Second autonomous Question was not emitted");
+      }
+      completeTurn(value.fakeQuery);
+      await expect(superseded).resolves.toMatchObject({
+        behavior: "deny",
+        toolUseID: "auto-question-2",
+      });
+      await vi.waitFor(() => expect(ended(turns)).toHaveLength(1));
+      expect(turns[0]?.events.at(-1)).toEqual({
+        type: "interaction.closed",
+        requestId: secondRequest.request.requestId,
+        reason: "superseded",
+      });
+      expect(value.onFault).not.toHaveBeenCalled();
+    } finally {
+      await value.transport.close();
+    }
+  });
+
+  it("starts a pending autonomous Segment on a Root callback while denying agent-scoped or malformed ones", async () => {
+    const value = fixture();
+    const turns = recordAutonomousTurns(value.transport);
+    const threadEvents: ClaudeTurnEvent[] = [];
+    value.transport.setThreadEventHandler((event) => threadEvents.push(event));
+    await value.transport.start();
+    try {
+      const canUseTool = options(value).canUseTool;
+      if (!canUseTool) throw new Error("SDK canUseTool callback was not configured");
+
+      pushTaskNotification(value.fakeQuery, "00000000-0000-4000-8000-0000000000a1", "bash-1");
+      await vi.waitFor(() => expect(threadEvents).toHaveLength(1));
+      expect(turns).toEqual([]);
+
+      await expect(
+        canUseTool(
+          "Bash",
+          { command: "ls" },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "pending-agent-tool",
+            requestId: "pending-agent-control",
+            agentID: "agent-1",
+          },
+        ),
+      ).resolves.toMatchObject({ behavior: "deny", toolUseID: "pending-agent-tool" });
+      await expect(
+        canUseTool(
+          "AskUserQuestion",
+          { questions: [] },
+          {
+            signal: new AbortController().signal,
+            toolUseID: "pending-bad-question",
+            requestId: "pending-bad-control",
+          },
+        ),
+      ).resolves.toMatchObject({ behavior: "deny", toolUseID: "pending-bad-question" });
+      expect(turns).toEqual([]);
+
+      const permission = canUseTool("AskUserQuestion", questionInput(), {
+        signal: new AbortController().signal,
+        toolUseID: "pending-root-question",
+        requestId: "pending-root-control",
+      });
+      expect(turns).toHaveLength(1);
+      expect(turns[0]).toMatchObject({
+        nativeTurnKey: "00000000-0000-4000-8000-0000000000a1",
+        events: [{ type: "interaction.requested", request: { type: "question" } }],
+      });
+      await expect(
+        value.transport.runTurn("follow-up", "00000000-0000-4000-8000-0000000000b1", () => {
+          throw new Error("Busy autonomous Turn must not be taken over");
+        }),
+      ).rejects.toThrow("Claude SDK transport is busy");
+
+      const requested = turns[0]?.events[0];
+      if (requested?.type !== "interaction.requested") {
+        throw new Error("Pending autonomous Question was not emitted");
+      }
+      await value.transport.respondToInteraction({
+        type: "question",
+        requestId: requested.request.requestId,
+        answers: { "Which path?": "Beta" },
+      });
+      await expect(permission).resolves.toMatchObject({
+        behavior: "allow",
+        updatedInput: { ...questionInput(), answers: { "Which path?": "Beta" } },
+        toolUseID: "pending-root-question",
+      });
+      pushAssistantText(value.fakeQuery, "Done", "00000000-0000-4000-8000-0000000000a2");
+      completeTurn(value.fakeQuery);
+      await vi.waitFor(() => expect(ended(turns)).toHaveLength(1));
+      expect(texts(turns[0]?.events ?? [])).toEqual(["Done"]);
+      expect(value.onFault).not.toHaveBeenCalled();
+    } finally {
+      await value.transport.close();
+    }
+  });
+
+  it("keeps an agent-scoped approval open across an autonomous Root terminal when held idle-live", async () => {
+    const value = fixture();
+    const autonomousEvents: ClaudeTurnEvent[] = [];
+    const idleEvents: ClaudeTurnEvent[] = [];
+    let autonomousTerminal = false;
+    value.transport.setThreadEventHandler(() => undefined);
+    value.transport.setIdleTurnHandler({
+      onEvent: (event) => idleEvents.push(event),
+      onTerminal: () => undefined,
+    });
+    value.transport.setAutonomousTurnHandler({
+      start: () => undefined,
+      onEvent: (event) => autonomousEvents.push(event),
+      onTerminal: () => {
+        autonomousTerminal = true;
+        value.transport.setIdleLive(true);
+      },
+    });
+    await value.transport.start();
+    try {
+      const canUseTool = options(value).canUseTool;
+      if (!canUseTool) throw new Error("SDK canUseTool callback was not configured");
+
+      pushTaskNotification(value.fakeQuery, "00000000-0000-4000-8000-0000000000a1", "bash-1");
+      pushAssistantText(value.fakeQuery, "Delegated", "00000000-0000-4000-8000-0000000000a2");
+      await vi.waitFor(() => expect(texts(autonomousEvents)).toEqual(["Delegated"]));
+
+      const approval = canUseTool(
+        "Bash",
+        { command: "ls" },
+        {
+          signal: new AbortController().signal,
+          toolUseID: "auto-agent-tool",
+          requestId: "auto-agent-control",
+          displayName: "Bash",
+          agentID: "agent-1",
+        },
+      );
+      const requested = autonomousEvents.find(
+        (event) => event.type === "interaction.requested" && event.agentScoped === true,
+      );
+      if (requested?.type !== "interaction.requested") {
+        throw new Error("Agent-scoped approval was not emitted");
+      }
+
+      completeTurn(value.fakeQuery);
+      await vi.waitFor(() => expect(autonomousTerminal).toBe(true));
+      expect(autonomousEvents.some((event) => event.type === "interaction.closed")).toBe(false);
+
+      await value.transport.respondToInteraction({
+        type: "approval",
+        requestId: requested.request.requestId,
+        decision: "allowOnce",
+      });
+      await expect(approval).resolves.toMatchObject({
+        behavior: "allow",
+        toolUseID: "auto-agent-tool",
+      });
+      expect(idleEvents).toEqual([
+        {
+          type: "interaction.closed",
+          requestId: requested.request.requestId,
+          reason: "responded",
+        },
+      ]);
+      expect(value.onFault).not.toHaveBeenCalled();
+    } finally {
+      await value.transport.close();
+    }
+  });
 });
 
 describe("ClaudeSdkTransport process environment", () => {
-  it("attributes persisted sessions to the CodexHost SDK entrypoint", async () => {
-    const value = fixture("create", "default", harnessThinkingOptionIdSchema.parse("auto"), {
-      CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
-    });
+  it.each([
+    ["create", undefined, "codexhost-sdk"],
+    ["resume", undefined, "codexhost-sdk"],
+    ["create", "", "codexhost-sdk"],
+    ["create", "sdk-ts", "codexhost-sdk"],
+    ["create", "cli", "cli"],
+    ["resume", "cli", "cli"],
+  ] as const)(
+    "selects the entrypoint for %s with override %j",
+    async (mode, override, expected) => {
+      const value = fixture(mode, "default", harnessThinkingOptionIdSchema.parse("auto"), {
+        CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+        CODEXHOST_CLAUDE_CODE_ENTRYPOINT: override,
+      });
 
-    await value.transport.start();
-    expect(options(value).env).toMatchObject({
-      CLAUDE_CODE_ENTRYPOINT: "codexhost-sdk",
-      CLAUDE_AGENT_SDK_CLIENT_APP: "codexhost-claude-code-adapter/0.0.0",
+      try {
+        await value.transport.start();
+        expect(options(value).env).toMatchObject({
+          CLAUDE_CODE_ENTRYPOINT: expected,
+          CLAUDE_AGENT_SDK_CLIENT_APP: "codexhost-claude-code-adapter/0.0.0",
+        });
+      } finally {
+        await value.transport.close();
+      }
+    },
+  );
+
+  it("enables Claude Code task tools unless the user already chose a value", async () => {
+    const enabled = fixture("create", "default", harnessThinkingOptionIdSchema.parse("auto"), {});
+    await enabled.transport.start();
+    expect(options(enabled).env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("1");
+    expect(options(enabled).env).not.toHaveProperty("CLAUDE_CODE_ENABLE_TASKS");
+    await enabled.transport.close();
+
+    const userChoice = fixture("create", "default", harnessThinkingOptionIdSchema.parse("auto"), {
+      CLAUDE_CODE_ENABLE_TODO_TOOLS: "0",
     });
-    await value.transport.close();
+    await userChoice.transport.start();
+    expect(options(userChoice).env?.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe("0");
+    await userChoice.transport.close();
   });
 
   it("adds the Host Node runtime to the Claude process PATH", async () => {
@@ -1265,14 +1627,15 @@ describe("ClaudeSdkTransport Windows launcher spawning", () => {
 });
 
 describe("ClaudeSdkTransport Model control", () => {
-  it("passes create-time Model and delegates setter without sending input", async () => {
+  it("passes the exact create-time Model to the SDK and delegates the setter without sending input", async () => {
     const value = fixture();
+    const id = " provider/模型 [1m] & (test) ";
     const selected = new ClaudeSdkTransport({
       command: process.execPath,
       cwd: process.cwd(),
       sessionId: "00000000-0000-4000-8000-000000000009",
       openMode: "create",
-      model: "custom-model",
+      model: id,
       permissionMode: "default",
       thinkingOptionId: harnessThinkingOptionIdSchema.parse("auto"),
       closeTimeoutMs: 100,
@@ -1283,7 +1646,7 @@ describe("ClaudeSdkTransport Model control", () => {
     });
 
     await selected.start();
-    expect(options(value).model).toBe("custom-model");
+    expect(options(value).model).toBe(id);
     await selected.setModel("sonnet");
     await selected.setModel(undefined);
     expect(value.fakeQuery.setModel).toHaveBeenNthCalledWith(1, "sonnet");
@@ -1342,6 +1705,7 @@ describe("ClaudeSdkTransport Model control", () => {
         tools: [],
         settingSources: ["user"],
       });
+      expect(options(value)).not.toHaveProperty("systemPrompt");
       expect(options(value).env?.PATH?.split(path.delimiter)).toContain(
         path.dirname(process.execPath),
       );
@@ -1432,6 +1796,50 @@ describe("ClaudeSdkTransport Model control", () => {
     } finally {
       await rm(configDirectory, { recursive: true, force: true });
     }
+  });
+
+  it("times out a hanging Model inspection and terminates its spawned child process even when query.close throws", async () => {
+    let spawnedChild:
+      | ReturnType<
+          NonNullable<Parameters<typeof query>[0]["options"]>["spawnClaudeCodeProcess"] &
+            ((...args: never[]) => unknown)
+        >
+      | undefined;
+    let exited = false;
+    const hangingQueryFactory: typeof query = (params) => {
+      const spawnChild = params.options?.spawnClaudeCodeProcess;
+      if (spawnChild) {
+        const child = spawnChild({
+          command: process.execPath,
+          args: ["-e", "setTimeout(() => {}, 60_000)"],
+          cwd: process.cwd(),
+          env: process.env,
+          signal: new AbortController().signal,
+        });
+        spawnedChild = child;
+        child.once("exit", () => {
+          exited = true;
+        });
+      }
+      return {
+        initializationResult: () => new Promise(() => undefined),
+        close: () => {
+          throw new Error("query.close failed");
+        },
+      } as unknown as ReturnType<typeof query>;
+    };
+    const inspector = new ClaudeSdkModelInspector({
+      command: process.execPath,
+      environment: process.env,
+      cwd: process.cwd(),
+      closeTimeoutMs: 100,
+      inspectTimeoutMs: 50,
+      queryFactory: hangingQueryFactory,
+    });
+
+    await expect(inspector.inspect()).rejects.toThrow("Claude SDK Model inspection timed out");
+    expect(spawnedChild).toBeDefined();
+    expect(exited).toBe(true);
   });
 });
 
@@ -1538,11 +1946,69 @@ describe("ClaudeSdkTransport Question callbacks", () => {
 
     await expect(turn).resolves.toEqual({ status: "succeeded" });
     expect(events).toEqual([
-      { type: "reasoning.delta", messageId: assistantId, delta: "visible" },
-      { type: "reasoning.completed", messageId: assistantId },
+      { type: "reasoning.delta", messageId: `${assistantId}:thinking:0`, delta: "visible" },
+      { type: "reasoning.completed", messageId: `${assistantId}:thinking:0` },
       { type: "text.delta", messageId: assistantId, delta: "answer" },
       { type: "message.completed", messageId: assistantId, checkpointId: assistantId },
     ]);
+    await value.transport.close();
+  });
+
+  it("delivers streamed thinking when the native stream ends without a Result", async () => {
+    const value = fixture();
+    await value.transport.start();
+    const events: ClaudeTurnEvent[] = [];
+    const turn = value.transport.runTurn(
+      "synthetic",
+      "00000000-0000-4000-8000-000000000002",
+      (event) => events.push(event),
+    );
+    const assistantId = "00000000-0000-4000-8000-000000000003";
+    value.fakeQuery.push({
+      type: "stream_event",
+      uuid: assistantId,
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "unfinished" },
+      },
+    } as unknown as SDKMessage);
+    const expected = [
+      { type: "reasoning.delta", messageId: `${assistantId}:thinking:0`, delta: "unfinished" },
+    ];
+    await vi.waitFor(() => expect(events).toEqual(expected));
+    value.fakeQuery.close();
+
+    await expect(turn).rejects.toThrow("Claude SDK Query ended unexpectedly");
+    expect(events).toEqual(expected);
+    await value.transport.close();
+  });
+
+  it("does not replay autonomous thinking on stream failure without a Result", async () => {
+    const value = fixture();
+    const autonomous = recordAutonomousTurns(value.transport);
+    await value.transport.start();
+    const assistantId = "00000000-0000-4000-8000-000000000004";
+    value.fakeQuery.push({
+      type: "stream_event",
+      uuid: assistantId,
+      event: {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "thinking_delta", thinking: "unfinished" },
+      },
+    } as unknown as SDKMessage);
+    const expected = {
+      nativeTurnKey: expect.stringMatching(/^autonomous-/u),
+      events: [
+        { type: "reasoning.delta", messageId: `${assistantId}:thinking:0`, delta: "unfinished" },
+      ],
+    };
+    await vi.waitFor(() => expect(autonomous).toMatchObject([expected]));
+    value.fakeQuery.close();
+
+    await vi.waitFor(() => expect(value.onFault).toHaveBeenCalled());
+    expect(autonomous).toMatchObject([expected]);
     await value.transport.close();
   });
 
@@ -2315,6 +2781,8 @@ describe("Claude history replacement fence", () => {
     } as unknown as SDKMessage);
     await new Promise((resolve) => setTimeout(resolve, 0));
     await expect(value.transport.close()).rejects.toThrow("shutdown could not be confirmed");
+    // The closed SDK stream alone does not permit a later close to confirm release.
+    await expect(value.transport.close()).rejects.toThrow("shutdown could not be confirmed");
     expect(value.fakeQuery.stopTask).toHaveBeenCalledWith("still-running");
   });
 
@@ -2352,14 +2820,80 @@ describe("Claude history replacement fence", () => {
     },
   );
 
-  it("rejects close if native output cannot be drained", async () => {
+  it.skipIf(process.platform === "win32")(
+    "does not signal a reused process group when retrying a timed-out shutdown",
+    async () => {
+      const value = fixture();
+      await value.transport.start();
+      const spawnProcess = options(value).spawnClaudeCodeProcess;
+      if (!spawnProcess) throw new Error("Missing native process ownership hook");
+      const child = spawnProcess({
+        command: process.execPath,
+        args: ["-e", ""],
+        signal: new AbortController().signal,
+        cwd: process.cwd(),
+        env: process.env,
+      }) as ChildProcessWithoutNullStreams;
+      await once(child, "exit");
+      if (!child.pid) throw new Error("Missing spawned process ID");
+      const pgid = -child.pid;
+      const realKill = process.kill.bind(process);
+      let groupExists = true;
+      const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+        if (pid !== pgid) return realKill(pid, signal);
+        if (!groupExists) throw Object.assign(new Error("No such group"), { code: "ESRCH" });
+        return true;
+      });
+      try {
+        // The original group outlives its wrapper and does not exit before the deadline.
+        await expect(value.transport.close()).rejects.toThrow("shutdown could not be confirmed");
+        expect(kill).toHaveBeenCalledWith(pgid, "SIGTERM");
+        kill.mockClear();
+
+        // The kernel now reports an unrelated group at the same PGID.
+        await expect(value.transport.close()).rejects.toThrow("shutdown could not be confirmed");
+        expect(kill.mock.calls.filter(([pid]) => pid === pgid)).toEqual([[pgid, 0]]);
+
+        groupExists = false;
+        await expect(value.transport.close()).resolves.toBeUndefined();
+      } finally {
+        kill.mockRestore();
+      }
+    },
+  );
+
+  it("rechecks a late SDK output drain after a failed close without closing the Query again", async () => {
     const value = fixture();
     await value.transport.start();
+    const finishOutput = value.fakeQuery.close.bind(value.fakeQuery);
     const close = vi.spyOn(value.fakeQuery, "close").mockImplementation(() => undefined);
     try {
+      const first = value.transport.close();
+      expect(value.transport.close()).toBe(first);
+      await expect(first).rejects.toThrow("shutdown could not be confirmed");
+      await expect(value.transport.start()).rejects.toThrow("closing");
       await expect(value.transport.close()).rejects.toThrow("shutdown could not be confirmed");
+      finishOutput();
+      const confirmed = value.transport.close();
+      await expect(confirmed).resolves.toBeUndefined();
+      expect(value.transport.close()).toBe(confirmed);
+      expect(close).toHaveBeenCalledOnce();
+      expect(value.onFault).not.toHaveBeenCalled();
     } finally {
-      close.mockRestore();
+      finishOutput();
+    }
+  });
+
+  it("retries an SDK Query close that threw before it could finish output", async () => {
+    const value = fixture();
+    await value.transport.start();
+    vi.spyOn(value.fakeQuery, "close").mockImplementationOnce(() => {
+      throw new Error("failed to close Query");
+    });
+    try {
+      await expect(value.transport.close()).rejects.toThrow("shutdown could not be confirmed");
+      await expect(value.transport.close()).resolves.toBeUndefined();
+    } finally {
       value.fakeQuery.close();
     }
   });
@@ -2702,7 +3236,15 @@ describe("ClaudeSdkTransport autonomous Subagent settlement ordering", () => {
 });
 
 describe("ClaudeSdkTransport native background tasks", () => {
-  it("reports background tasks from the native live set", async () => {
+  async function syncStream(value: ReturnType<typeof fixture>, count: number): Promise<void> {
+    value.fakeQuery.push({
+      type: "rate_limit_event",
+      rate_limit_info: { rateLimitType: "five_hour", utilization: 0.1 },
+    } as unknown as SDKMessage);
+    await vi.waitFor(() => expect(value.onPlanLimit).toHaveBeenCalledTimes(count));
+  }
+
+  it("keeps background work active until terminal task_notification arrives after the live roster empties", async () => {
     const value = fixture();
     await value.transport.start();
     try {
@@ -2713,13 +3255,226 @@ describe("ClaudeSdkTransport native background tasks", () => {
         tasks: [{ task_id: "bash-1", task_type: "local_bash", description: "sleep 5" }],
       } as unknown as SDKMessage);
       await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(true));
+
+      // Leaving the live roster moves the task to awaiting-notification until its terminal arrives.
       value.fakeQuery.push({
         type: "system",
         subtype: "background_tasks_changed",
         tasks: [],
       } as unknown as SDKMessage);
+      await syncStream(value, 1);
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "bash-1",
+        status: "completed",
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(false));
+
+      // Reverse ordering (terminal notification before roster shrink) must not wedge awaiting state.
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [{ task_id: "bash-2", task_type: "local_bash", description: "sleep 1" }],
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(true));
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "bash-2",
+        status: "failed",
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(false));
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [],
+      } as unknown as SDKMessage);
+      await syncStream(value, 2);
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+
+      // Foreground tasks do not occupy background work unless moved to background later.
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_started",
+        task_id: "fg-1",
+        is_backgrounded: false,
+      } as unknown as SDKMessage);
+      await syncStream(value, 3);
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_updated",
+        task_id: "fg-1",
+        patch: { is_backgrounded: true },
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(true));
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "fg-1",
+        status: "stopped",
+      } as unknown as SDKMessage);
       await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(false));
     } finally {
+      await value.transport.close();
+    }
+  });
+
+  it("protects active or unconfirmed process-local session crons until Stop reports none", async () => {
+    const value = fixture();
+    await value.transport.start();
+    const stopHook = options(value).hooks?.Stop?.[0]?.hooks[0];
+    if (!stopHook) throw new Error("Expected Stop hook to be registered");
+    const fireStop = (session_crons?: SessionCronSummary[]) => {
+      const input: StopHookInput = {
+        hook_event_name: "Stop",
+        session_id: "00000000-0000-4000-8000-000000000001",
+        transcript_path: "",
+        cwd: process.cwd(),
+        stop_hook_active: false,
+        ...(session_crons !== undefined ? { session_crons } : {}),
+      };
+      return stopHook(input, undefined, { signal: new AbortController().signal });
+    };
+    try {
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+
+      // Tool call without Stop confirmation keeps conservative protection.
+      value.fakeQuery.push({
+        type: "assistant",
+        message: {
+          content: [{ type: "tool_use", id: "cron-call-1", name: "CronCreate", input: {} }],
+        },
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(true));
+
+      // A Stop hook without session_crons (older CLI) cannot clear unconfirmed cron state.
+      await expect(fireStop(undefined)).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+
+      // Authoritative non-empty session_crons keeps protection active.
+      await expect(
+        fireStop([{ id: "cron-1", schedule: "*/5 * * * *", recurring: true, prompt: "ping" }]),
+      ).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+
+      // Authoritative empty session_crons clears protection.
+      await expect(fireStop([])).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+
+      // Streamed ScheduleWakeup / CronDelete calls also arm conservative protection until Stop clears them.
+      value.fakeQuery.push({
+        type: "stream_event",
+        event: {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "tool_use", id: "wakeup-1", name: "ScheduleWakeup" },
+        },
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(value.transport.hasBackgroundTasks()).toBe(true));
+      await expect(fireStop([])).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+    } finally {
+      await value.transport.close();
+    }
+  });
+
+  it("expires awaiting task notifications after the grace window and clears them on empty Stop background_tasks", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_800_000_000_000);
+    const value = fixture();
+    await value.transport.start();
+    const stopHook = options(value).hooks?.Stop?.[0]?.hooks[0];
+    if (!stopHook) throw new Error("Expected Stop hook to be registered");
+    const flush = async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const fireStop = (background_tasks?: BackgroundTaskSummary[]) => {
+      const input: StopHookInput = {
+        hook_event_name: "Stop",
+        session_id: "00000000-0000-4000-8000-000000000001",
+        transcript_path: "",
+        cwd: process.cwd(),
+        stop_hook_active: false,
+        ...(background_tasks !== undefined ? { background_tasks } : {}),
+      };
+      return stopHook(input, undefined, { signal: new AbortController().signal });
+    };
+    try {
+      // Normal path: stays active during grace window and clears immediately on task_notification.
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [{ task_id: "bash-normal", task_type: "local_bash", description: "sleep 1" }],
+      } as unknown as SDKMessage);
+      await flush();
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [],
+      } as unknown as SDKMessage);
+      await flush();
+      vi.advanceTimersByTime(10_000);
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "bash-normal",
+        status: "completed",
+      } as unknown as SDKMessage);
+      await flush();
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+
+      // Dropped task_notification: remains guarded up to the 30s bound, then expires cleanly.
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [{ task_id: "bash-dropped", task_type: "local_bash", description: "sleep 1" }],
+      } as unknown as SDKMessage);
+      await flush();
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [],
+      } as unknown as SDKMessage);
+      await flush();
+      vi.advanceTimersByTime(29_999);
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+
+      // Stop hook clears awaiting tasks only when background_tasks is explicitly empty.
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [{ task_id: "bash-stop", task_type: "local_bash", description: "sleep 1" }],
+      } as unknown as SDKMessage);
+      await flush();
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [],
+      } as unknown as SDKMessage);
+      await flush();
+      await expect(fireStop(undefined)).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      await expect(
+        fireStop([
+          { id: "other-task", type: "shell", status: "running", description: "still running" },
+        ]),
+      ).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(true);
+      await expect(fireStop([])).resolves.toEqual({});
+      expect(value.transport.hasBackgroundTasks()).toBe(false);
+    } finally {
+      vi.useRealTimers();
       await value.transport.close();
     }
   });
@@ -2822,6 +3577,12 @@ describe("ClaudeSdkTransport confirmed background stops", () => {
       );
     } finally {
       liveTasks(value.fakeQuery, []);
+      value.fakeQuery.push({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "agent-1",
+        status: "stopped",
+      } as unknown as SDKMessage);
       await vi.waitFor(() => expect(transport.hasBackgroundTasks()).toBe(false));
       await transport.close();
     }
@@ -2839,6 +3600,39 @@ describe("ClaudeSdkTransport confirmed background stops", () => {
       await value.transport.close();
     }
   });
+
+  it.each(["aborted_tools", "aborted_streaming", "completed"])(
+    "records cancellation before the first idle frame without trusting an unproven stop (%s)",
+    async (terminalReason) => {
+      const { transport, fakeQuery } = fixture();
+      const terminals: ClaudeTransportTurnResult[] = [];
+      transport.setIdleTurnHandler({
+        onEvent: () => undefined,
+        onTerminal: (result) => terminals.push(result),
+      });
+      await transport.start();
+      transport.setIdleLive(true);
+      try {
+        await transport.abortContinuation();
+        expect(fakeQuery.interrupt).toHaveBeenCalledOnce();
+        fakeQuery.push({
+          type: "result",
+          subtype: terminalReason === "completed" ? "success" : "error_during_execution",
+          is_error: terminalReason !== "completed",
+          terminal_reason: terminalReason,
+        } as unknown as SDKMessage);
+        await vi.waitFor(() =>
+          expect(terminals).toEqual([
+            terminalReason === "completed"
+              ? { status: "failed", kind: "cancellationUnproven" }
+              : { status: "cancelled", reason: terminalReason },
+          ]),
+        );
+      } finally {
+        await transport.close();
+      }
+    },
+  );
 
   it("interrupts a Root continuation that runs after the requested Turn", async () => {
     const value = fixture();
@@ -3028,6 +3822,51 @@ describe("ClaudeSdkTransport Ultracode", () => {
     expect(value.onFault).toHaveBeenCalledWith(
       new Error("Claude Code kept Ultracode on after it was cleared"),
     );
+    await value.transport.close();
+  });
+
+  it("restores the previous Thinking when a Model switch into Ultracode is not honored", async () => {
+    const value = fixture("create", "default", harnessThinkingOptionIdSchema.parse("high"));
+    await value.transport.start();
+    value.fakeQuery.getSettings
+      .mockResolvedValueOnce({
+        applied: { ultracode: false, ultracodeRequested: true, ultracodeAvailable: false },
+        effective: { enableWorkflows: true },
+      })
+      .mockResolvedValueOnce({ applied: { ultracode: false } });
+
+    await expect(value.transport.setModel("opus", ultracode)).rejects.toMatchObject({
+      name: "ClaudeUltracodeUnavailableError",
+    });
+    expect(value.fakeQuery.setModel.mock.calls).toEqual([["opus"], [undefined]]);
+    // The restored selection is read back as off.
+    expect(value.fakeQuery.getSettings).toHaveBeenCalledTimes(2);
+    expect(value.onFault).not.toHaveBeenCalled();
+    await value.transport.setThinkingOption(harnessThinkingOptionIdSchema.parse("medium"));
+    expect(value.fakeQuery.applyFlagSettings.mock.calls).toEqual([
+      [enter],
+      [{ alwaysThinkingEnabled: true, effortLevel: "high", ultracode: false }],
+      [{ alwaysThinkingEnabled: true, effortLevel: "medium" }],
+    ]);
+    await value.transport.close();
+  });
+
+  it("switches Thinking with the Model and restores the Model when that fails", async () => {
+    const value = fixture("create", "default", harnessThinkingOptionIdSchema.parse("xhigh"));
+    await value.transport.start();
+    const auto = harnessThinkingOptionIdSchema.parse("auto");
+
+    value.fakeQuery.applyFlagSettings.mockRejectedValueOnce(new Error("flag write failed"));
+    await expect(value.transport.setModel("gemini", auto)).rejects.toThrow("flag write failed");
+    expect(value.fakeQuery.setModel.mock.calls).toEqual([["gemini"], [undefined]]);
+
+    await value.transport.setModel("gemini", auto);
+    await value.transport.setModel("gemini", auto);
+    expect(value.fakeQuery.applyFlagSettings.mock.calls).toEqual([
+      [{ alwaysThinkingEnabled: true, effortLevel: null }],
+      [{ alwaysThinkingEnabled: true, effortLevel: null }],
+    ]);
+    expect(value.onFault).not.toHaveBeenCalled();
     await value.transport.close();
   });
 

@@ -5,16 +5,33 @@ import path from "node:path";
 import { parseHostUsage, sanitizeDiagnosticTail, type HostUsage } from "@codexhost/harness-adapter";
 import {
   harnessThinkingOptionIdSchema,
+  hostItemIdSchema,
   jsonValueSchema,
   type HarnessThinkingOptionId,
   type JsonObject,
   type JsonValue,
 } from "@codexhost/shared-contracts";
 
+import {
+  piHistoryMessageIdentities,
+  piMessageIdentity,
+  type PiMessageIdentity,
+} from "./pi-message-item-id.js";
 import { parsePiNativeCommands, type PiNativeCommand } from "./pi-slash-commands.js";
+import {
+  piAssistantPhase,
+  piAssistantWasAborted,
+  type PiAssistantPhase,
+} from "./pi-assistant-outcome.js";
+import { ensureGotgenesExtension, GOTGENES_WIDGET } from "./pi-gotgenes-extension.js";
+import {
+  parseGotgenesWidget,
+  type GotgenesRecord,
+  type GotgenesObservationOwner,
+} from "./pi-gotgenes-subagents.js";
 import { ensurePiFastExtension, PI_FAST_ACK, PI_FAST_COMMAND } from "./pi-fast-mode.js";
 import type { PiEmptySessionConfiguration } from "./pi-empty-session.js";
-import { resolvePiExecutable, withNodeRuntimeOnPath } from "./command.js";
+import { resolvePiExecutable, withPiNodeRuntimeOnPath } from "./command.js";
 import { activePiEntries, mapPiSnapshot, type PiSessionHistory } from "./pi-history.js";
 import {
   latestPiCacheHitRatePercent,
@@ -24,16 +41,31 @@ import {
   parsePiStateContextUsage,
   type PiUsageObservation,
 } from "./pi-usage.js";
-import type { PiNativeModel, PiNativeModelRef } from "./pi-model-catalog.js";
+import {
+  resolvePiThinkingOptionIdsFromMap,
+  type PiNativeModel,
+  type PiNativeModelRef,
+} from "./pi-model-catalog.js";
 import { verifyPiSessionCwd } from "./pi-session-file.js";
+import { isWindowsUncDirectory, piUncNodeInvocation } from "./pi-unc-launch.js";
+import { PiContentStream, PiContentStreamConflictError } from "./pi-content-stream.js";
 import { PiSubagentRpc } from "./pi-subagent-rpc.js";
 import type { PiSubagentInspection, PiSubagentNode } from "./pi-subagents.js";
+import {
+  piCustomNotice,
+  piCustomNoticeKey,
+  piHistoryNotices,
+  piStatusText,
+  type PiProgressMessage,
+} from "./pi-progress.js";
 
 export interface PiSessionState {
   sessionId: string;
   sessionFile: string | null;
   provider: string | null;
   modelId: string | null;
+  /** Native reasoning capability of the effective Model when Pi reports its full Model object. */
+  modelReasoning?: boolean;
   thinkingLevel: HarnessThinkingOptionId | null;
   fast?: boolean;
   contextUsage: Pick<HostUsage, "contextUsedTokens" | "contextWindowTokens"> | null;
@@ -75,10 +107,21 @@ export type PiInteractionResponse =
   | { requestId: string; confirmed: boolean };
 
 export type PiTurnEvent =
-  | { type: "text.delta"; messageId: string; delta: string }
-  | { type: "reasoning.delta"; messageId: string; delta: string }
+  | PiProgressMessage
+  | {
+      type: "text.delta";
+      messageId: string;
+      nativeMessageIdentity?: PiMessageIdentity;
+      delta: string;
+    }
+  | {
+      type: "reasoning.delta";
+      messageId: string;
+      nativeMessageIdentity?: PiMessageIdentity;
+      delta: string;
+    }
   | { type: "reasoning.completed"; messageId: string }
-  | { type: "message.completed"; messageId: string }
+  | { type: "message.completed"; messageId: string; phase?: PiAssistantPhase }
   | { type: "compaction.started" }
   | {
       type: "compaction.completed";
@@ -117,6 +160,21 @@ export interface PiAutonomousTurn {
   result: PiAutonomousTurnResult;
 }
 
+/** A native run is busy from agent_start, before its persisted Turn identity is available. */
+export type PiAutonomousTurnLifecycle =
+  | { type: "started"; runId: string }
+  | { type: "event"; runId: string; event: PiTurnEvent }
+  | { type: "completed"; runId: string; turn: PiAutonomousTurn };
+
+export class PiRpcBusyError extends Error {
+  constructor() {
+    super(
+      "Pi is still running a native Turn; wait for completion or use the active Turn's stop/steer action",
+    );
+    this.name = "PiRpcBusyError";
+  }
+}
+
 export interface PiCompactResult {
   outcome: "succeeded" | "cancelled" | "failed";
   errorMessage?: string;
@@ -132,6 +190,30 @@ export class PiRpcFaultError extends Error {
   ) {
     super(message);
     this.name = "PiRpcFaultError";
+  }
+}
+
+/** A correlated native response explicitly refused steer before acceptance. */
+export class PiRpcSteerRejectedError extends Error {}
+
+/**
+ * The queued steer was withdrawn before this Turn ended, so the Host may deliver it as the next
+ * Turn. Distinct from {@link PiRpcSteerTargetEndedError}: nothing was inserted, nothing to undo.
+ */
+export class PiRpcSteerNotTakenError extends Error {
+  constructor() {
+    super("Pi Turn ended before the steering message reached a step boundary");
+    this.name = "PiRpcSteerNotTakenError";
+  }
+}
+
+/** An idle queue cannot establish delivery to the requested Turn. Never replay this input. */
+export class PiRpcSteerTargetEndedError extends PiRpcFaultError {
+  constructor(readonly history: PiSessionHistory) {
+    super(
+      "protocolError",
+      "Pi Turn ended before steer admission could be confirmed; the isolated runtime was closed. Input hook effects are unknown, so do not automatically resend the input",
+    );
   }
 }
 
@@ -159,6 +241,7 @@ export interface PiRpcSessionOptions {
 export interface PiRpcProcessOptions {
   cwd: string;
   fastExtension?: string;
+  subagentExtension?: string;
   command?: string;
   environment: NodeJS.ProcessEnv;
   sessionFile?: string;
@@ -184,6 +267,7 @@ const READ_ONLY_COMMANDS = new Set([
 // Bound on remembered expired ids, so a Pi that never answers cannot grow the set without limit.
 // Past it the oldest id is forgotten, and its late answer faults the Session as an unknown id.
 const MAX_EXPIRED_IDS = 64;
+const CANCELLATION_RECOVERY_TIMEOUT_MS = 60_000;
 
 interface PendingCommand {
   command: string;
@@ -198,14 +282,42 @@ interface ManualCompaction {
   reject(error: Error): void;
 }
 
+interface CancellationRecovery {
+  timer: NodeJS.Timeout;
+  probe: Promise<void> | null;
+  nativeStartGeneration: number;
+}
+
+/**
+ * A steer that Pi acknowledged but has not delivered yet. Resolution means the message reached a
+ * step boundary inside this Turn; rejection means it did not (or its fate is unknown).
+ */
+interface PendingSteer {
+  text: string;
+  /** Text Pi actually queued after input hooks, skills, or prompt-template expansion. */
+  queuedText: string | null;
+  seenQueued: boolean;
+  /** A `clear_queue` withdrawal is in flight; its empty queue update must not look consumed. */
+  withdrawing: boolean;
+  settled: boolean;
+  promise: Promise<void>;
+  resolve(): void;
+  reject(error: Error): void;
+}
+
 interface ActiveTurn {
   origin: "requested" | "autonomous";
+  autonomousRunId: string | null;
+  runGeneration: number;
   autonomousEvents: PiTurnEvent[] | null;
   autonomousMessage?: Record<string, unknown>;
   nativeTurnKey: string | null;
   nativeCancellationObserved: boolean;
   text: string;
   assistantMessageId: string | null;
+  assistantNativeMessageIdentity: PiMessageIdentity | undefined;
+  textStream: PiContentStream;
+  reasoningStream: PiContentStream;
   sawStreamedMessageText: boolean;
   sawStreamedMessageReasoning: boolean;
   lastFinalizedMessageText: string | null;
@@ -219,9 +331,17 @@ interface ActiveTurn {
   tools: Map<string, string>;
   interactions: Map<string, { request: PiInteractionRequest; timeout: NodeJS.Timeout | null }>;
   settlement: "pending" | "confirming" | "confirmed";
-  cancellation: "none" | "requesting" | "accepted";
+  cancellation: "none" | "requesting" | "accepted" | "abandoned";
   cancellationTimeout: NodeJS.Timeout | null;
   abortPromise: Promise<void> | null;
+  /** Resolves or rejects only after the terminal get_state confirms this Turn. */
+  settled: Promise<PiTurnResult> | null;
+}
+
+function nativeMessageIdentity(active: ActiveTurn): { nativeMessageIdentity?: PiMessageIdentity } {
+  return active.assistantNativeMessageIdentity
+    ? { nativeMessageIdentity: active.assistantNativeMessageIdentity }
+    : {};
 }
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -255,6 +375,8 @@ function sessionStateData(response: Record<string, unknown>): Record<string, unk
 function parseSessionState(response: Record<string, unknown>): PiSessionState {
   const data = sessionStateData(response);
   const model = parseNativeModel(data.model, "state");
+  const modelReasoning =
+    isRecord(data.model) && typeof data.model.reasoning === "boolean" ? data.model.reasoning : null;
   if (!nonBlankString(data.sessionId)) {
     throw new PiRpcFaultError("protocolError", "Pi RPC state has no stable Session identity");
   }
@@ -270,6 +392,7 @@ function parseSessionState(response: Record<string, unknown>): PiSessionState {
     sessionFile: typeof data.sessionFile === "string" ? data.sessionFile : null,
     provider: model?.provider ?? null,
     modelId: model?.id ?? null,
+    ...(modelReasoning === null ? {} : { modelReasoning }),
     thinkingLevel: thinkingLevel?.data ?? null,
     contextUsage: optionalPiStateContextUsage(data.contextUsage),
   };
@@ -340,16 +463,39 @@ function parseAvailableModels(response: Record<string, unknown>): PiNativeModel[
         "Pi RPC catalog contains a Model without reasoning capability",
       );
     }
+    const supportedThinkingOptionIds = model.reasoning
+      ? resolvePiThinkingOptionIdsFromMap(model.thinkingLevelMap)
+      : undefined;
     return {
       ...parsed,
       reasoning: model.reasoning,
       ...(typeof model.api === "string" ? { api: model.api } : {}),
+      ...(supportedThinkingOptionIds !== undefined ? { supportedThinkingOptionIds } : {}),
     };
   });
 }
 
 function assistantText(value: unknown): string | null {
   if (!isRecord(value) || value.role !== "assistant" || !Array.isArray(value.content)) return null;
+  return value.content
+    .filter(
+      (content): content is Record<string, unknown> =>
+        isRecord(content) && content.type === "text" && typeof content.text === "string",
+    )
+    .map((content) => content.text as string)
+    .join("");
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.every((item): item is string => typeof item === "string") ? value : null;
+}
+
+/** The text a delivered user message carries; Pi may send content as a string or as parts. */
+function userMessageText(value: unknown): string | null {
+  if (!isRecord(value) || value.role !== "user") return null;
+  if (typeof value.content === "string") return value.content;
+  if (!Array.isArray(value.content)) return null;
   return value.content
     .filter(
       (content): content is Record<string, unknown> =>
@@ -468,6 +614,7 @@ export function piRpcProcessCommand(
     : [];
   const arguments_ = [
     ...(options.fastExtension ? ["--extension", options.fastExtension] : []),
+    ...(options.subagentExtension ? ["--extension", options.subagentExtension] : []),
     "--mode",
     "rpc",
     ...modelArguments,
@@ -478,8 +625,21 @@ export function piRpcProcessCommand(
   if (platform !== "win32" || ![".cmd", ".bat"].includes(extension)) {
     return { command, arguments: arguments_, windowsVerbatimArguments: false };
   }
-  const quote = (value: string): string => `"${value.replaceAll("%", "%%").replaceAll('"', '""')}"`;
-  const commandLine = [command, ...arguments_].map(quote).join(" ");
+  if (isWindowsUncDirectory(options.cwd)) {
+    try {
+      return piUncNodeInvocation(command, arguments_, options.environment);
+    } catch (error) {
+      throw new PiRpcFaultError("unavailable", message(error));
+    }
+  }
+  const quoteCommand = (value: string): string =>
+    `"${value.replaceAll('"', '""').replaceAll("%", '"^%"')}"`;
+  const quoteArgument = (value: string): string =>
+    `"${value
+      .replace(/(\\*)"/gu, '$1$1""')
+      .replace(/(\\*)%/gu, '$1$1"^%"')
+      .replace(/(\\+)$/u, "$1$1")}"`;
+  const commandLine = [quoteCommand(command), ...arguments_.map(quoteArgument)].join(" ");
   return {
     command: options.environment?.ComSpec ?? options.environment?.COMSPEC ?? "cmd.exe",
     arguments: ["/d", "/v:off", "/s", "/c", `"${commandLine}"`],
@@ -508,17 +668,28 @@ export class PiRpcSession {
     PiRpcSessionOptions;
   readonly #processAdapter: PiRpcProcessAdapter;
   #activeTurn: ActiveTurn | null = null;
+  #pendingSteer: PendingSteer | null = null;
+  #queueSteering: string[] | null = null;
+  #queueFollowUp: string[] = [];
+  #runGeneration = 0;
+  #deferredRunFrames: { value: Record<string, unknown>; generation: number }[] = [];
+  #deferredRunBytes = 0;
+  readonly #runWaiters = new Set<{ check(): void; reject(error: Error): void }>();
+  #messageTimestampCounts = new Map<number, number>();
   #autonomousTurnHandler: ((turn: PiAutonomousTurn) => void) | null = null;
+  #autonomousLifecycleHandler: ((update: PiAutonomousTurnLifecycle) => void) | null = null;
   #usageHandler: ((observation: PiUsageObservation) => void) | null = null;
   #usageRequestStartedAtMs: number | null = null;
+  #usageRequestTimingUnavailable = false;
   // Pieces of the unterminated frame; joined once at its newline so a large frame (a long
   // Session's get_entries) costs linear rather than quadratic copying on the Host event loop.
   #buffer: Buffer<ArrayBufferLike>[] = [];
-  // Ids whose read-only command timed out; Pi may still answer them late.
+  // Ids whose read-only command timed out or whose Turn was abandoned.
   #expired = new Set<string>();
   #child: ChildProcessWithoutNullStreams | null = null;
   #closed = false;
   #closePromise: Promise<void> | null = null;
+  #cancellationRecovery: CancellationRecovery | null = null;
   #compactionActive = false;
   #compactionTurn: ActiveTurn | null = null;
   #failed = false;
@@ -528,8 +699,16 @@ export class PiRpcSession {
   #fastAcknowledgement: { message: string; received: boolean } | null = null;
   #latestCacheHitRatePercent: number | null | undefined;
   #manualCompaction: ManualCompaction | null = null;
+  #noticeOccurrences = new Map<string, number>();
+  #seenNoticeFrames = new Set<string>();
+  #pendingProgress: { event: PiProgressMessage; statusKey?: string }[] = [];
+  #omittedProgress = 0;
+  #extensionStatuses = new Map<string, string>();
   #stderrTail = "";
   readonly #subagents: PiSubagentRpc;
+  #gotgenesHandler:
+    ((records: GotgenesRecord[], owner: GotgenesObservationOwner) => void) | undefined;
+  #gotgenesLatest: GotgenesRecord[] | undefined;
 
   constructor(
     options: PiRpcSessionOptions,
@@ -571,8 +750,35 @@ export class PiRpcSession {
     return this.#stderrTail;
   }
 
+  get isBusy(): boolean {
+    return (
+      this.#activeTurn !== null ||
+      this.#cancellationRecovery !== null ||
+      this.#manualCompaction !== null ||
+      this.#compactionActive ||
+      this.#deferredRunFrames.length > 0 ||
+      this.#pendingSteer !== null ||
+      this.#hasPendingCommand(["steer"])
+    );
+  }
+
+  #hasPendingCommand(commands: readonly string[]): boolean {
+    for (const pending of this.#pending.values()) {
+      if (commands.includes(pending.command)) return true;
+    }
+    return false;
+  }
+
   setSubagentStatusHandler(handler: (runs: PiSubagentNode[]) => void): void {
     this.#subagents.setHandler(handler);
+  }
+
+  setGotgenesStatusHandler(
+    handler: (records: GotgenesRecord[], owner: GotgenesObservationOwner) => void,
+  ): void {
+    this.#gotgenesHandler = handler;
+    // Replaying a retained snapshot does not establish ownership of a new Host Turn.
+    if (this.#gotgenesLatest) handler(this.#gotgenesLatest, "idle");
   }
 
   inspectSubagent(id: string): Promise<PiSubagentInspection> {
@@ -586,20 +792,41 @@ export class PiRpcSession {
   /** Every finished assistant message is one model request, with or without an active Turn. */
   #observeUsage(value: Record<string, unknown>): void {
     if (value.type === "message_start") {
-      this.#usageRequestStartedAtMs = null;
+      if (isRecord(value.message) && value.message.role === "assistant") {
+        this.#usageRequestStartedAtMs = null;
+        this.#usageRequestTimingUnavailable = false;
+      }
       return;
     }
-    // Generation starts at the first output token: the first thinking, text or tool-call block
-    // or delta. Prefill before it is excluded, as in DeepSeek dsh's decode time.
     if (value.type === "message_update") {
       const event = value.assistantMessageEvent;
       if (
         this.#usageRequestStartedAtMs === null &&
+        !this.#usageRequestTimingUnavailable &&
         isRecord(event) &&
-        typeof event.type === "string" &&
-        /^(text|thinking|reasoning|thought|toolcall)_(start|delta)$/u.test(event.type)
+        typeof event.type === "string"
       ) {
-        this.#usageRequestStartedAtMs = Date.now();
+        if (
+          // Native thinking starts can precede visible text by seconds; output usage includes it.
+          /^(thinking|reasoning|thought)_start$/u.test(event.type) ||
+          (/^(text|thinking|reasoning|thought)_delta$/u.test(event.type) &&
+            typeof event.delta === "string" &&
+            event.delta.length > 0)
+        )
+          this.#usageRequestStartedAtMs = Date.now();
+        else if (
+          event.type === "toolcall_delta" &&
+          typeof event.delta === "string" &&
+          event.delta.length > 0
+        ) {
+          // Some providers synthesize start/delta/end after assembling the entire arguments.
+          try {
+            JSON.parse(event.delta);
+            this.#usageRequestTimingUnavailable = true;
+          } catch {
+            this.#usageRequestStartedAtMs = Date.now();
+          }
+        } else if (event.type === "toolcall_end") this.#usageRequestTimingUnavailable = true;
       }
       return;
     }
@@ -617,6 +844,12 @@ export class PiRpcSession {
 
   setAutonomousTurnHandler(handler: (turn: PiAutonomousTurn) => void): void {
     this.#autonomousTurnHandler = handler;
+    this.#autonomousLifecycleHandler = null;
+  }
+
+  setAutonomousTurnLifecycleHandler(handler: (update: PiAutonomousTurnLifecycle) => void): void {
+    this.#autonomousLifecycleHandler = handler;
+    this.#autonomousTurnHandler = null;
   }
 
   async start(): Promise<this> {
@@ -625,16 +858,24 @@ export class PiRpcSession {
       this.#processAdapter === nodeProcessAdapter
         ? await ensurePiFastExtension({ ...process.env, ...this.#options.environment })
         : undefined;
+    const subagentExtension =
+      this.#processAdapter === nodeProcessAdapter
+        ? await ensureGotgenesExtension({ ...process.env, ...this.#options.environment })
+        : undefined;
     const child = this.#processAdapter.spawn({
       cwd: this.#options.cwd,
       ...(fastExtension ? { fastExtension } : {}),
+      ...(subagentExtension ? { subagentExtension } : {}),
       ...(this.#options.command ? { command: this.#options.command } : {}),
-      environment: withNodeRuntimeOnPath({
-        ...process.env,
-        ...this.#options.environment,
-        PI_SKIP_VERSION_CHECK: "1",
-        PI_TELEMETRY: "0",
-      }),
+      environment: withPiNodeRuntimeOnPath(
+        {
+          ...process.env,
+          ...this.#options.environment,
+          PI_SKIP_VERSION_CHECK: "1",
+          PI_TELEMETRY: "0",
+        },
+        { ...(this.#options.command ? { command: this.#options.command } : {}) },
+      ),
       ...(this.#options.sessionFile ? { sessionFile: this.#options.sessionFile } : {}),
       ...(this.#options.forkSessionFile ? { forkSessionFile: this.#options.forkSessionFile } : {}),
       ...(this.#options.model ? { model: this.#options.model } : {}),
@@ -651,6 +892,17 @@ export class PiRpcSession {
     });
     child.stderr.on("data", (chunk: Buffer | string) => {
       this.#stderrTail = sanitizeDiagnosticTail(`${this.#stderrTail}${chunk.toString()}`);
+    });
+    // A child that exits before reading closes the pipe; without a listener the
+    // EPIPE becomes an uncaught exception and stops the shared Host.
+    child.stdin.on("error", (error) => {
+      this.#fail(
+        new PiRpcFaultError(
+          "processExited",
+          `Pi RPC stdin closed: ${error.message}`,
+          this.stderrTail,
+        ),
+      );
     });
     child.once("error", (error) => {
       const kind = isRecord(error) && error.code === "ENOENT" ? "notInstalled" : "unavailable";
@@ -683,6 +935,7 @@ export class PiRpcSession {
     ]);
     try {
       this.#state = parseSessionState(await this.#send("get_state", {}));
+      await this.getEntries();
     } catch (error) {
       const fault =
         error instanceof PiRpcFaultError
@@ -701,7 +954,21 @@ export class PiRpcSession {
 
   async getEntries(): Promise<PiSessionHistory> {
     try {
-      return parseSessionHistory(await this.#send("get_entries", {}));
+      const history = parseSessionHistory(await this.#send("get_entries", {}));
+      // The Adapter already reads history before accepting each requested Turn.
+      // Refresh while idle so runTurn can dispatch its prompt without a new await
+      // in which cancellation could overtake the prompt.
+      if (!this.#activeTurn && this.#state) {
+        this.#messageTimestampCounts = piHistoryMessageIdentities(
+          this.state.sessionId,
+          activePiEntries(history),
+        ).timestampCounts;
+        this.#noticeOccurrences = piHistoryNotices(
+          this.state.sessionId,
+          activePiEntries(history),
+        ).occurrences;
+      }
+      return history;
     } catch (error) {
       if (error instanceof PiRpcFaultError) this.#fail(error);
       throw error;
@@ -715,7 +982,13 @@ export class PiRpcSession {
     if (!this.#child || !this.#state || this.#closed || this.#failed) {
       throw new Error("Pi RPC Session is unavailable");
     }
-    if (this.#activeTurn || this.#manualCompaction || this.#compactionActive) {
+    if (
+      this.#activeTurn ||
+      this.#cancellationRecovery ||
+      this.#manualCompaction ||
+      this.#compactionActive ||
+      this.#hasPendingCommand(["steer"])
+    ) {
       throw new Error("Pi RPC Session already has an active operation");
     }
 
@@ -775,12 +1048,16 @@ export class PiRpcSession {
   async fork(entryId: string): Promise<PiSessionState> {
     if (entryId.length === 0) throw new Error("Pi Fork Entry ID must not be empty");
     await this.#send("fork", { entryId });
-    return this.#refreshState("Fork");
+    const state = await this.#refreshState("Fork");
+    await this.getEntries();
+    return state;
   }
 
   async clone(): Promise<PiSessionState> {
     await this.#send("clone", {});
-    return this.#refreshState("Clone");
+    const state = await this.#refreshState("Clone");
+    await this.getEntries();
+    return state;
   }
 
   verifySessionCwd(expectedCwd: string): Promise<void> {
@@ -878,21 +1155,252 @@ export class PiRpcSession {
     }
   }
 
+  async steer(message: string): Promise<void> {
+    if (!this.#child || !this.#state || this.#closed || this.#failed) {
+      throw new Error("Pi RPC Session is unavailable");
+    }
+    if (message.length === 0) throw new Error("Pi steer text must not be empty");
+    // One admitted steer at a time: Pi's default one-at-a-time mode delivers one message per
+    // completed assistant turn, so a second send would race this Turn's single boundary.
+    while (this.#pendingSteer) await this.#pendingSteer.promise.catch(() => undefined);
+    const target = this.#activeTurn;
+    if (!target || target.origin !== "requested" || target.settlement !== "pending") {
+      throw new PiRpcSteerRejectedError("Pi Turn is not accepting native input");
+    }
+    // Register before the command so the queue snapshot and user echo that follow admission are
+    // attributed to this steer rather than missed by a later continuation.
+    const pending = this.#beginPendingSteer(message);
+    try {
+      let admitted = false;
+      const response = await this.#send("steer", { message }, () => {
+        // Capture native frame order, not the state after an awaiting continuation runs.
+        admitted = this.#activeTurn === target && target.settlement === "pending";
+      });
+      if (
+        isRecord(response.data) &&
+        response.data.disposition !== undefined &&
+        response.data.disposition !== "queued"
+      ) {
+        // An input hook may have handled it already; retrying could repeat its effects.
+        throw new Error("Pi steer was handled without confirming same-Turn queue admission");
+      }
+      if (!admitted) {
+        // Native input hooks may outlive the run and then enqueue into an idle Session.
+        // Preserve the terminal history before closing this owned process and its queue.
+        let history: PiSessionHistory | undefined;
+        try {
+          history = await this.getEntries();
+        } finally {
+          try {
+            await this.close();
+          } catch (error) {
+            if (history !== undefined) throw error;
+          }
+        }
+        throw new PiRpcSteerTargetEndedError(history);
+      }
+      // The Turn may settle while admission is in flight; the settled handler skipped its own
+      // withdrawal until this command answered, so decide now.
+      if (target.settlement !== "pending") await this.#settlePendingSteer();
+      await pending.promise;
+    } catch (error) {
+      // A later steer waits on this promise; settle it even when admission fails before awaiting.
+      pending.reject(error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    } finally {
+      if (this.#pendingSteer === pending) this.#pendingSteer = null;
+    }
+  }
+
+  #beginPendingSteer(text: string): PendingSteer {
+    const deferred = Promise.withResolvers<void>();
+    // A settled handler may reject before the awaiting continuation attaches; mark it as handled.
+    void deferred.promise.catch(() => undefined);
+    const exact = this.#queueSteering?.includes(text) ?? false;
+    const pending: PendingSteer = {
+      text,
+      // Native input hooks may expand this text before Pi queues it; the queue update tells us the
+      // text Pi actually holds, so keep the raw text only as a fallback until then.
+      queuedText: exact ? text : null,
+      // The enqueue `queue_update` usually precedes the RPC response; seed from the snapshot so a
+      // later dequeue can still be attributed to this message.
+      seenQueued: exact,
+      withdrawing: false,
+      settled: false,
+      promise: deferred.promise,
+      resolve: () => {
+        if (pending.settled) return;
+        pending.settled = true;
+        deferred.resolve();
+      },
+      reject: (error: Error) => {
+        if (pending.settled) return;
+        pending.settled = true;
+        deferred.reject(error);
+      },
+    };
+    this.#pendingSteer = pending;
+    return pending;
+  }
+
+  /** The entries newly present after a queue update; Pi appends steering messages. */
+  #addedQueueEntries(before: readonly string[] | null, after: readonly string[]): string[] {
+    if (!before) return [];
+    const remaining = [...before];
+    const added: string[] = [];
+    for (const text of after) {
+      const index = remaining.indexOf(text);
+      if (index >= 0) remaining.splice(index, 1);
+      else added.push(text);
+    }
+    return added;
+  }
+
+  /** `queue_update` is the authoritative queue snapshot: leaving it means Pi delivered the text. */
+  #noteQueueUpdate(value: Record<string, unknown>): void {
+    const steering = stringArray(value.steering);
+    const followUp = stringArray(value.followUp);
+    if (!steering || !followUp) {
+      throw new PiRpcFaultError("protocolError", "Pi RPC returned an invalid queue update");
+    }
+    const previous = this.#queueSteering;
+    this.#queueSteering = steering;
+    this.#queueFollowUp = followUp;
+    const pending = this.#pendingSteer;
+    if (!pending || pending.settled) return;
+    if (pending.queuedText === null) {
+      const added = this.#addedQueueEntries(previous, steering);
+      const addedText = added[0];
+      const only = steering[0];
+      if (added.length === 1 && addedText !== undefined) pending.queuedText = addedText;
+      else if (previous === null && steering.length === 1 && only !== undefined)
+        pending.queuedText = only;
+      else if (steering.includes(pending.text)) pending.queuedText = pending.text;
+    }
+    if (pending.queuedText !== null && steering.includes(pending.queuedText)) {
+      pending.seenQueued = true;
+      return;
+    }
+    // clear_queue emits an empty queue update before its response. That is not consumption; the
+    // response decides whether only this message was removed.
+    if (pending.withdrawing) return;
+    if (pending.seenQueued) pending.resolve();
+  }
+
+  #noteUserMessage(message: Record<string, unknown>): void {
+    const pending = this.#pendingSteer;
+    if (!pending || pending.settled) return;
+    if (userMessageText(message) === (pending.queuedText ?? pending.text)) pending.resolve();
+  }
+
+  /**
+   * The Turn settled while a steer was still queued: Pi returns before it polls the queue, so the
+   * message would be drained into the next run. Withdraw exactly this message, or report the
+   * outcome as unknown so nobody resends it.
+   */
+  async #settlePendingSteer(): Promise<void> {
+    const pending = this.#pendingSteer;
+    if (!pending || pending.settled) return;
+    // A withdrawal already owns the queue snapshot and its response.
+    if (pending.withdrawing) return;
+    // Admission is still in flight; the steer continuation decides once its response lands.
+    if (this.#hasPendingCommand(["steer"])) return;
+    const queued = this.#queueSteering;
+    if (queued === null || pending.queuedText === null) {
+      await this.#rejectPendingSteerUnknown(
+        pending,
+        "Pi did not report queue state for the steering message",
+      );
+      return;
+    }
+    if (queued.length !== 1 || queued[0] !== pending.queuedText) {
+      // clear_queue is all-or-nothing; it must not remove another client's steering input.
+      await this.#rejectPendingSteerUnknown(
+        pending,
+        "Pi steering queue does not contain only this message",
+      );
+      return;
+    }
+    if (this.#queueFollowUp.length > 0) {
+      // clear_queue drops the follow-up queue as well, which belongs to someone else.
+      await this.#rejectPendingSteerUnknown(
+        pending,
+        "Pi holds queued follow-up input that clear_queue would drop",
+      );
+      return;
+    }
+    let response: Record<string, unknown>;
+    pending.withdrawing = true;
+    try {
+      response = await this.#send("clear_queue", {});
+    } catch (error) {
+      pending.withdrawing = false;
+      await this.#rejectPendingSteerUnknown(pending, `Pi clear_queue failed: ${message(error)}`);
+      return;
+    }
+    pending.withdrawing = false;
+    const data = isRecord(response.data) ? response.data : null;
+    const cleared = data ? stringArray(data.steering) : null;
+    const followUp = data ? stringArray(data.followUp) : null;
+    if (
+      cleared &&
+      followUp &&
+      cleared.length === 1 &&
+      cleared[0] === pending.queuedText &&
+      followUp.length === 0
+    ) {
+      this.#queueSteering = [];
+      pending.reject(new PiRpcSteerNotTakenError());
+      return;
+    }
+    // clear_queue is all-or-nothing: anything else may have dropped another client's input.
+    await this.#rejectPendingSteerUnknown(
+      pending,
+      "Pi clear_queue did not confirm removing only this steering message",
+    );
+  }
+
+  async #rejectPendingSteerUnknown(pending: PendingSteer, reason: string): Promise<void> {
+    // An unknown queue cannot be left alive: wait for this owned process to stop before returning,
+    // so direct callers get exit, not just a fault. Keep the terminal history when it is readable.
+    const turnSettled = this.#activeTurn?.settled;
+    const history = await this.getEntries().catch(() => undefined);
+    // get_entries can finish before the terminal get_state. Closing first would reject the still
+    // running Turn and replace its natural result; let settlement confirm before stopping the process.
+    await turnSettled?.catch(() => undefined);
+    if (history) {
+      pending.reject(new PiRpcSteerTargetEndedError(history));
+      await this.close().catch(() => undefined);
+      return;
+    }
+    this.#fail(new PiRpcFaultError("protocolError", reason));
+    await this.close().catch(() => undefined);
+  }
+
   async runTurn(text: string, onEvent: (event: PiTurnEvent) => void): Promise<PiTurnResult> {
     if (!this.#child || !this.#state || this.#closed || this.#failed) {
       throw new Error("Pi RPC Session is unavailable");
     }
-    if (this.#activeTurn) throw new Error("Pi RPC Session already has an active Turn");
+    if (this.isBusy) throw new PiRpcBusyError();
     if (text.length === 0) throw new Error("Pi text Turn must not be empty");
 
+    // A new native run starts with an empty steering queue; snapshots from the previous Turn
+    // must not be attributed to it.
+    this.#queueSteering = null;
+    this.#queueFollowUp = [];
     const settled = new Promise<PiTurnResult>((resolve, reject) => {
       this.#activeTurn = {
         origin: "requested",
+        autonomousRunId: null,
+        runGeneration: this.#runGeneration,
         autonomousEvents: null,
         nativeTurnKey: null,
         nativeCancellationObserved: false,
         text: "",
         assistantMessageId: null,
+        assistantNativeMessageIdentity: undefined,
+        textStream: new PiContentStream("text"),
+        reasoningStream: new PiContentStream("reasoning"),
         sawStreamedMessageText: false,
         sawStreamedMessageReasoning: false,
         lastFinalizedMessageText: null,
@@ -909,12 +1417,18 @@ export class PiRpcSession {
         cancellation: "none",
         cancellationTimeout: null,
         abortPromise: null,
+        settled: null,
       };
     });
+    const active = this.#activeTurn;
+    if (active) active.settled = settled;
     try {
+      this.#drainProgress(onEvent);
       await this.#send("prompt", { message: text });
     } catch (error) {
-      this.#rejectActiveTurn(error instanceof Error ? error : new Error(message(error)));
+      if (this.#activeTurn === active) {
+        this.#rejectActiveTurn(error instanceof Error ? error : new Error(message(error)));
+      }
     }
     return settled;
   }
@@ -984,13 +1498,15 @@ export class PiRpcSession {
         this.#finishSettledTurn(active);
       })
       .catch((error: unknown) => {
-        if (this.#activeTurn !== active) throw error;
+        if (this.#activeTurn !== active) {
+          if (active.cancellation === "abandoned") return;
+          throw error;
+        }
         const fault =
           error instanceof PiRpcFaultError
             ? error
             : new PiRpcFaultError("protocolError", `Pi RPC Abort failed: ${message(error)}`);
         this.#terminateFailedCancellation(active, fault);
-        throw fault;
       });
     active.abortPromise = aborting;
     return aborting;
@@ -1000,18 +1516,122 @@ export class PiRpcSession {
     if (this.#activeTurn !== active) return;
     if (active.cancellationTimeout) clearTimeout(active.cancellationTimeout);
     active.cancellationTimeout = null;
-    this.#fail(fault);
-    void this.close().catch(() => undefined);
+    // Pi reports idle while an input hook is still preparing an unacknowledged Prompt or Steer.
+    // An Abort acknowledgement can therefore precede that input enqueuing or starting a native run.
+    if (this.#hasPendingCommand(["prompt", "steer"])) {
+      void this.#faultAfterProcessCleanup(fault, "Pi RPC unacknowledged input cleanup failed");
+      return;
+    }
+    active.cancellation = "abandoned";
+    const recovery: CancellationRecovery = {
+      probe: null,
+      nativeStartGeneration: 0,
+      timer: setTimeout(() => {
+        void this.#expireCancellationRecovery(recovery, fault);
+      }, CANCELLATION_RECOVERY_TIMEOUT_MS).unref(),
+    };
+    this.#cancellationRecovery = recovery;
+    this.#activeTurn = null;
+    this.#deferredRunFrames = [];
+    this.#deferredRunBytes = 0;
+    for (const waiter of this.#runWaiters) waiter.reject(fault);
+    for (const [id, pending] of this.#pending) {
+      if (
+        pending.command !== "abort" &&
+        pending.command !== "prompt" &&
+        pending.command !== "steer"
+      ) {
+        continue;
+      }
+      if (pending.timeout) clearTimeout(pending.timeout);
+      this.#pending.delete(id);
+      this.#rememberExpiredCommand(id);
+      pending.reject(fault);
+    }
+    if (this.#compactionActive) {
+      this.#compactionActive = false;
+      this.#compactionTurn = null;
+      active.onEvent({ type: "compaction.completed", outcome: "cancelled" });
+    }
+    const pendingSteer = this.#pendingSteer;
+    this.#pendingSteer = null;
+    pendingSteer?.reject(fault);
+    this.#closeInteractions(active, "cancelled");
+    if (active.origin === "autonomous") {
+      this.#emitAutonomousTurn(active, {
+        status: "cancelled",
+        text: active.text,
+        reason: fault.message,
+      });
+    } else {
+      active.resolve({ text: active.text, cancelled: true });
+    }
+    void this.#probeCancellationRecovery(recovery);
+  }
+
+  #probeCancellationRecovery(recovery: CancellationRecovery): Promise<void> {
+    const generation = recovery.nativeStartGeneration;
+    recovery.probe ??= this.#send("get_state", {}, undefined, this.#options.closeTimeoutMs)
+      .then((response) => {
+        const state = sessionStateData(response);
+        if (
+          this.#cancellationRecovery === recovery &&
+          recovery.nativeStartGeneration === generation &&
+          state.isStreaming === false &&
+          state.isCompacting === false
+        ) {
+          this.#clearCancellationRecovery();
+        }
+      })
+      .catch(() => {
+        // A failed probe leaves admission closed until another probe or the recovery deadline.
+      })
+      .finally(() => {
+        recovery.probe = null;
+      });
+    return recovery.probe;
+  }
+
+  async #expireCancellationRecovery(
+    recovery: CancellationRecovery,
+    cancellationFault: PiRpcFaultError,
+  ): Promise<void> {
+    await recovery.probe;
+    if (this.#cancellationRecovery !== recovery) return;
+    await this.#probeCancellationRecovery(recovery);
+    if (this.#cancellationRecovery !== recovery) return;
+    const fault = new PiRpcFaultError(
+      "protocolError",
+      `Pi RPC Session did not return to confirmed idle after an unconfirmed cancellation: ${cancellationFault.message}`,
+    );
+    await this.#faultAfterProcessCleanup(fault, "Pi RPC cancellation recovery cleanup failed");
+  }
+
+  #clearCancellationRecovery(): void {
+    if (!this.#cancellationRecovery) return;
+    clearTimeout(this.#cancellationRecovery.timer);
+    this.#cancellationRecovery = null;
   }
 
   close(): Promise<void> {
+    this.#clearCancellationRecovery();
+    this.#pendingProgress = [];
+    this.#omittedProgress = 0;
+    this.#seenNoticeFrames.clear();
+    this.#extensionStatuses.clear();
+    this.#pendingSteer?.reject(new PiRpcFaultError("unavailable", "Pi RPC Session closed"));
+    this.#pendingSteer = null;
+    this.#queueSteering = null;
+    this.#queueFollowUp = [];
     if (!this.#closed) {
       this.#closed = true;
       this.#rejectAll(new Error("Pi RPC Session closed"));
     }
-    // Closed admission is not proof of process exit. Every caller awaits the same cleanup,
-    // including calls racing cancellation or a timed-out Prompt.
-    this.#closePromise ??= this.#stopProcess();
+    // Share in-flight cleanup, but let a later call recheck exit after a failed attempt.
+    this.#closePromise ??= this.#stopProcess().catch((error: unknown) => {
+      this.#closePromise = null;
+      throw error;
+    });
     return this.#closePromise;
   }
 
@@ -1048,7 +1668,9 @@ export class PiRpcSession {
             ? error
             : new PiRpcFaultError(
                 "protocolError",
-                `Pi RPC returned invalid JSONL: ${message(error)}`,
+                error instanceof PiContentStreamConflictError
+                  ? error.message
+                  : `Pi RPC returned invalid JSONL: ${message(error)}`,
               ),
         );
       }
@@ -1057,7 +1679,12 @@ export class PiRpcSession {
     if (rest.length !== 0) this.#buffer.push(rest);
   }
 
-  #handle(value: Record<string, unknown>): void {
+  #handle(value: Record<string, unknown>, observedGeneration?: number): void {
+    if (observedGeneration === undefined && value.type === "agent_start") {
+      this.#runGeneration += 1;
+      for (const waiter of this.#runWaiters) waiter.check();
+    }
+    const generation = observedGeneration ?? this.#runGeneration;
     if (
       value.type === "extension_ui_request" &&
       value.method === "notify" &&
@@ -1074,6 +1701,60 @@ export class PiRpcSession {
       return;
     }
     if (this.#subagents.handle(value)) return;
+    const recovery = this.#cancellationRecovery;
+    if (recovery) {
+      if (this.#handleGotgenesWidget(value)) return;
+      if (this.#handleProgress(value)) return;
+      this.#observeUsage(value);
+      if (value.type === "agent_start" || value.type === "compaction_start") {
+        recovery.nativeStartGeneration += 1;
+      }
+      if (value.type === "agent_settled" || value.type === "compaction_end") {
+        // An in-flight probe may describe the state before this terminal frame.
+        void Promise.resolve(recovery.probe).then(() => {
+          if (this.#cancellationRecovery === recovery) {
+            return this.#probeCancellationRecovery(recovery);
+          }
+        });
+      }
+      return;
+    }
+    if (value.type === "queue_update") {
+      this.#noteQueueUpdate(value);
+      return;
+    }
+    if (
+      (value.type === "message_start" || value.type === "message_end") &&
+      isRecord(value.message) &&
+      value.message.role === "user"
+    ) {
+      this.#noteUserMessage(value.message);
+      return;
+    }
+    const settling = this.#activeTurn;
+    if (settling && settling.settlement !== "pending" && generation > settling.runGeneration) {
+      this.#deferredRunBytes += Buffer.byteLength(JSON.stringify(value));
+      if (this.#deferredRunBytes > 8 * 1024 * 1024) {
+        this.#fail(
+          new PiRpcFaultError("protocolError", "Pi deferred run exceeded its event buffer bound"),
+        );
+        return;
+      }
+      this.#deferredRunFrames.push({ value, generation });
+      return;
+    }
+    if (value.type === "agent_start") {
+      if (this.#activeTurn) this.#activeTurn.runGeneration = generation;
+      else if (
+        !this.#manualCompaction &&
+        !this.#compactionActive &&
+        (this.#autonomousTurnHandler || this.#autonomousLifecycleHandler)
+      )
+        this.#startAutonomousTurn(undefined, generation);
+      return;
+    }
+    if (this.#handleGotgenesWidget(value)) return;
+    if (this.#handleProgress(value)) return;
     this.#observeUsage(value);
     if (value.type === "compaction_start") {
       this.#compactionActive = true;
@@ -1120,11 +1801,11 @@ export class PiRpcSession {
       !active &&
       !this.#manualCompaction &&
       !this.#compactionActive &&
-      this.#autonomousTurnHandler &&
+      (this.#autonomousTurnHandler || this.#autonomousLifecycleHandler) &&
       value.type === "message_start" &&
       assistantText(value.message) !== null
     ) {
-      active = this.#startAutonomousTurn(value.message);
+      active = this.#startAutonomousTurn(value.message, generation);
     }
     if (!active) {
       if (value.type === "extension_ui_request" && this.#isBlockingInteraction(value)) {
@@ -1181,16 +1862,22 @@ export class PiRpcSession {
                     ? event.delta.text
                     : null;
 
-      if (isThinking && delta !== null && delta.length > 0) {
-        const messageId = this.#ensureAssistantMessage(active, value.message);
-        active.reasoningMessageOpen = true;
-        active.sawStreamedMessageReasoning = true;
-        active.onEvent({ type: "reasoning.delta", messageId, delta });
-      } else if (isText && delta !== null && delta.length > 0) {
-        const messageId = this.#ensureAssistantMessage(active, value.message);
-        active.text += delta;
-        active.sawStreamedMessageText = true;
-        active.onEvent({ type: "text.delta", messageId, delta });
+      const endingReasoning = eventType === "thinking_end" || eventType === "reasoning_end";
+      const endingText = eventType === "text_end";
+      if ((endingReasoning || endingText) && typeof event.content === "string") {
+        this.#ensureAssistantMessage(active, value.message);
+        const stream = endingReasoning ? active.reasoningStream : active.textStream;
+        this.#emitContent(
+          active,
+          endingReasoning,
+          stream.complete(event.contentIndex, event.content),
+        );
+      } else if ((isThinking || isText) && delta !== null && delta.length > 0) {
+        this.#ensureAssistantMessage(active, value.message);
+        if (isThinking) active.sawStreamedMessageReasoning = true;
+        else active.sawStreamedMessageText = true;
+        const stream = isThinking ? active.reasoningStream : active.textStream;
+        this.#emitContent(active, isThinking, stream.append(event.contentIndex, delta));
       } else if (event.type === "error") {
         this.#ensureAssistantMessage(active, value.message);
         active.failure =
@@ -1222,27 +1909,40 @@ export class PiRpcSession {
     }
     if (value.type === "agent_settled") {
       if (active.settlement !== "pending") return;
+      // Pi returns before polling steering once the Turn ends; withdraw a queued steer now so it
+      // cannot be drained into the next run.
+      void this.#settlePendingSteer();
       active.settlement = "confirming";
-      void this.#confirmSettledTurn(active);
+      void this.#confirmSettledTurn(active, active.runGeneration);
     }
   }
 
-  #startAutonomousTurn(value: unknown): ActiveTurn {
+  #startAutonomousTurn(value: unknown, generation: number): ActiveTurn {
     const events: PiTurnEvent[] = [];
+    const runId = randomUUID();
     const active: ActiveTurn = {
       origin: "autonomous",
+      autonomousRunId: runId,
+      runGeneration: generation,
       autonomousEvents: events,
       ...(isRecord(value) ? { autonomousMessage: value } : {}),
       nativeTurnKey: null,
       nativeCancellationObserved: false,
       text: "",
       assistantMessageId: null,
+      assistantNativeMessageIdentity: undefined,
+      textStream: new PiContentStream("text"),
+      reasoningStream: new PiContentStream("reasoning"),
       sawStreamedMessageText: false,
       sawStreamedMessageReasoning: false,
       lastFinalizedMessageText: null,
       lastFinalizedMessageReasoning: null,
       reasoningMessageOpen: false,
-      onEvent: (event) => events.push(event),
+      onEvent: (event) => {
+        if (this.#autonomousLifecycleHandler)
+          this.#autonomousLifecycleHandler({ type: "event", runId, event });
+        else events.push(event);
+      },
       resolve: () => undefined,
       reject: () => undefined,
       failure: null,
@@ -1253,22 +1953,143 @@ export class PiRpcSession {
       cancellation: "none",
       cancellationTimeout: null,
       abortPromise: null,
+      settled: null,
     };
     this.#activeTurn = active;
+    this.#autonomousLifecycleHandler?.({ type: "started", runId });
+    this.#drainProgress(active.onEvent);
     return active;
+  }
+
+  #handleGotgenesWidget(value: Record<string, unknown>): boolean {
+    if (
+      value.type !== "extension_ui_request" ||
+      value.method !== "setWidget" ||
+      value.widgetKey !== GOTGENES_WIDGET
+    ) {
+      return false;
+    }
+    const records = parseGotgenesWidget(value);
+    if (records) {
+      this.#gotgenesLatest = records;
+      this.#gotgenesHandler?.(records, this.#activeTurn?.origin ?? "idle");
+    }
+    return true;
+  }
+
+  #handleProgress(value: Record<string, unknown>): boolean {
+    if (
+      (value.type === "message_start" || value.type === "message_end") &&
+      isRecord(value.message) &&
+      value.message.role === "custom"
+    ) {
+      // Start/end describe the same complete custom message. Only publish the terminal frame.
+      if (value.type !== "message_end" || !this.#state) return true;
+      const key = piCustomNoticeKey(value.message);
+      if (!key) return true;
+      const timestamp = value.message.timestamp;
+      if (
+        (typeof timestamp === "number" || typeof timestamp === "string") &&
+        !this.#acceptNoticeFrame(JSON.stringify([key, timestamp]))
+      )
+        return true;
+      const progress = piCustomNotice(value.message, this.state.sessionId, this.#noticeOccurrences);
+      if (progress) this.#publishProgress(progress);
+      return true;
+    }
+    if (value.type === "extension_ui_request" && value.method === "setStatus") {
+      if (typeof value.statusKey !== "string") return true;
+      if (typeof value.statusText !== "string" || !value.statusText.trim()) {
+        if (!this.#extensionStatuses.has(value.statusKey)) return true;
+        this.#extensionStatuses.delete(value.statusKey);
+      } else {
+        if (this.#extensionStatuses.get(value.statusKey) === value.statusText) return true;
+        this.#extensionStatuses.set(value.statusKey, value.statusText);
+      }
+      // Native footer updates are ephemeral; progress messages create permanent Items.
+      return true;
+    }
+    const text = piStatusText(value);
+    if (!text) return false;
+    if (
+      value.type === "extension_ui_request" &&
+      typeof value.id === "string" &&
+      !this.#acceptNoticeFrame(JSON.stringify([value.type, value.id]))
+    )
+      return true;
+    this.#publishProgress(
+      {
+        type: "progress.message",
+        itemId: hostItemIdSchema.parse(`pi-progress-${randomUUID()}`),
+        text,
+      },
+      value.method === "setStatus" && typeof value.statusKey === "string"
+        ? value.statusKey
+        : undefined,
+    );
+    return true;
+  }
+
+  #acceptNoticeFrame(key: string): boolean {
+    if (this.#seenNoticeFrames.has(key)) return false;
+    this.#seenNoticeFrames.add(key);
+    if (this.#seenNoticeFrames.size > 512)
+      this.#seenNoticeFrames.delete(this.#seenNoticeFrames.values().next().value as string);
+    return true;
+  }
+
+  #publishProgress(progress: PiProgressMessage, statusKey?: string): void {
+    if (this.#activeTurn?.settlement === "pending") {
+      this.#activeTurn.onEvent(progress);
+      return;
+    }
+    // Session-level notices have no public Item owner. Retain them until a real Turn opens.
+    if (statusKey !== undefined) {
+      const previous = this.#pendingProgress.findIndex(
+        (pending) => pending.statusKey === statusKey,
+      );
+      if (previous >= 0) this.#pendingProgress.splice(previous, 1);
+    }
+    if (this.#pendingProgress.length >= 128) {
+      this.#pendingProgress.shift();
+      this.#omittedProgress += 1;
+    }
+    this.#pendingProgress.push({
+      event: progress,
+      ...(statusKey !== undefined ? { statusKey } : {}),
+    });
+  }
+
+  #drainProgress(onEvent: (event: PiTurnEvent) => void): void {
+    if (this.#omittedProgress > 0) {
+      onEvent({
+        type: "progress.message",
+        itemId: hostItemIdSchema.parse(`pi-progress-${randomUUID()}`),
+        text: `Pi notifications: ${this.#omittedProgress} earlier updates were not retained while idle. Persisted notifications remain available in conversation history.`,
+      });
+      this.#omittedProgress = 0;
+    }
+    for (const pending of this.#pendingProgress.splice(0)) onEvent(pending.event);
   }
 
   #emitAutonomousTurn(active: ActiveTurn, result: PiAutonomousTurnResult): void {
     const handler = this.#autonomousTurnHandler;
-    if (active.origin !== "autonomous" || !active.autonomousEvents || !handler) {
+    if (active.origin !== "autonomous" || !active.autonomousEvents || !active.autonomousRunId) {
       return;
     }
     try {
-      handler({
+      const turn: PiAutonomousTurn = {
         nativeTurnKey: active.nativeTurnKey,
         events: [...active.autonomousEvents],
         result,
-      });
+      };
+      if (this.#autonomousLifecycleHandler)
+        this.#autonomousLifecycleHandler({
+          type: "completed",
+          runId: active.autonomousRunId,
+          turn,
+        });
+      else handler?.(turn);
     } catch (error) {
       this.#fail(
         new PiRpcFaultError(
@@ -1391,7 +2212,12 @@ export class PiRpcSession {
     if (value.success === true) pending.resolve(value);
     else {
       const error = typeof value.error === "string" ? value.error : "Pi RPC command failed";
-      if (value.command === pending.command && error === `Unknown command: ${pending.command}`) {
+      if (pending.command === "steer" && value.command === "steer" && value.success === false) {
+        pending.reject(new PiRpcSteerRejectedError(error));
+      } else if (
+        value.command === pending.command &&
+        error === `Unknown command: ${pending.command}`
+      ) {
         pending.reject(new PiRpcUnsupportedCommandError(pending.command));
       } else {
         pending.reject(new Error(error));
@@ -1456,39 +2282,93 @@ export class PiRpcSession {
     });
   }
 
-  async #confirmSettledTurn(active: ActiveTurn): Promise<void> {
+  #isSettlementCurrent(active: ActiveTurn, generation: number): boolean {
+    return (
+      this.#activeTurn === active &&
+      active.runGeneration === generation &&
+      active.settlement === "confirming"
+    );
+  }
+
+  #waitForNextRun(generation: number): Promise<void> {
+    if (this.#runGeneration > generation) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const finish = (error?: Error): void => {
+        clearTimeout(timer);
+        this.#runWaiters.delete(waiter);
+        if (error) reject(error);
+        else resolve();
+      };
+      const waiter = {
+        check: () => {
+          if (this.#runGeneration > generation) finish();
+        },
+        reject: (error: Error) => finish(error),
+      };
+      const timer = setTimeout(
+        () =>
+          finish(
+            new PiRpcFaultError(
+              "protocolError",
+              "Pi RPC agent_settled state is still Streaming without a subsequent agent_start",
+            ),
+          ),
+        this.#options.commandTimeoutMs,
+      );
+      this.#runWaiters.add(waiter);
+    });
+  }
+
+  #drainDeferredRunFrames(): void {
+    const frames = this.#deferredRunFrames;
+    this.#deferredRunFrames = [];
+    this.#deferredRunBytes = 0;
+    for (const frame of frames) {
+      if (this.#closed || this.#failed) break;
+      this.#handle(frame.value, frame.generation);
+    }
+  }
+
+  async #confirmSettledTurn(active: ActiveTurn, generation: number): Promise<void> {
     try {
       const response = await this.#send("get_state", {});
       const state = parseSessionState(response);
-      if (parseSessionStreaming(response)) {
-        throw new PiRpcFaultError("protocolError", "Pi RPC agent_settled state is still Streaming");
-      }
-      if (this.#activeTurn !== active) return;
-      if (active.origin === "autonomous") {
+      if (!this.#isSettlementCurrent(active, generation)) return;
+      // Pi's deferred settled actions may already have opened the next native run.
+      // Require its ordered agent_start fence; a bare Streaming disagreement still faults.
+      if (parseSessionStreaming(response)) await this.#waitForNextRun(generation);
+      if (!this.#isSettlementCurrent(active, generation)) return;
+      if (active.origin === "autonomous" && active.autonomousMessage) {
         const history = await this.getEntries();
         const snapshot = mapPiSnapshot(history, { sessionId: state.sessionId, model: null });
-        const turn = snapshot.turns.at(-1);
+        if (!this.#isSettlementCurrent(active, generation)) return;
         const entries = activePiEntries(history);
-        const start = entries.findIndex((entry) => entry.id === turn?.nativeTurnRef.nativeTurnKey);
-        const firstAssistant = entries
-          .slice(start + 1)
-          .find((entry) => isRecord(entry.message) && entry.message.role === "assistant")?.message;
         const live = active.autonomousMessage;
         const responseId = assistantMessageId(live);
-        const matches =
-          isRecord(firstAssistant) &&
-          (responseId
-            ? assistantMessageId(firstAssistant) === responseId
-            : typeof live?.timestamp === "number" && firstAssistant.timestamp === live.timestamp);
-        if (!turn || turn.input.length !== 0 || !matches) {
+        const matches = snapshot.turns.filter((turn) => {
+          if (turn.input.length !== 0) return false;
+          const start = entries.findIndex((entry) => entry.id === turn.nativeTurnRef.nativeTurnKey);
+          const firstAssistant = entries
+            .slice(start + 1)
+            .find(
+              (entry) => isRecord(entry.message) && entry.message.role === "assistant",
+            )?.message;
+          return (
+            isRecord(firstAssistant) &&
+            (responseId
+              ? assistantMessageId(firstAssistant) === responseId
+              : typeof live?.timestamp === "number" && firstAssistant.timestamp === live.timestamp)
+          );
+        });
+        const turn = matches.length === 1 ? matches[0] : undefined;
+        if (!turn)
           throw new PiRpcFaultError(
             "protocolError",
             "Pi autonomous Turn has no matching persisted custom Entry",
           );
-        }
         active.nativeTurnKey = turn.nativeTurnRef.nativeTurnKey;
       }
-      if (this.#activeTurn !== active) return;
+      if (!this.#isSettlementCurrent(active, generation)) return;
       this.#state = state;
       active.settlement = "confirmed";
       this.#finishSettledTurn(active);
@@ -1527,7 +2407,13 @@ export class PiRpcSession {
     }
     this.#activeTurn = null;
     if (active.origin === "autonomous") {
-      if (active.failure) {
+      if (active.cancellation === "accepted") {
+        this.#emitAutonomousTurn(active, {
+          status: "cancelled",
+          text: active.text,
+          reason: "Cancelled by user",
+        });
+      } else if (active.failure) {
         this.#emitAutonomousTurn(
           active,
           active.nativeCancellationObserved
@@ -1547,6 +2433,7 @@ export class PiRpcSession {
       } else {
         this.#emitAutonomousTurn(active, { status: "succeeded", text: active.text });
       }
+      this.#drainDeferredRunFrames();
       return;
     }
     if (active.cancellation === "accepted") {
@@ -1558,14 +2445,44 @@ export class PiRpcSession {
     } else {
       active.resolve({ text: active.text, cancelled: false });
     }
+    this.#drainDeferredRunFrames();
+  }
+
+  #emitContent(active: ActiveTurn, reasoning: boolean, delta: string): void {
+    if (delta.length === 0) return;
+    const messageId = active.assistantMessageId;
+    if (messageId === null) throw new Error("Pi content arrived outside an Assistant message");
+    if (reasoning) {
+      active.reasoningMessageOpen = true;
+      active.sawStreamedMessageReasoning = true;
+    } else {
+      active.text += delta;
+      active.sawStreamedMessageText = true;
+    }
+    active.onEvent({
+      type: reasoning ? "reasoning.delta" : "text.delta",
+      messageId,
+      ...nativeMessageIdentity(active),
+      delta,
+    });
   }
 
   #startAssistantMessage(active: ActiveTurn, value: unknown): string {
+    if (active.origin === "autonomous" && !active.autonomousMessage && isRecord(value))
+      active.autonomousMessage = value;
     if (active.assistantMessageId !== null && active.reasoningMessageOpen) {
       active.onEvent({ type: "reasoning.completed", messageId: active.assistantMessageId });
     }
-    const messageId = assistantMessageId(value) ?? randomUUID();
+    const nativeResponseId = assistantMessageId(value);
+    const messageId = nativeResponseId ?? randomUUID();
     active.assistantMessageId = messageId;
+    active.assistantNativeMessageIdentity = piMessageIdentity(
+      this.state.sessionId,
+      value,
+      this.#messageTimestampCounts,
+    );
+    active.textStream = new PiContentStream("text");
+    active.reasoningStream = new PiContentStream("reasoning");
     active.sawStreamedMessageText = false;
     active.sawStreamedMessageReasoning = false;
     active.reasoningMessageOpen = false;
@@ -1573,7 +2490,17 @@ export class PiRpcSession {
   }
 
   #ensureAssistantMessage(active: ActiveTurn, value: unknown): string {
-    return active.assistantMessageId ?? this.#startAssistantMessage(active, value);
+    if (active.assistantMessageId === null) return this.#startAssistantMessage(active, value);
+    // Pi can emit message_start before the provider's response.created frame.
+    // Select its durable identity before publishing text or reasoning, never mid-item.
+    if (!active.sawStreamedMessageText && !active.sawStreamedMessageReasoning) {
+      const nativeResponseId = assistantMessageId(value);
+      if (nativeResponseId) {
+        active.assistantMessageId = nativeResponseId;
+        active.assistantNativeMessageIdentity ??= { responseId: nativeResponseId };
+      }
+    }
+    return active.assistantMessageId;
   }
 
   #finalizeAssistantMessage(active: ActiveTurn, value: unknown): void {
@@ -1593,31 +2520,55 @@ export class PiRpcSession {
     }
 
     active.failure = failure;
-    if (active.origin === "autonomous" && isRecord(value) && value.stopReason === "aborted") {
+    const nativeAborted = piAssistantWasAborted(value);
+    if (active.origin === "autonomous" && nativeAborted) {
       active.nativeCancellationObserved = true;
     }
-    this.#latestCacheHitRatePercent = cacheHitRatePercent;
+    // An aborted Assistant is a partial request, not a completed model response. Its usage can
+    // carry cacheRead=0 and would otherwise overwrite the last completed request's cache hit rate.
+    if (!nativeAborted && cacheHitRatePercent !== null) {
+      this.#latestCacheHitRatePercent = cacheHitRatePercent;
+    }
     const messageId = this.#ensureAssistantMessage(active, value);
-    if (!active.sawStreamedMessageReasoning && finalReasoning.length > 0) {
-      active.reasoningMessageOpen = true;
-      active.onEvent({ type: "reasoning.delta", messageId, delta: finalReasoning });
+    const content = (value as { content: unknown[] }).content;
+    if (failure === null || !active.sawStreamedMessageReasoning) {
+      this.#emitContent(
+        active,
+        true,
+        active.reasoningStream.finalize(
+          content.flatMap((part, index) => {
+            const text = extractReasoningText(part);
+            return text === null ? [] : [{ index, text }];
+          }),
+        ),
+      );
     }
     if (active.reasoningMessageOpen && active.failure === null) {
       active.onEvent({ type: "reasoning.completed", messageId });
     }
-
-    if (!active.sawStreamedMessageText && finalText.length > 0) {
-      active.text += finalText;
-      active.onEvent({ type: "text.delta", messageId, delta: finalText });
+    if (failure === null || !active.sawStreamedMessageText) {
+      this.#emitContent(
+        active,
+        false,
+        active.textStream.finalize(
+          content.flatMap((part, index) =>
+            isRecord(part) && part.type === "text" && typeof part.text === "string"
+              ? [{ index, text: part.text }]
+              : [],
+          ),
+        ),
+      );
     }
 
     active.assistantMessageId = null;
+    active.assistantNativeMessageIdentity = undefined;
     active.sawStreamedMessageText = false;
     active.sawStreamedMessageReasoning = false;
     active.reasoningMessageOpen = false;
     active.lastFinalizedMessageText = finalText;
     active.lastFinalizedMessageReasoning = finalReasoning;
-    active.onEvent({ type: "message.completed", messageId });
+    const phase = piAssistantPhase(value);
+    active.onEvent({ type: "message.completed", messageId, ...(phase ? { phase } : {}) });
   }
 
   #write(value: Record<string, unknown>): Promise<void> {
@@ -1631,7 +2582,12 @@ export class PiRpcSession {
     });
   }
 
-  #send(type: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  #send(
+    type: string,
+    payload: Record<string, unknown>,
+    onResponse?: () => void,
+    timeoutMs = this.#options.commandTimeoutMs,
+  ): Promise<Record<string, unknown>> {
     const child = this.#child;
     if (!child?.stdin.writable || this.#closed || this.#failed) {
       return Promise.reject(new Error("Pi RPC stdin is unavailable"));
@@ -1640,12 +2596,15 @@ export class PiRpcSession {
     return new Promise((resolve, reject) => {
       const pending: PendingCommand = {
         command: type,
-        resolve,
+        resolve: (response) => {
+          onResponse?.();
+          resolve(response);
+        },
         reject,
         timeout: null,
       };
       this.#pending.set(id, pending);
-      this.#armCommandTimeout(id, pending);
+      this.#armCommandTimeout(id, pending, timeoutMs);
       const frame = Buffer.from(`${JSON.stringify({ id, type, ...payload })}\n`, "utf8");
       child.stdin.write(frame, (error) => {
         if (error) {
@@ -1657,7 +2616,11 @@ export class PiRpcSession {
     });
   }
 
-  #armCommandTimeout(id: string, pending: PendingCommand): void {
+  #armCommandTimeout(
+    id: string,
+    pending: PendingCommand,
+    timeoutMs = this.#options.commandTimeoutMs,
+  ): void {
     if (
       pending.timeout ||
       this.#pending.get(id) !== pending ||
@@ -1669,26 +2632,33 @@ export class PiRpcSession {
       if (this.#pending.get(id) !== pending) return;
       pending.timeout = null;
       const error = new Error(`Pi RPC '${pending.command}' command timed out`);
-      if (pending.command !== "prompt") {
+      if (pending.command !== "prompt" && pending.command !== "steer") {
         this.#pending.delete(id);
-        // The caller sees the timeout. A late answer to a read-only query is dropped; one to a
-        // state-changing command still faults the Session, since Pi may have applied a change
-        // the Host state never confirmed.
-        if (READ_ONLY_COMMANDS.has(pending.command)) {
-          this.#expired.add(id);
-          if (this.#expired.size > MAX_EXPIRED_IDS) {
-            this.#expired.delete(this.#expired.values().next().value as string);
-          }
+        // A timed-out Abort also enters recovery, where native idle is proved separately.
+        if (READ_ONLY_COMMANDS.has(pending.command) || pending.command === "abort") {
+          this.#rememberExpiredCommand(id);
         }
         pending.reject(error);
         return;
       }
       const fault = new PiRpcFaultError("protocolError", error.message);
-      void this.#terminateTimedOutPrompt(fault);
-    }, this.#options.commandTimeoutMs);
+      void this.#faultAfterProcessCleanup(
+        fault,
+        pending.command === "steer"
+          ? "Pi RPC timed-out Steer cleanup failed"
+          : "Pi RPC timed-out Prompt cleanup failed",
+      );
+    }, timeoutMs);
   }
 
-  async #terminateTimedOutPrompt(fault: PiRpcFaultError): Promise<void> {
+  #rememberExpiredCommand(id: string): void {
+    this.#expired.add(id);
+    if (this.#expired.size > MAX_EXPIRED_IDS) {
+      this.#expired.delete(this.#expired.values().next().value as string);
+    }
+  }
+
+  async #faultAfterProcessCleanup(fault: PiRpcFaultError, context: string): Promise<void> {
     if (this.#closed || this.#failed) return;
     this.#failed = true;
     this.#closed = true;
@@ -1700,10 +2670,7 @@ export class PiRpcSession {
     try {
       await this.close();
     } catch (error) {
-      finalFault = new PiRpcFaultError(
-        "processExited",
-        `Pi RPC timed-out Prompt cleanup failed: ${message(error)}`,
-      );
+      finalFault = new PiRpcFaultError("processExited", `${context}: ${message(error)}`);
     }
     this.#rejectAll(finalFault);
     this.#options.onFault?.(finalFault);
@@ -1732,15 +2699,25 @@ export class PiRpcSession {
     } else {
       active.reject(error);
     }
+    this.#drainDeferredRunFrames();
   }
 
   #rejectAll(error: Error): void {
+    for (const waiter of this.#runWaiters) waiter.reject(error);
+    this.#deferredRunFrames = [];
+    this.#deferredRunBytes = 0;
     this.#subagents.close(error);
+    this.#gotgenesHandler = undefined;
+    this.#gotgenesLatest = undefined;
     for (const pending of this.#pending.values()) {
       if (pending.timeout) clearTimeout(pending.timeout);
       pending.reject(error);
     }
     this.#pending.clear();
+    const pendingSteer = this.#pendingSteer;
+    this.#pendingSteer = null;
+    pendingSteer?.reject(error);
+    this.#queueSteering = null;
     const manual = this.#manualCompaction;
     this.#manualCompaction = null;
     manual?.reject(error);
@@ -1750,6 +2727,7 @@ export class PiRpcSession {
   #fail(error: PiRpcFaultError): void {
     if (this.#closed || this.#failed) return;
     this.#failed = true;
+    this.#clearCancellationRecovery();
     this.#rejectAll(error);
     this.#options.onFault?.(error);
   }

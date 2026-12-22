@@ -1,5 +1,10 @@
 import {
   accountCreditsWindowLabel,
+  formatAccountCreditBalance,
+  formatAccountCreditsCompactCountdown,
+  formatAccountCreditsResetCountdown,
+  groupAccountCreditsWindows,
+  type AccountBalanceSnapshot,
   type AccountCreditsSnapshot,
 } from "@codexhost/shared-contracts";
 
@@ -14,6 +19,7 @@ import {
   applyRendererTriggerChipSqueezeRoot,
   applyRendererTriggerChipSqueezeTrigger,
   ensureRendererTriggerChipStyle,
+  rendererCreditsBalanceTriggerMaxWidth,
   rendererCreditsTriggerMaxWidth,
   TRIGGER_CHIP_CLASS,
 } from "./renderer-trigger-chip-style.js";
@@ -39,33 +45,60 @@ interface RendererCreditsMessages {
   readonly remaining: string;
   readonly resets: string;
   readonly details: string;
+  readonly daily: string;
+  readonly dailyShort: string;
   readonly weekly: string;
+  readonly weeklyShort: string;
   readonly monthly: string;
+  readonly monthlyShort: string;
   readonly fiveHour: string;
+  readonly fiveHourShort: string;
   readonly sevenDay: string;
+  readonly sevenDayShort: string;
   readonly account: string;
+  readonly balance: string;
+  readonly balanceDetails: string;
+  readonly creditBalance: string;
 }
 
 const ENGLISH_CREDITS_MESSAGES: RendererCreditsMessages = Object.freeze({
   remaining: "Remaining",
   resets: "Resets",
   details: "Account limit details",
+  daily: "Daily limit",
+  dailyShort: "Daily",
   weekly: "Weekly limit",
+  weeklyShort: "Weekly",
   monthly: "Monthly limit",
+  monthlyShort: "Monthly",
   fiveHour: "5-hour limit",
+  fiveHourShort: "5-hour",
   sevenDay: "7-day limit",
+  sevenDayShort: "7-day",
   account: "Account limit",
+  balance: "Balance",
+  balanceDetails: "Account balance details",
+  creditBalance: "Credit balance",
 });
 
 const CHINESE_CREDITS_MESSAGES: RendererCreditsMessages = Object.freeze({
   remaining: "剩余",
   resets: "重置",
   details: "账号额度详情",
+  daily: "日额度",
+  dailyShort: "日额度",
   weekly: "周额度",
+  weeklyShort: "周额度",
   monthly: "月额度",
+  monthlyShort: "月额度",
   fiveHour: "5 小时额度",
+  fiveHourShort: "5 小时",
   sevenDay: "7 天额度",
+  sevenDayShort: "7 天",
   account: "账号额度",
+  balance: "余额",
+  balanceDetails: "账号余额详情",
+  creditBalance: "剩余额度",
 });
 
 function rendererCreditsMessages(locale: RendererSettingsLocale): RendererCreditsMessages {
@@ -107,10 +140,24 @@ export function creditsPeriodLabel(
   locale: RendererSettingsLocale = "en",
 ): string {
   const messages = rendererCreditsMessages(locale);
+  if (periodType === "daily") return messages.daily;
   if (periodType === "weekly") return messages.weekly;
   if (periodType === "monthly") return messages.monthly;
   if (periodType === "five_hour") return messages.fiveHour;
   if (periodType === "seven_day") return messages.sevenDay;
+  return messages.account;
+}
+
+function compactPeriodLabel(
+  periodType: AccountCreditsSnapshot["periodType"],
+  locale: RendererSettingsLocale,
+): string {
+  const messages = rendererCreditsMessages(locale);
+  if (periodType === "daily") return messages.dailyShort;
+  if (periodType === "weekly") return messages.weeklyShort;
+  if (periodType === "monthly") return messages.monthlyShort;
+  if (periodType === "five_hour") return messages.fiveHourShort;
+  if (periodType === "seven_day") return messages.sevenDayShort;
   return messages.account;
 }
 
@@ -131,10 +178,14 @@ function remainingPercent(usedPercent: number): number {
   return Math.min(100, Math.max(0, 100 - usedPercent));
 }
 
-function renderCreditsBar(usagePercent: number, color: string): HTMLDivElement {
+function renderCreditsBar(
+  usagePercent: number,
+  color: string,
+  height: string = "6px",
+): HTMLDivElement {
   const track = document.createElement("div");
   track.dataset.codexhostCreditsBar = "";
-  track.style.height = "6px";
+  track.style.height = height;
   track.style.borderRadius = "9999px";
   track.style.background = "color-mix(in srgb, currentColor 16%, transparent)";
   track.style.overflow = "hidden";
@@ -155,6 +206,42 @@ function resetLabel(
 ): string {
   const formatted = formatRendererCreditsReset(resetsAt, new Date(), locale);
   return locale === "zh-CN" ? `${formatted} ${messages.resets}` : `${messages.resets} ${formatted}`;
+}
+
+function renderResetLine(
+  resetsAt: string,
+  fontSize: string,
+  locale: RendererSettingsLocale,
+  messages: RendererCreditsMessages,
+): HTMLDivElement {
+  const exact = resetLabel(resetsAt, locale, messages);
+  const reset = document.createElement("div");
+  reset.dataset.codexhostResetAt = resetsAt;
+  reset.dataset.codexhostResetLocale = locale;
+  reset.textContent = formatAccountCreditsResetCountdown(resetsAt, locale) ?? exact;
+  reset.title = exact;
+  reset.style.fontSize = fontSize;
+  reset.style.color = "color-mix(in srgb, currentColor 62%, transparent)";
+  return reset;
+}
+
+function refreshResetLines(popover: HTMLDivElement): void {
+  if (typeof popover.querySelectorAll !== "function") return;
+  const nowMs = Date.now();
+  for (const element of popover.querySelectorAll<HTMLElement>("[data-codexhost-reset-at]")) {
+    const resetsAt = element.dataset.codexhostResetAt;
+    if (!resetsAt) continue;
+    const locale: RendererSettingsLocale =
+      element.dataset.codexhostResetLocale === "zh-CN" ? "zh-CN" : "en";
+    const exact = resetLabel(resetsAt, locale, rendererCreditsMessages(locale));
+    if (element.dataset.codexhostResetCompact === "1") {
+      const compact = formatAccountCreditsCompactCountdown(resetsAt, locale, nowMs);
+      element.textContent = `· ${compact ?? exact}`;
+    } else {
+      element.textContent = formatAccountCreditsResetCountdown(resetsAt, locale, nowMs) ?? exact;
+    }
+    element.title = exact;
+  }
 }
 
 function renderCreditsHeader(
@@ -181,15 +268,12 @@ function renderCreditsHeader(
   label.style.fontWeight = "600";
   left.append(label);
   if (credits.resetsAt) {
-    const reset = document.createElement("div");
-    reset.textContent = resetLabel(credits.resetsAt, locale, messages);
-    reset.style.fontSize = "11px";
-    reset.style.color = "color-mix(in srgb, currentColor 62%, transparent)";
-    left.append(reset);
+    left.append(renderResetLine(credits.resetsAt, "11px", locale, messages));
   }
 
-  const color = toneColor(rendererCreditsTone(credits.usedPercent));
-  const remaining = remainingPercent(credits.usedPercent);
+  const usedPercent = credits.usedPercent ?? 0;
+  const color = toneColor(rendererCreditsTone(usedPercent));
+  const remaining = remainingPercent(usedPercent);
   const percent = document.createElement("span");
   percent.style.display = "inline-flex";
   percent.style.alignItems = "baseline";
@@ -225,7 +309,7 @@ function renderCreditsTile(
   const remaining = remainingPercent(usagePercent);
 
   const tile = document.createElement("div");
-  tile.style.marginBottom = "11px";
+  tile.style.marginBottom = "9px";
 
   const top = document.createElement("div");
   top.style.display = "flex";
@@ -240,22 +324,117 @@ function renderCreditsTile(
   name.style.fontSize = "12px";
   left.append(name);
   if (resetsAt) {
-    const reset = document.createElement("div");
-    reset.textContent = resetLabel(resetsAt, locale, messages);
-    reset.style.fontSize = "10.5px";
-    reset.style.color = "color-mix(in srgb, currentColor 62%, transparent)";
-    left.append(reset);
+    left.append(renderResetLine(resetsAt, "10.5px", locale, messages));
   }
 
   const percent = document.createElement("span");
   percent.textContent = `${messages.remaining} ${formatRendererCreditsPercent(remaining)}`;
   percent.style.fontSize = "12px";
   percent.style.fontVariantNumeric = "tabular-nums";
+  percent.style.whiteSpace = "nowrap";
   percent.style.color = color;
   top.append(left, percent);
 
   tile.append(top, renderCreditsBar(remaining, color));
   return tile;
+}
+
+function renderCompactCreditsRow(
+  label: string,
+  usagePercent: number,
+  locale: RendererSettingsLocale,
+  messages: RendererCreditsMessages,
+  resetsAt?: string,
+  hero = false,
+): HTMLDivElement {
+  const color = toneColor(rendererCreditsTone(usagePercent));
+  const remaining = remainingPercent(usagePercent);
+
+  const row = document.createElement("div");
+  row.style.marginBottom = "8px";
+
+  const top = document.createElement("div");
+  top.style.display = "flex";
+  top.style.alignItems = "baseline";
+  top.style.justifyContent = "space-between";
+  top.style.gap = "8px";
+  top.style.marginBottom = "4px";
+
+  const left = document.createElement("span");
+  left.style.display = "inline-flex";
+  left.style.alignItems = "baseline";
+  left.style.gap = "6px";
+  left.style.minWidth = "0";
+  const name = document.createElement("span");
+  name.textContent = label;
+  name.style.fontSize = "12px";
+  name.style.color = "color-mix(in srgb, currentColor 82%, transparent)";
+  left.append(name);
+
+  if (resetsAt) {
+    const exact = resetLabel(resetsAt, locale, messages);
+    if (usagePercent > 0) {
+      const countdown = document.createElement("span");
+      countdown.dataset.codexhostResetAt = resetsAt;
+      countdown.dataset.codexhostResetLocale = locale;
+      countdown.dataset.codexhostResetCompact = "1";
+      const compact = formatAccountCreditsCompactCountdown(resetsAt, locale);
+      countdown.textContent = `· ${compact ?? exact}`;
+      countdown.title = exact;
+      countdown.style.fontSize = "11px";
+      countdown.style.color = "color-mix(in srgb, currentColor 52%, transparent)";
+      countdown.style.whiteSpace = "nowrap";
+      left.append(countdown);
+    } else {
+      left.title = exact;
+    }
+  }
+
+  const percent = document.createElement("span");
+  percent.textContent = formatRendererCreditsPercent(remaining);
+  percent.style.fontSize = hero ? "22px" : "13px";
+  percent.style.fontWeight = hero ? "700" : "600";
+  if (hero) {
+    percent.style.lineHeight = "1";
+    percent.style.marginTop = "-6px";
+  }
+  percent.style.fontVariantNumeric = "tabular-nums";
+  percent.style.whiteSpace = "nowrap";
+  percent.style.color = color;
+
+  top.append(left, percent);
+  row.append(top, renderCreditsBar(remaining, color, "4px"));
+  return row;
+}
+
+function renderCreditBalanceFooter(
+  formatted: string,
+  messages: RendererCreditsMessages,
+  hasPrecedingContent: boolean,
+): HTMLDivElement {
+  const row = document.createElement("div");
+  row.dataset.codexhostCreditBalance = "";
+  row.style.display = "flex";
+  row.style.alignItems = "baseline";
+  row.style.justifyContent = "space-between";
+  row.style.gap = "12px";
+  if (hasPrecedingContent) {
+    row.style.marginTop = "10px";
+    row.style.paddingTop = "9px";
+    row.style.borderTop = "1px solid color-mix(in srgb, currentColor 12%, transparent)";
+  }
+  const label = document.createElement("span");
+  label.textContent = messages.creditBalance;
+  label.style.fontSize = "12px";
+  label.style.color = "color-mix(in srgb, currentColor 72%, transparent)";
+  const value = document.createElement("span");
+  value.textContent = formatted;
+  value.style.fontSize = hasPrecedingContent ? "13px" : "20px";
+  value.style.fontWeight = hasPrecedingContent ? "600" : "700";
+  value.style.whiteSpace = "nowrap";
+  value.style.fontVariantNumeric = "tabular-nums";
+  row.append(label, value);
+  return row;
 }
 
 function renderDetails(
@@ -264,23 +443,89 @@ function renderDetails(
   locale: RendererSettingsLocale,
 ): void {
   const messages = rendererCreditsMessages(locale);
+  const creditBalanceText = formatAccountCreditBalance(credits.creditBalance, locale);
+  if (credits.usedPercent === undefined) {
+    popover.style.backgroundImage = "";
+    popover.setAttribute("aria-label", messages.details);
+    popover.replaceChildren();
+    if (creditBalanceText) {
+      popover.append(renderCreditBalanceFooter(creditBalanceText, messages, false));
+    }
+    return;
+  }
   const glowColor = toneColor(rendererCreditsTone(credits.usedPercent));
   popover.style.backgroundImage = `radial-gradient(160px 100px at 18% -10%, color-mix(in srgb, ${glowColor} 20%, transparent), transparent 70%)`;
   popover.setAttribute("aria-label", messages.details);
   popover.replaceChildren();
-  popover.append(renderCreditsHeader(credits, locale, messages));
-  const tiles = (credits.productUsage ?? []).map((product) =>
-    renderCreditsTile(
-      productLabel(product, locale),
-      product.usagePercent,
-      locale,
-      messages,
-      product.resetsAt,
-    ),
+
+  const sections = groupAccountCreditsWindows(
+    credits,
+    locale,
+    (period) => creditsPeriodLabel(period, locale),
+    (period) => compactPeriodLabel(period, locale),
   );
-  const lastTile = tiles.at(-1);
-  if (lastTile) lastTile.style.marginBottom = "0";
-  popover.append(...tiles);
+  const firstScopedIndex = sections.findIndex((section) => section.title !== undefined);
+  if (firstScopedIndex === -1) {
+    popover.append(renderCreditsHeader(credits, locale, messages));
+    const tiles = (credits.productUsage ?? []).map((product) =>
+      renderCreditsTile(
+        productLabel(product, locale),
+        product.usagePercent,
+        locale,
+        messages,
+        product.resetsAt,
+      ),
+    );
+    const lastTile = tiles.at(-1);
+    if (lastTile) lastTile.style.marginBottom = "0";
+    popover.append(...tiles);
+    if (creditBalanceText) {
+      popover.append(renderCreditBalanceFooter(creditBalanceText, messages, true));
+    }
+    return;
+  }
+
+  sections.forEach((section, sectionIndex) => {
+    const group = document.createElement("div");
+    if (sectionIndex > 0) {
+      group.style.marginTop = "11px";
+      group.style.paddingTop = "10px";
+      group.style.borderTop = "1px solid color-mix(in srgb, currentColor 12%, transparent)";
+    }
+    if (section.title) {
+      const heading = document.createElement("div");
+      heading.textContent = section.title;
+      heading.style.marginBottom = "7px";
+      heading.style.fontSize = "12px";
+      heading.style.fontWeight = "600";
+      group.append(heading);
+    }
+    const tiles = section.windows.map((window, windowIndex) =>
+      section.title
+        ? renderCompactCreditsRow(
+            window.label,
+            window.usedPercent,
+            locale,
+            messages,
+            window.resetsAt,
+            sectionIndex === firstScopedIndex && windowIndex === 0,
+          )
+        : renderCreditsTile(
+            window.scopeLabel ? `${window.scopeLabel} · ${window.label}` : window.label,
+            window.usedPercent,
+            locale,
+            messages,
+            window.resetsAt,
+          ),
+    );
+    const lastTile = tiles.at(-1);
+    if (lastTile) lastTile.style.marginBottom = "0";
+    group.append(...tiles);
+    popover.append(group);
+  });
+  if (creditBalanceText) {
+    popover.append(renderCreditBalanceFooter(creditBalanceText, messages, true));
+  }
 }
 
 function popoverIsOpen(popover: HTMLDivElement): boolean {
@@ -311,6 +556,7 @@ function closePopover(control: Pick<RendererCreditsControl, "trigger" | "popover
 }
 
 function openPopover(control: Pick<RendererCreditsControl, "trigger" | "popover">): void {
+  refreshResetLines(control.popover);
   positionPopover(control);
   control.popover.hidden = false;
   if (typeof control.popover.showPopover === "function" && !popoverIsOpen(control.popover)) {
@@ -335,7 +581,9 @@ export function mountRendererCreditsControl(composerId: string): RendererCredits
   root.style.alignSelf = "center";
   root.style.height = "28px";
   root.style.verticalAlign = "middle";
-  applyRendererTriggerChipSqueezeRoot(root, rendererCreditsTriggerMaxWidth(), "40px");
+  // Percentage credits stay atomic (never ellipsizing "95%" into "9...") until
+  // the compact composer rule snaps the chip to its ring-only icon.
+  applyRendererTriggerChipSqueezeRoot(root, rendererCreditsTriggerMaxWidth(), "auto", "0 0 auto");
 
   const trigger = document.createElement("button");
   trigger.className = TRIGGER_CHIP_CLASS;
@@ -344,14 +592,14 @@ export function mountRendererCreditsControl(composerId: string): RendererCredits
   trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-label", "Account limit");
   trigger.title = "Account limit";
-  trigger.style.gap = "5px";
+  trigger.style.gap = "4px";
   applyRendererTriggerChipSqueezeTrigger(trigger);
   // Match the 28px height shared by the Model/Permission-mode/Agent triggers
   // it sits next to — a shorter box here previously threw off the row's
   // vertical alignment (visible as Credits sitting a few px lower than its
   // neighbors), whether the host lays this row out as flex or inline content.
   trigger.style.height = "28px";
-  trigger.style.padding = "0 8px";
+  trigger.style.padding = "0 6px";
   trigger.style.verticalAlign = "middle";
   trigger.style.fontSize = "12px";
   trigger.style.lineHeight = "16px";
@@ -366,6 +614,8 @@ export function mountRendererCreditsControl(composerId: string): RendererCredits
   const label = document.createElement("span");
   label.dataset.codexhostCreditsLabel = "";
   label.style.display = "inline-block";
+  label.style.flex = "0 1 auto";
+  label.style.minWidth = "0";
   label.style.maxWidth = "100%";
   label.style.overflow = "hidden";
   label.style.textOverflow = "ellipsis";
@@ -461,15 +711,135 @@ export function mountRendererCreditsControl(composerId: string): RendererCredits
   return control;
 }
 
+/** Provider-reported amount with its currency; an unknown code falls back to `amount CODE`. */
+export function formatRendererBalance(
+  balance: AccountBalanceSnapshot,
+  locale: RendererSettingsLocale = "en",
+): string {
+  try {
+    return new Intl.NumberFormat(locale === "zh-CN" ? "zh-CN" : "en-US", {
+      style: "currency",
+      currency: balance.currency,
+      currencyDisplay: "narrowSymbol",
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(balance.amount);
+  } catch {
+    return `${balance.amount.toFixed(2)} ${balance.currency}`;
+  }
+}
+
+function renderBalanceDetails(
+  popover: HTMLDivElement,
+  balance: AccountBalanceSnapshot,
+  locale: RendererSettingsLocale,
+): void {
+  const messages = rendererCreditsMessages(locale);
+  popover.style.backgroundImage = "";
+  popover.setAttribute("aria-label", messages.balanceDetails);
+  popover.replaceChildren();
+  const top = document.createElement("div");
+  top.style.display = "flex";
+  top.style.alignItems = "flex-start";
+  top.style.justifyContent = "space-between";
+  top.style.gap = "12px";
+  const left = document.createElement("div");
+  const label = document.createElement("div");
+  label.textContent = balance.label ?? messages.balance;
+  label.style.fontSize = "12.5px";
+  label.style.fontWeight = "600";
+  const currency = document.createElement("div");
+  currency.textContent = `${messages.balance} · ${balance.currency}`;
+  currency.style.fontSize = "11px";
+  currency.style.color = "color-mix(in srgb, currentColor 62%, transparent)";
+  left.append(label, currency);
+  const amount = document.createElement("span");
+  amount.textContent = formatRendererBalance(balance, locale);
+  amount.style.fontSize = "22px";
+  amount.style.fontWeight = "700";
+  amount.style.whiteSpace = "nowrap";
+  amount.style.fontVariantNumeric = "tabular-nums";
+  top.append(left, amount);
+  popover.append(top);
+}
+
+function renderRendererBalanceControl(
+  control: RendererCreditsControl,
+  balance: AccountBalanceSnapshot,
+  locale: RendererSettingsLocale,
+): boolean {
+  const messages = rendererCreditsMessages(locale);
+  const formatted = formatRendererBalance(balance, locale);
+  const title = `${balance.label ?? messages.balance} ${messages.balance} ${formatted}`;
+  const ringSlot = control.trigger.querySelector<HTMLElement>("[data-codexhost-credits-ring]");
+  const label = control.trigger.querySelector<HTMLElement>("[data-codexhost-credits-label]");
+  if (ringSlot) {
+    ringSlot.replaceChildren();
+    if (!ringSlot.hidden) ringSlot.hidden = true;
+    if (ringSlot.style && ringSlot.style.display !== "none") ringSlot.style.display = "none";
+  }
+  if (label) label.textContent = formatted;
+  if (control.root.getAttribute?.("data-codexhost-credits-mode") !== "balance") {
+    control.root.setAttribute?.("data-codexhost-credits-mode", "balance");
+  }
+  applyRendererTriggerChipSqueezeRoot(
+    control.root,
+    rendererCreditsBalanceTriggerMaxWidth(),
+    "auto",
+    "0 0 auto",
+  );
+  control.root.style.display = "inline-flex";
+  control.trigger.setAttribute("aria-label", title);
+  control.trigger.title = title;
+  renderBalanceDetails(control.popover, balance, locale);
+  return true;
+}
+
 export function renderRendererCreditsControl(
   control: RendererCreditsControl,
   accountCredits: AccountCreditsSnapshot | null,
   locale: RendererSettingsLocale = "en",
+  accountBalance: AccountBalanceSnapshot | null = null,
 ): boolean {
+  if (accountCredits === null && accountBalance !== null && control.anchor?.parentElement) {
+    return renderRendererBalanceControl(control, accountBalance, locale);
+  }
   if (accountCredits === null || !control.anchor?.parentElement) {
     control.root.style.display = "none";
     closePopover(control);
     return false;
+  }
+  if (accountCredits.usedPercent === undefined) {
+    const formatted = formatAccountCreditBalance(accountCredits.creditBalance, locale);
+    if (!formatted) {
+      control.root.style.display = "none";
+      closePopover(control);
+      return false;
+    }
+    const messages = rendererCreditsMessages(locale);
+    const title = `${messages.creditBalance} ${formatted}`;
+    const ringSlot = control.trigger.querySelector<HTMLElement>("[data-codexhost-credits-ring]");
+    const label = control.trigger.querySelector<HTMLElement>("[data-codexhost-credits-label]");
+    if (ringSlot) {
+      ringSlot.replaceChildren();
+      if (!ringSlot.hidden) ringSlot.hidden = true;
+      if (ringSlot.style && ringSlot.style.display !== "none") ringSlot.style.display = "none";
+    }
+    if (label) label.textContent = formatted;
+    if (control.root.getAttribute?.("data-codexhost-credits-mode") !== "balance") {
+      control.root.setAttribute?.("data-codexhost-credits-mode", "balance");
+    }
+    applyRendererTriggerChipSqueezeRoot(
+      control.root,
+      rendererCreditsBalanceTriggerMaxWidth(),
+      "auto",
+      "0 0 auto",
+    );
+    control.root.style.display = "inline-flex";
+    control.trigger.setAttribute("aria-label", title);
+    control.trigger.title = title;
+    renderDetails(control.popover, accountCredits, locale);
+    return true;
   }
   const remaining = remainingPercent(accountCredits.usedPercent);
   const percent = formatRendererCreditsPercent(remaining);
@@ -481,6 +851,10 @@ export function renderRendererCreditsControl(
   const ringSlot = control.trigger.querySelector<HTMLElement>("[data-codexhost-credits-ring]");
   const label = control.trigger.querySelector<HTMLElement>("[data-codexhost-credits-label]");
   if (ringSlot) {
+    if (ringSlot.hidden) ringSlot.hidden = false;
+    if (ringSlot.style && ringSlot.style.display !== "inline-flex") {
+      ringSlot.style.display = "inline-flex";
+    }
     ringSlot.replaceChildren(
       createRendererUsageRing(remaining, {
         size: 14,
@@ -490,6 +864,15 @@ export function renderRendererCreditsControl(
     );
   }
   if (label) label.textContent = `${Math.round(remaining)}%`;
+  if (control.root.getAttribute?.("data-codexhost-credits-mode") !== "percent") {
+    control.root.setAttribute?.("data-codexhost-credits-mode", "percent");
+  }
+  applyRendererTriggerChipSqueezeRoot(
+    control.root,
+    rendererCreditsTriggerMaxWidth(),
+    "auto",
+    "0 0 auto",
+  );
   control.root.style.display = "inline-flex";
   control.trigger.setAttribute("aria-label", title);
   control.trigger.title = title;

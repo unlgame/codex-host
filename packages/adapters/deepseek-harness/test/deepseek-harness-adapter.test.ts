@@ -2,6 +2,7 @@ import { setImmediate as waitImmediate } from "node:timers/promises";
 
 import type {
   HarnessAdapter,
+  HarnessError,
   HarnessInspection,
   HarnessResult,
   HarnessSession,
@@ -24,6 +25,17 @@ const VERIFIED_VERSIONS = [
   "0.2.0-rc.2",
   "0.2.1-rc.1",
   "0.2.1-rc.2",
+  "0.2.1-rc.3",
+  "0.2.1-rc.4",
+  "0.2.1-rc.5",
+  "0.2.2-rc.1",
+  "0.2.2-rc.2",
+  "0.2.2-rc.3",
+  "0.2.2-rc.4",
+  "0.2.2-rc.5",
+  "0.3.0-rc.1",
+  "0.3.0-rc.2",
+  "0.3.0-rc.3",
 ] as const;
 
 const readyInspection: HarnessInspection = {
@@ -551,7 +563,9 @@ describe("DeepSeek public generation selector", () => {
     });
     expect(createModernAdapter).toHaveBeenCalledOnce();
     expect(failedDelegate.closeCalls).toBe(1);
-    await adapter.close();
+    await expect(adapter.close()).rejects.toThrow(
+      "DeepSeek Harness Adapter cleanup did not complete",
+    );
   });
 
   it("closes an in-flight candidate exactly once even when candidate close rejects", async () => {
@@ -784,5 +798,297 @@ describe("DeepSeek public generation selector", () => {
     });
     await adapter.close();
     expect(candidate.closeCalls).toBe(1);
+  });
+
+  it("preserves the first candidate fault when startup inspection returns unavailable", async () => {
+    const firstFault: HarnessError = {
+      code: "protocolError",
+      message: "Invalid startup event",
+      retryable: false,
+      diagnostic: "invalidStartupEvent",
+    };
+    const adapter = new DeepSeekHarnessAdapter(
+      {},
+      {
+        probeExecutable: () => Promise.resolve(modernExecutable),
+        createModernAdapter: (options) =>
+          new FakeAdapter(() => {
+            options.onFault?.(firstFault);
+            options.onFault?.({
+              code: "unavailable",
+              message: "Connection closed",
+              retryable: true,
+            });
+            return Promise.resolve(unavailableInspection);
+          }),
+      },
+    );
+    await expect(adapter.inspect()).resolves.toMatchObject({
+      status: "unavailable",
+      error: firstFault,
+    });
+    await expect(adapter.close()).resolves.toBeUndefined();
+  });
+
+  it.each([readyInspection, unavailableInspection])(
+    "preserves the first candidate fault when inspection returns $status and cleanup fails",
+    async (inspection) => {
+      const firstFault: HarnessError = {
+        code: "protocolError",
+        message: "Invalid startup event",
+        retryable: false,
+        diagnostic: "invalidStartupEvent",
+      };
+      const adapter = new DeepSeekHarnessAdapter(
+        {},
+        {
+          probeExecutable: () => Promise.resolve(modernExecutable),
+          createModernAdapter: (options) =>
+            new FakeAdapter(
+              () => {
+                options.onFault?.(firstFault);
+                options.onFault?.({
+                  code: "unavailable",
+                  message: "Connection closed",
+                  retryable: true,
+                });
+                return Promise.resolve(inspection);
+              },
+              () => Promise.reject(new Error("process tree survived")),
+            ),
+        },
+      );
+      await expect(adapter.inspect()).resolves.toMatchObject({
+        status: "unavailable",
+        error: firstFault,
+      });
+      await expect(adapter.inspect({ refresh: true })).resolves.toMatchObject({
+        status: "unavailable",
+        error: { code: "internalError", stage: "cleanup", retryable: false },
+      });
+      await expect(adapter.close()).rejects.toThrow(
+        "DeepSeek Harness Adapter cleanup did not complete",
+      );
+    },
+  );
+
+  it("retires a faulted delegate after cleanup completes and starts a fresh delegate on demand", async () => {
+    const firstClose = deferred<undefined>();
+    const first = new FakeAdapter(undefined, () => firstClose.promise);
+    const second = new FakeAdapter();
+    let firstOnFault: (() => void) | undefined;
+    const createModernAdapter = vi.fn((options) => {
+      if (createModernAdapter.mock.calls.length === 1) {
+        firstOnFault = () =>
+          options.onFault?.({
+            code: "unavailable",
+            message: "DeepSeek Harness Remote stream closed unexpectedly",
+            retryable: true,
+          });
+        return first;
+      }
+      return second;
+    });
+    const probeExecutable = vi.fn(() => Promise.resolve(modernExecutable));
+    const adapter = new DeepSeekHarnessAdapter(
+      {},
+      {
+        probeExecutable,
+        createModernAdapter,
+      },
+    );
+
+    await expect(adapter.inspect()).resolves.toBe(readyInspection);
+    expect(createModernAdapter).toHaveBeenCalledTimes(1);
+
+    firstOnFault?.();
+    const reopened = adapter.open({ kind: "create", cwd: "fixture" });
+    const reinspected = adapter.inspect();
+    await waitImmediate();
+    // Do not start a second managed dsh web before the faulted one confirms exit.
+    expect(first.closeCalls).toBe(1);
+    expect(createModernAdapter).toHaveBeenCalledTimes(1);
+
+    firstClose.resolve(undefined);
+    await expect(reopened).resolves.toMatchObject({ ok: true });
+    await expect(reinspected).resolves.toBe(readyInspection);
+    expect(probeExecutable).toHaveBeenCalledTimes(2);
+    expect(createModernAdapter).toHaveBeenCalledTimes(2);
+    expect(second.openCalls).toBe(1);
+    await adapter.close();
+    expect(second.closeCalls).toBe(1);
+  });
+
+  it("blocks replacement and reports cleanup failure when a faulted delegate cannot stop", async () => {
+    const first = new FakeAdapter(undefined, () =>
+      Promise.reject(new Error("process tree survived")),
+    );
+    let firstOnFault: (() => void) | undefined;
+    const createModernAdapter = vi.fn((options) => {
+      firstOnFault = () =>
+        options.onFault?.({
+          code: "unavailable",
+          message: "DeepSeek Harness Remote stream closed unexpectedly",
+          retryable: true,
+        });
+      return first;
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const adapter = new DeepSeekHarnessAdapter(
+        {},
+        {
+          probeExecutable: () => Promise.resolve(modernExecutable),
+          createModernAdapter,
+        },
+      );
+      await expect(adapter.inspect()).resolves.toBe(readyInspection);
+
+      firstOnFault?.();
+      await expect(adapter.open({ kind: "create", cwd: "fixture" })).resolves.toMatchObject({
+        ok: false,
+        error: { code: "internalError", retryable: false, stage: "cleanup" },
+      });
+      await expect(adapter.inspect({ refresh: true })).resolves.toMatchObject({
+        status: "unavailable",
+        error: { code: "internalError", retryable: false, stage: "cleanup" },
+      });
+      expect(createModernAdapter).toHaveBeenCalledOnce();
+      expect(first.closeCalls).toBe(1);
+      await expect(adapter.close()).rejects.toThrow(
+        "DeepSeek Harness Adapter cleanup did not complete",
+      );
+      await waitImmediate();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("answers availability inspection from CLI probe without starting managed Modern Web", async () => {
+    const modern = new FakeAdapter();
+    const probeExecutable = vi.fn(() => Promise.resolve(modernExecutable));
+    const createModernAdapter = vi.fn(() => modern);
+    const adapter = new DeepSeekHarnessAdapter(
+      { openWebUi: () => Promise.resolve() },
+      { probeExecutable, createModernAdapter },
+    );
+
+    const availability = await adapter.inspect({ purpose: "availability" });
+    expect(availability).toMatchObject({
+      status: "ready",
+      catalog: { models: [], thinkingOptions: [] },
+      webUi: { open: true },
+    });
+    expect(probeExecutable).toHaveBeenCalledTimes(1);
+    expect(createModernAdapter).not.toHaveBeenCalled();
+
+    // Repeated non-refresh availability checks reuse the cached CLI answer without spawning dsh web.
+    await expect(adapter.inspect({ purpose: "availability" })).resolves.toBe(availability);
+    expect(probeExecutable).toHaveBeenCalledTimes(1);
+    expect(createModernAdapter).not.toHaveBeenCalled();
+
+    // Full inspection still starts the managed Modern Adapter on demand.
+    await expect(adapter.inspect()).resolves.toBe(readyInspection);
+    expect(createModernAdapter).toHaveBeenCalledTimes(1);
+
+    // Availability checks after delegate exists do not invoke delegate.inspect() again.
+    const inspectCallsBefore = modern.inspectCalls;
+    await expect(adapter.inspect({ purpose: "availability" })).resolves.toBe(readyInspection);
+    expect(modern.inspectCalls).toBe(inspectCallsBefore);
+
+    await adapter.close();
+  });
+
+  it("keeps unresolved managed startup failures across availability refreshes until full inspect refresh recovers", async () => {
+    let failStartup = true;
+    const modern = new FakeAdapter();
+    modern.inspect = () => {
+      modern.inspectCalls += 1;
+      if (failStartup) {
+        return Promise.resolve({
+          status: "unavailable",
+          error: { code: "unavailable", message: "dsh web startup failed", retryable: true },
+        });
+      }
+      return Promise.resolve(readyInspection);
+    };
+    const createModernAdapter = vi.fn(() => modern);
+    const adapter = new DeepSeekHarnessAdapter(
+      {},
+      {
+        probeExecutable: () => Promise.resolve(modernExecutable),
+        createModernAdapter,
+      },
+    );
+
+    await expect(adapter.inspect({ purpose: "availability" })).resolves.toMatchObject({
+      status: "ready",
+    });
+    await expect(adapter.inspect()).resolves.toMatchObject({
+      status: "unavailable",
+      error: { message: "dsh web startup failed" },
+    });
+    expect(createModernAdapter).toHaveBeenCalledTimes(1);
+
+    // Non-refresh availability check must report the known startup failure instead of stale ready.
+    await expect(adapter.inspect({ purpose: "availability" })).resolves.toMatchObject({
+      status: "unavailable",
+      error: { message: "dsh web startup failed" },
+    });
+
+    // Lightweight availability refresh must NOT erase an unresolved managed startup failure or
+    // falsely report ready, nor spawn dsh web.
+    failStartup = false;
+    await expect(
+      adapter.inspect({ purpose: "availability", refresh: true }),
+    ).resolves.toMatchObject({
+      status: "unavailable",
+      error: { message: "dsh web startup failed" },
+    });
+    expect(createModernAdapter).toHaveBeenCalledTimes(1);
+
+    // Full inspect({ refresh: true }) retries managed startup, clears the startup failure, and recovers.
+    await expect(adapter.inspect({ refresh: true })).resolves.toBe(readyInspection);
+    expect(createModernAdapter).toHaveBeenCalledTimes(2);
+    await expect(adapter.inspect({ purpose: "availability" })).resolves.toBe(readyInspection);
+    await adapter.close();
+  });
+
+  it("recovers from a CLI availability probe failure on availability refresh without starting managed Web", async () => {
+    let installed = false;
+    const createModernAdapter = vi.fn(() => new FakeAdapter());
+    const adapter = new DeepSeekHarnessAdapter(
+      {},
+      {
+        probeExecutable: () =>
+          installed
+            ? Promise.resolve(modernExecutable)
+            : Promise.reject(
+                new DeepSeekGenerationProbeError(
+                  "notInstalled",
+                  "No local DeepSeek Harness executable was found",
+                  false,
+                ),
+              ),
+        createModernAdapter,
+      },
+    );
+
+    await expect(adapter.inspect({ purpose: "availability" })).resolves.toMatchObject({
+      status: "notInstalled",
+    });
+    installed = true;
+    await expect(
+      adapter.inspect({ purpose: "availability", refresh: true }),
+    ).resolves.toMatchObject({
+      status: "ready",
+    });
+    expect(createModernAdapter).not.toHaveBeenCalled();
+    await adapter.close();
   });
 });

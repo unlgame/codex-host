@@ -231,6 +231,174 @@ it("preserves the optional V4 plan-review intent callId", async () => {
   await gateway.close();
 });
 
+/** DSH 0.2.2 computer-use consent: one blocking question whose options are its fixed actions. */
+function approvalQuestion(overrides: Readonly<Record<string, unknown>> = {}) {
+  return {
+    id: "consent",
+    question: "Allow Calculator?",
+    detail: "Calculator: view and control",
+    options: [{ label: "Allow once" }, { label: "Deny" }, { label: "Always allow" }],
+    intent: {
+      kind: "approval",
+      approve: "Allow once",
+      reject: "Deny",
+      always: "Always allow",
+      subject: { name: "Calculator", icon: "file:///Applications/Calculator.app" },
+      display: { question: { en: "Allow Calculator?", zh: "允许 Calculator？" } },
+    },
+    ...overrides,
+  };
+}
+
+/** DSH 0.3.0 replaces `always` with a pair of saved decisions. */
+function rememberedApprovalQuestion(
+  remember: unknown = { approve: "Always allow", reject: "Always deny" },
+) {
+  const { always: _always, ...intent } = approvalQuestion().intent;
+  return approvalQuestion({
+    options: ["Allow once", "Deny", "Always allow", "Always deny"].map((label) => ({ label })),
+    intent: { ...intent, remember },
+  });
+}
+
+it("delivers a DSH 0.3.0 approval intent with its saved decisions", async () => {
+  const feed = new EventFeed();
+  const gateway = await startGateway(new FakeRemote(feed), feed);
+  const sink = sinkProbe();
+  const detach = gateway.attach("session-1", sink);
+  feed.push({
+    ...question("question-approval"),
+    request: { questions: [rememberedApprovalQuestion()] },
+  });
+  await vi.waitFor(() => expect(sink.deliveries).toHaveLength(1));
+  expect(sink.deliveries[0]?.request).toMatchObject({
+    questions: [
+      {
+        options: [
+          { label: "Allow once" },
+          { label: "Deny" },
+          { label: "Always allow" },
+          { label: "Always deny" },
+        ],
+        intent: { remember: { approve: "Always allow", reject: "Always deny" } },
+      },
+    ],
+  });
+  expect(sink.faults).toEqual([]);
+  await detach();
+  await gateway.close();
+});
+
+// DSH 0.3.0-rc.3 computer use gives its notices and approvals a deadline that DSH itself enforces.
+it("delivers a DSH 0.3.0-rc.3 question deadline and leaves its expiry to DSH", async () => {
+  const feed = new EventFeed();
+  const remote = new FakeRemote(feed);
+  const gateway = await startGateway(remote, feed);
+  const sink = sinkProbe();
+  const detach = gateway.attach("session-1", sink);
+  const notice = {
+    id: "cua-first-use",
+    question: "New feature: computer use",
+    detail: "DeepSeek Harness can now operate desktop apps for you.",
+    options: [{ label: "Got it" }],
+  };
+  const timeout = { id: "0b6f7a5e-8d1c-4c1e-9d55-6a0f1f9a2b3c" };
+  feed.push({ ...question("event-notice"), request: { questions: [notice], timeout } });
+  feed.push({
+    ...question("event-consent"),
+    request: { questions: [rememberedApprovalQuestion()], timeout },
+  });
+  await vi.waitFor(() => expect(sink.deliveries).toHaveLength(2));
+  expect(sink.deliveries.map(({ request }) => request)).toMatchObject([
+    { questions: [notice], timeout },
+    { questions: [{ id: "consent" }], timeout },
+  ]);
+
+  // DSH rejects an expired question itself and cancels its event; a late answer is not sent.
+  feed.push({ type: "cancel", eventId: "event-consent" });
+  await vi.waitFor(() => expect(sink.cancelled).toEqual(["event-consent"]));
+  const expired = sink.deliveries[1];
+  if (expired?.type !== "question") throw new Error("expected question delivery");
+  await expired.respond({ answers: [{ id: "consent", selected: ["Allow once"] }] });
+  expect(remote.calls).toEqual([]);
+  expect(sink.faults).toEqual([]);
+  await detach();
+  await gateway.close();
+});
+
+it("delivers a DSH 0.2.2 approval intent as fixed actions", async () => {
+  const feed = new EventFeed();
+  const remote = new FakeRemote(feed);
+  const gateway = await startGateway(remote, feed);
+  const sink = sinkProbe();
+  const detach = gateway.attach("session-1", sink);
+  feed.push({ ...question("question-approval"), request: { questions: [approvalQuestion()] } });
+  await vi.waitFor(() => expect(sink.deliveries).toHaveLength(1));
+  expect(sink.deliveries[0]?.request).toEqual({
+    questions: [
+      {
+        id: "consent",
+        question: "Allow Calculator?",
+        detail: "Calculator: view and control",
+        options: [{ label: "Allow once" }, { label: "Deny" }, { label: "Always allow" }],
+        intent: { kind: "approval", approve: "Allow once", reject: "Deny", always: "Always allow" },
+      },
+    ],
+  });
+  expect(sink.faults).toEqual([]);
+  await detach();
+  await gateway.close();
+});
+
+it("rejects approval intents that DSH itself would refuse", async () => {
+  const feed = new EventFeed();
+  const remote = new FakeRemote(feed);
+  const gateway = await startGateway(remote, feed);
+  const intent = approvalQuestion().intent;
+  const malformedRequests: Readonly<Record<string, unknown>>[] = [
+    { questions: [approvalQuestion({ detail: undefined })] },
+    { questions: [approvalQuestion({ multiSelect: true })] },
+    { questions: [approvalQuestion({ options: [{ label: "Allow once" }, { label: "Deny" }] })] },
+    {
+      questions: [
+        approvalQuestion({
+          options: [
+            { label: "Allow once" },
+            { label: "Deny" },
+            { label: "Always allow" },
+            { label: "Ask" },
+          ],
+        }),
+      ],
+    },
+    { questions: [approvalQuestion({ intent: { ...intent, reject: "Allow once" } })] },
+    { questions: [approvalQuestion({ intent: { ...intent, reject: "" } })] },
+    { questions: [approvalQuestion({ intent: { ...intent, subject: { icon: "x" } } })] },
+    {
+      questions: [approvalQuestion({ intent: { ...intent, display: { question: { zh: "?" } } } })],
+    },
+    { questions: [approvalQuestion({ intent: { ...intent, callId: "call-1" } })] },
+    { questions: [rememberedApprovalQuestion({ approve: "Always allow" })] },
+    { questions: [rememberedApprovalQuestion({ approve: "Always allow", reject: "Ask" })] },
+    { questions: [approvalQuestion(), approvalQuestion({ id: "second" })] },
+    { questions: [approvalQuestion()], wait: { callId: "call-1" } },
+  ];
+  const broken = malformedRequests.map((request, index) => {
+    const sink = sinkProbe();
+    const sessionId = `session-broken-${index}`;
+    gateway.attach(sessionId, sink);
+    feed.push({ ...question(`event-malformed-${index}`, sessionId), request });
+    return sink;
+  });
+
+  await vi.waitFor(() => expect(broken.every(({ faults }) => faults.length === 1)).toBe(true));
+  for (const sink of broken) {
+    expect(sink.deliveries).toEqual([]);
+    expect(sink.faults[0]).toMatchObject({ code: "protocolError" });
+  }
+  await gateway.close();
+});
+
 function captureRejection(promise: Promise<unknown>): Promise<unknown> {
   return promise.then(
     () => {
@@ -480,6 +648,42 @@ describe("DeepSeek Harness Modern event gateway", () => {
     await gateway.close();
   });
 
+  it("delivers sandbox-escalation approvals that include DSH displayReason", async () => {
+    const feed = new EventFeed();
+    const remote = new FakeRemote(feed);
+    const gateway = await startGateway(remote, feed);
+    const sink = sinkProbe();
+    gateway.attach("session-1", sink);
+
+    const displayReason = {
+      en: "Allow this operation with danger-full-access permissions: write /tmp/out",
+      zh: "允许本次操作使用 danger-full-access 权限：write /tmp/out",
+    };
+    feed.push(
+      approval("event-display-reason", "session-1", {
+        toolName: "bash",
+        callId: "call-esc",
+        reason: "escalate sandbox to danger-full-access: write /tmp/out",
+        displayReason,
+      }),
+    );
+    await vi.waitFor(() => expect(sink.deliveries).toHaveLength(1));
+    expect(sink.deliveries[0]).toMatchObject({
+      type: "approval",
+      eventId: "event-display-reason",
+      sessionId: "session-1",
+      request: {
+        toolName: "bash",
+        callId: "call-esc",
+        reason: "escalate sandbox to danger-full-access: write /tmp/out",
+        displayReason,
+      },
+    });
+    expect(sink.faults).toEqual([]);
+    expect(remote.calls).toEqual([]);
+    await gateway.close();
+  });
+
   it("keeps the DSH 0.2.0-rc.2 wait descriptor and reports native release as cancel", async () => {
     const feed = new EventFeed();
     const remote = new FakeRemote(feed);
@@ -586,6 +790,12 @@ describe("DeepSeek Harness Modern event gateway", () => {
       { questions: [validQuestion], wait: null },
       { questions: [validQuestion], wait: "call-1" },
       { questions: [validQuestion], expiresAt: 1 },
+      { questions: [validQuestion], timeout: {} },
+      { questions: [validQuestion], timeout: { id: "" } },
+      { questions: [validQuestion], timeout: { id: "deadline-1", remainingMs: 30_000 } },
+      { questions: [validQuestion], timeout: "deadline-1" },
+      { questions: [validQuestion], timeout: null },
+      { questions: [validQuestion], wait: { callId: "call-1" }, timeout: { id: "deadline-1" } },
     ];
     const broken = malformedRequests.map((request, index) => {
       const sink = sinkProbe();

@@ -59,7 +59,7 @@ pub fn detach_from_terminal() -> Result<(), PlatformError> {
 /// an interactive shell spawned inside it (for example to resolve the login
 /// environment) opens `/dev/tty` and stops its whole group with SIGTTIN or
 /// SIGTTOU. Without a controlling terminal, job control cannot suspend it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 pub(crate) fn start_in_new_session(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
@@ -99,6 +99,110 @@ pub fn detach_from_terminal() -> Result<(), PlatformError> {
         "background detachment currently supports Windows, macOS, and Linux only",
     ))
 }
+
+/// A shared service outlives the calling Desktop/Web process and its native job.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn configure_detached_service_command(
+    command: &mut std::process::Command,
+) -> Result<(), PlatformError> {
+    command
+        .env_remove(super::CODEX_DESKTOP_MANAGED_ENV)
+        .env_remove(super::CODEX_SERVICE_OWNER_ENV);
+    start_in_new_session(command);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn configure_detached_service_command(
+    command: &mut std::process::Command,
+) -> Result<(), PlatformError> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+    use windows::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+    // Null child stdio alone is insufficient: CreateProcess can also inherit the
+    // caller's original stdio handles, keeping Node execFile capture pipes open
+    // for the entire service lifetime. This native launch caller relinquishes
+    // inheritance, not its own ability to read/write those handles. Command
+    // prepares separate inheritable handles for explicitly configured child stdio.
+    for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        if let Ok(handle) = unsafe { GetStdHandle(standard) }
+            && !handle.is_invalid()
+        {
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+                .map_err(|error| PlatformError::Io(io::Error::other(error.to_string())))?;
+        }
+    }
+    command.creation_flags(
+        (process_creation_flags_for_detached_service()
+            | CREATE_NEW_PROCESS_GROUP
+            | DETACHED_PROCESS)
+            .0,
+    );
+    Ok(())
+}
+
+/// Whether the caller may request `CREATE_BREAKAWAY_FROM_JOB`.
+///
+/// `CreateProcess` fails with `ERROR_ACCESS_DENIED` (os error 5) when the
+/// calling process lives in a job that does not set
+/// `JOB_OBJECT_LIMIT_BREAKAWAY_OK`. That is the reported failure mode for
+/// `codexhost launch` started by the Desktop shell under AppX activation and
+/// similar outer jobs, so the breakaway request is conditional: outside a job
+/// it is a no-op, and inside a job it is requested only when that job allows
+/// breakaway. When it cannot be requested, the service is simply left nested
+/// in the caller's job instead of failing to start.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn process_creation_flags_for_detached_service()
+-> windows::Win32::System::Threading::PROCESS_CREATION_FLAGS {
+    use std::mem::size_of;
+
+    use windows::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, GetCurrentProcess, PROCESS_CREATION_FLAGS,
+    };
+
+    unsafe {
+        let mut in_job = windows::core::BOOL::default();
+        if IsProcessInJob(GetCurrentProcess(), None, &mut in_job).is_err() {
+            // Cannot determine job membership: start without the breakaway
+            // request rather than risking ERROR_ACCESS_DENIED.
+            return PROCESS_CREATION_FLAGS(0);
+        }
+        if !in_job.as_bool() {
+            // Not inside any job: the breakaway request has no effect.
+            return CREATE_BREAKAWAY_FROM_JOB;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        let query = QueryInformationJobObject(
+            None,
+            JobObjectExtendedLimitInformation,
+            &mut limits as *mut _ as *mut core::ffi::c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            None,
+        );
+        if query.is_ok()
+            && (limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK).0 != 0
+        {
+            // The job allows breakaway; keep the detached-service guarantee.
+            CREATE_BREAKAWAY_FROM_JOB
+        } else {
+            // Cannot confirm breakaway support: start without it rather than
+            // failing the launch with ERROR_ACCESS_DENIED.
+            PROCESS_CREATION_FLAGS(0)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "background_service_tests.rs"]
+mod service_tests;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {

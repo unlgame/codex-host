@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 
 import { createReleaseNotesElement } from "../../src/settings/release-notes.js";
 
@@ -61,71 +61,6 @@ function render(markdown: string): FakeElement {
 }
 
 describe("Release notes Markdown", () => {
-  it("renders the current GitHub Release subset as structured elements", () => {
-    const root = render(
-      [
-        "codexhost 是一个将 Pi 和 Claude Code 接入 Codex Desktop 的跨平台 Host。",
-        "",
-        "## 本次发布",
-        "",
-        "- 新增 Grok CLI adapter：支持在 Codex Desktop 中通过 Grok 执行任务。",
-        "- 集成 DeepSeek Harness：通过本地 Host 接入 DeepSeek。",
-        "",
-        "## 安装方式",
-        "",
-        "### npm",
-        "",
-        "```bash",
-        "npm install -g @codexhost/cli",
-        "codexhost",
-        "```",
-      ].join("\n"),
-    );
-
-    expect(root.className).toBe("settings-update-notes");
-    expect(root.children.map((child) => (child as FakeElement).tagName)).toEqual([
-      "p",
-      "h2",
-      "ul",
-      "h2",
-      "h3",
-      "pre",
-    ]);
-    expect(visibleText(root)).toContain("本次发布");
-    expect(visibleText(root)).not.toContain("##");
-    expect(visibleText(root)).not.toContain("- 新增");
-    expect(visibleText(root)).toContain("npm install -g @codexhost/cli");
-
-    const list = descendants(root).find((element) => element.tagName === "ul");
-    expect(list?.children).toHaveLength(2);
-    const code = descendants(root).find((element) => element.tagName === "code");
-    expect(code?.className).toBe("language-bash");
-    expect(code?.textContent).toBe("npm install -g @codexhost/cli\ncodexhost");
-  });
-
-  it("sets the translation line of a bilingual paragraph apart", () => {
-    const root = render(
-      [
-        "Download the installer matching your OS and CPU architecture:",
-        "下载与你的操作系统和 CPU 架构对应的安装包：",
-      ].join("\n"),
-    );
-
-    const paragraph = descendants(root).find((element) => element.tagName === "p");
-    expect(paragraph?.children).toHaveLength(2);
-    const translation = paragraph?.children[1] as FakeElement;
-    expect(translation.tagName).toBe("span");
-    expect(translation.className).toBe("release-note-translation");
-  });
-
-  it("preserves authored line breaks within single-language paragraphs", () => {
-    const root = render(["First line", "Second line"].join("\n"));
-
-    const paragraph = descendants(root).find((element) => element.tagName === "p");
-    expect(paragraph?.children).toHaveLength(3);
-    expect((paragraph?.children[1] as FakeElement).tagName).toBe("br");
-  });
-
   it("renders inline code, emphasis, links, and ordered lists", () => {
     const root = render(
       [
@@ -169,5 +104,101 @@ describe("Release notes Markdown", () => {
     expect(descendants(root).some((element) => element.tagName === "a")).toBe(false);
     expect(visibleText(root)).toContain("the release");
     expect(visibleText(root)).not.toContain("> ");
+  });
+
+  it("renders collapsible details blocks with summary and inner Markdown", () => {
+    const root = render(
+      [
+        "## 📋 完整更新清单",
+        "<details>",
+        "<summary>展开查看全部新功能与修复</summary>",
+        "",
+        "### 🚀 新功能",
+        "- Composer：新增 `codexhost` 快捷键",
+        "",
+        "### 🐛 修复",
+        "- Windows：修复重启异常",
+        "</details>",
+      ].join("\n"),
+    );
+
+    expect(root.children.map((child) => (child as FakeElement).tagName)).toEqual(["h2", "details"]);
+    const details = root.children[1] as FakeElement;
+    expect(details.attributes.has("open")).toBe(false);
+    const summary = details.children[0] as FakeElement;
+    expect(summary.tagName).toBe("summary");
+    expect(visibleText(summary)).toBe("展开查看全部新功能与修复");
+    const body = details.children[1] as FakeElement;
+    expect(body.className).toBe("settings-update-notes-details-body");
+    expect(body.children.map((child) => (child as FakeElement).tagName)).toEqual([
+      "h3",
+      "ul",
+      "h3",
+      "ul",
+    ]);
+    expect(visibleText(body)).toContain("codexhost");
+    expect(visibleText(body)).not.toContain("<details>");
+  });
+
+  it("keeps literal details tags inside fenced code", () => {
+    const codeLines = ["</details>", "<details open>", "  <p>Literal HTML</p>"];
+    const root = render(
+      [
+        "<details>",
+        "<summary>HTML example</summary>",
+        "",
+        "```html",
+        ...codeLines,
+        "```",
+        "",
+        "<details open>",
+        "<summary>Nested notes</summary>",
+        "Nested content.",
+        "</details>",
+        "Still inside the outer details.",
+        "</details>",
+        "Outside the details.",
+      ].join("\n"),
+    );
+
+    expect(root.children.map((child) => (child as FakeElement).tagName)).toEqual(["details", "p"]);
+    const [details, outside] = root.children;
+    assert(details instanceof FakeElement && outside instanceof FakeElement);
+    const body = details.children[1] as FakeElement;
+    expect(body.children.map((child) => (child as FakeElement).tagName)).toEqual([
+      "pre",
+      "details",
+      "p",
+    ]);
+    const [pre, nested, inside] = body.children;
+    assert(
+      pre instanceof FakeElement && nested instanceof FakeElement && inside instanceof FakeElement,
+    );
+    const code = pre.children[0] as FakeElement;
+    expect(code.tagName).toBe("code");
+    expect(code.className).toBe("language-html");
+    expect(code.textContent).toBe(codeLines.join("\n"));
+    expect(nested.attributes.has("open")).toBe(true);
+    expect(visibleText(nested)).toBe("Nested notes Nested content.");
+    expect(visibleText(inside)).toBe("Still inside the outer details.");
+    expect(visibleText(outside)).toBe("Outside the details.");
+  });
+
+  it("renders a Lucide chevron SVG inside details summary when createElementNS is available", () => {
+    class SvgCapableDocument extends FakeDocument {
+      createElementNS(_namespace: string, tagName: string): FakeElement {
+        return new FakeElement(tagName, this);
+      }
+    }
+    const root = createReleaseNotesElement(
+      new SvgCapableDocument() as unknown as Document,
+      "<details>\n<summary>Changelog</summary>\n\n- Fix issue\n</details>",
+    ) as unknown as FakeElement;
+    const details = root.children[0] as FakeElement;
+    const summary = details.children[0] as FakeElement;
+    const chevron = descendants(summary).find((el) => el.tagName === "svg");
+    expect(chevron).toBeDefined();
+    expect(chevron?.attributes.get("class")).toBe("settings-update-notes-chevron");
+    expect(visibleText(summary)).toBe("Changelog");
   });
 });

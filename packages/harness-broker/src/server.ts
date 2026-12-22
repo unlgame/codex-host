@@ -13,16 +13,22 @@ import type {
 } from "@codexhost/harness-adapter";
 
 import {
+  HARNESS_AUTH_EXTERNAL_CLIENT_CONFLICT_CODE,
   harnessAccountListParamsSchema,
   harnessAccountSnapshotSchema,
+  harnessAuthStatusSchema,
   harnessSessionImportCandidateSchema,
+  type HarnessId,
   type HarnessSessionImportCandidate,
   harnessPluginIdSchema,
   nativeSessionRefSchema,
 } from "@codexhost/shared-contracts";
 import { consumeBrokerFrames, writeBrokerFrame } from "./framing.js";
 import {
+  HARNESS_BROKER_EXTERNAL_CLIENT_CONFLICT_ERROR_CODE,
+  HARNESS_BROKER_MAX_FRAME_BYTES,
   HARNESS_BROKER_MAX_PENDING_REQUESTS,
+  HARNESS_BROKER_MAX_RESPONSE_BYTES,
   HARNESS_BROKER_PROTOCOL_VERSION,
   HARNESS_BROKER_RETIRING_ERROR_CODE,
   harnessBrokerHelloSchema,
@@ -33,9 +39,12 @@ import {
   type HarnessBrokerRequest,
 } from "./protocol.js";
 import {
+  adapterReadSnapshotSchema,
+  brokerAuthHandleParamsSchema,
   brokerCommandInvocationSchema,
   brokerHostCommandSchema,
   brokerInspectInputSchema,
+  brokerNormalizeStoredModelRefSchema,
   brokerOpenInputSchema,
   brokerSessionImportListParamsSchema,
   brokerSessionImportResolveParamsSchema,
@@ -74,6 +83,7 @@ interface ConnectionState {
   id: string;
   socket: Socket;
   authenticated: boolean;
+  maxResponseBytes: number;
   inputSequence: number;
   outputSequence: number;
   sessions: Set<string>;
@@ -90,6 +100,23 @@ export interface HarnessBrokerServer {
 
 function harnessError(message: string, retryable = true): HarnessError {
   return { code: "unavailable", message, retryable, stage: "harnessBroker" };
+}
+
+function brokerAuthError(error: unknown): { code: string; message: string; retryable: false } {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === HARNESS_AUTH_EXTERNAL_CLIENT_CONFLICT_CODE
+  ) {
+    return {
+      code: HARNESS_BROKER_EXTERNAL_CLIENT_CONFLICT_ERROR_CODE,
+      message,
+      retryable: false,
+    };
+  }
+  return protocolError(message);
 }
 
 function isAuthenticationTerminal(output: HarnessOutput): boolean {
@@ -169,7 +196,7 @@ async function publishDescriptor(
   if (process.platform !== "win32") await chmod(descriptorPath, 0o600);
 }
 
-function sessionMetadata(record: ServerSession): object {
+function sessionMetadata(record: ServerSession, adapter: HarnessAdapter): object {
   const initialState = { ...record.session.initialState };
   if (record.selection.model && initialState.effectiveModel?.id !== record.selection.model.id) {
     delete initialState.resolvedModelLabel;
@@ -185,6 +212,11 @@ function sessionMetadata(record: ServerSession): object {
     sessionGeneration: record.generation,
     capabilities: record.session.capabilities,
     readCapabilities: true,
+    readBackgroundWork: record.session.hasBackgroundWork !== undefined,
+    readAccountCredits: record.session.readAccountCredits !== undefined,
+    supportsIndependentSnapshotRead:
+      typeof adapter.readSnapshot === "function" &&
+      record.session.supportsIndependentSnapshotRead !== false,
     initialState: {
       ...initialState,
       ...(record.nativeRef ? { nativeRef: record.nativeRef } : {}),
@@ -270,6 +302,7 @@ export async function startHarnessBrokerServer(input: {
     token,
   };
   const sessions = new Map<string, ServerSession>();
+  const activeAuthLogins = new Map<string, { connectionId: string; harnessId: HarnessId }>();
   const nativeWriters = new Map<string, string>();
   let provisionalNativeWriter: string | undefined;
   // Wait for an in-flight create to report its write identity rather than returning a
@@ -282,6 +315,7 @@ export async function startHarnessBrokerServer(input: {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const busy = (): boolean =>
     sessions.size > 0 ||
+    activeAuthLogins.size > 0 ||
     openingCreate !== undefined ||
     [...connections].some((connection) => connection.queuedFrames > 0);
   const retire = (): void => {
@@ -311,6 +345,7 @@ export async function startHarnessBrokerServer(input: {
       id: randomUUID(),
       socket,
       authenticated: false,
+      maxResponseBytes: HARNESS_BROKER_MAX_FRAME_BYTES,
       inputSequence: 0,
       outputSequence: 0,
       sessions: new Set(),
@@ -325,13 +360,18 @@ export async function startHarnessBrokerServer(input: {
     });
 
     const send = async (frame: object): Promise<void> => {
+      const writing = writeBrokerFrame(
+        socket,
+        {
+          version: HARNESS_BROKER_PROTOCOL_VERSION,
+          generation,
+          sequence: state.outputSequence + 1,
+          ...frame,
+        },
+        state.maxResponseBytes,
+      );
       state.outputSequence += 1;
-      await writeBrokerFrame(socket, {
-        version: HARNESS_BROKER_PROTOCOL_VERSION,
-        generation,
-        sequence: state.outputSequence,
-        ...frame,
-      });
+      await writing;
     };
     const respond = async (
       request: HarnessBrokerRequest,
@@ -506,17 +546,101 @@ export async function startHarnessBrokerServer(input: {
       if (closed || state.closed) throw new Error("Harness broker connection is closed");
       if (request.method === "adapter.open") retireWhenIdle = false;
       if (request.method === "adapter.credits") {
-        harnessAccountListParamsSchema.parse(request.params);
-        const value = input.adapter.credits?.();
+        const { refresh } = harnessAccountListParamsSchema.parse(request.params);
+        const value =
+          refresh && input.adapter.refreshCredits
+            ? await input.adapter.refreshCredits()
+            : input.adapter.credits?.();
         const credits = parseHarnessAccountCredits(value);
         if (value != null && !credits) throw new Error("Invalid account credits snapshot");
         return credits;
       }
       if (request.method === "adapter.inspectAccount") {
-        harnessAccountListParamsSchema.parse(request.params);
-        return harnessAccountSnapshotSchema
-          .nullable()
-          .parse((await input.adapter.inspectAccount?.()) ?? null);
+        const { refresh } = harnessAccountListParamsSchema.parse(request.params);
+        const account =
+          refresh === undefined
+            ? await input.adapter.inspectAccount?.()
+            : await input.adapter.inspectAccount?.({ refresh });
+        return harnessAccountSnapshotSchema.nullable().parse(account ?? null);
+      }
+      if (request.method === "adapter.inspectAccounts") {
+        const { refresh } = harnessAccountListParamsSchema.parse(request.params);
+        const raw = input.adapter.inspectAccounts
+          ? refresh === undefined
+            ? await input.adapter.inspectAccounts()
+            : await input.adapter.inspectAccounts({ refresh })
+          : input.adapter.inspectAccount
+            ? [
+                refresh === undefined
+                  ? await input.adapter.inspectAccount()
+                  : await input.adapter.inspectAccount({ refresh }),
+              ].filter((entry): entry is NonNullable<typeof entry> => entry != null)
+            : [];
+        return raw
+          .map((entry) => harnessAccountSnapshotSchema.safeParse(entry))
+          .filter((parsed) => parsed.success)
+          .map((parsed) => parsed.data);
+      }
+      if (request.method === "adapter.auth.preflightMutation") {
+        const auth = input.adapter.auth;
+        if (!auth) {
+          throw new Error("Harness authentication is unavailable on this broker");
+        }
+        const params = brokerAuthHandleParamsSchema.parse(request.params);
+        if (params.harnessId !== input.adapter.harnessId) {
+          throw new Error("Harness authentication request belongs to another Harness");
+        }
+        retireWhenIdle = false;
+        const preflight = await auth.preflightMutation?.(params);
+        scheduleIdle();
+        return preflight && typeof preflight.mutatesLiveCredential === "boolean"
+          ? { mutatesLiveCredential: preflight.mutatesLiveCredential }
+          : null;
+      }
+      if (request.method === "adapter.auth.handle") {
+        const auth = input.adapter.auth;
+        if (!auth) {
+          throw new Error("Harness authentication is unavailable on this broker");
+        }
+        const params = brokerAuthHandleParamsSchema.parse(request.params);
+        if (params.harnessId !== input.adapter.harnessId) {
+          throw new Error("Harness authentication request belongs to another Harness");
+        }
+        retireWhenIdle = false;
+        const status = harnessAuthStatusSchema.parse(await auth.handle(params));
+        const activeLogin = status.activeLogin;
+        if (activeLogin && (activeLogin.state === "starting" || activeLogin.state === "waiting")) {
+          const existingOwner = activeAuthLogins.get(activeLogin.loginId);
+          const shouldOwn = params.action === "loginStart" || existingOwner === undefined;
+          if (closed || (state.closed && (shouldOwn || existingOwner?.connectionId === state.id))) {
+            activeAuthLogins.delete(activeLogin.loginId);
+            void auth
+              .handle({
+                harnessId: params.harnessId,
+                action: "loginCancel",
+                loginId: activeLogin.loginId,
+              })
+              .catch(() => undefined);
+          } else if (!state.closed && shouldOwn) {
+            activeAuthLogins.set(activeLogin.loginId, {
+              connectionId: state.id,
+              harnessId: params.harnessId,
+            });
+          }
+        } else {
+          if (activeLogin) {
+            activeAuthLogins.delete(activeLogin.loginId);
+          }
+          if (
+            params.action === "loginCancel" ||
+            params.action === "loginStatus" ||
+            params.action === "loginSubmit"
+          ) {
+            activeAuthLogins.delete(params.loginId);
+          }
+        }
+        scheduleIdle();
+        return status;
       }
       if (request.method === "adapter.inspect") {
         const parsed = brokerInspectInputSchema.parse(request.params);
@@ -524,10 +648,17 @@ export async function startHarnessBrokerServer(input: {
           ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
           ...(parsed.refresh !== undefined ? { refresh: parsed.refresh } : {}),
           ...(parsed.purpose !== undefined ? { purpose: parsed.purpose } : {}),
+          ...(parsed.credentialAccess !== undefined
+            ? { credentialAccess: parsed.credentialAccess }
+            : {}),
         });
         // An unusable Harness gains nothing from a resident broker; exit once idle.
         retireWhenIdle = inspection.status !== "ready";
         return inspection;
+      }
+      if (request.method === "adapter.normalizeStoredModelRef") {
+        const { ref, catalog } = brokerNormalizeStoredModelRefSchema.parse(request.params);
+        return (await input.adapter.normalizeStoredModelRef?.(ref, catalog)) ?? null;
       }
       if (request.method === "adapter.sessionImport.list") {
         const { limit, offset } = brokerSessionImportListParamsSchema.parse(request.params);
@@ -593,6 +724,31 @@ export async function startHarnessBrokerServer(input: {
           };
         }
         return { ok: true, value: source.data };
+      }
+      if (request.method === "adapter.readSnapshot") {
+        const readSnapshot = input.adapter.readSnapshot;
+        if (!readSnapshot) {
+          return {
+            ok: false,
+            error: {
+              code: "unsupported",
+              message: "Harness cold history read is unavailable",
+              retryable: false,
+            },
+          };
+        }
+        const params = adapterReadSnapshotSchema.parse(request.params);
+        if (params.nativeRef.harnessId !== input.adapter.harnessId) {
+          return {
+            ok: false,
+            error: protocolError("Native Session belongs to another Harness"),
+          };
+        }
+        return readSnapshot.call(input.adapter, {
+          nativeRef: params.nativeRef,
+          cwd: params.cwd,
+          ...(params.environment ? { environment: params.environment } : {}),
+        });
       }
       if (request.method === "adapter.subagent.readSnapshot") {
         const subagents = input.adapter.subagents;
@@ -783,7 +939,7 @@ export async function startHarnessBrokerServer(input: {
             record.generation,
             record.forwarderEpoch,
           );
-          return { ok: true, value: sessionMetadata(record) };
+          return { ok: true, value: sessionMetadata(record, input.adapter) };
         } finally {
           if (createSettled) {
             openingCreate = undefined;
@@ -860,6 +1016,14 @@ export async function startHarnessBrokerServer(input: {
         const session = requireSession(request.params).session;
         return session.readCapabilities ? session.readCapabilities() : session.capabilities;
       }
+      if (request.method === "session.readBackgroundWork") {
+        return requireSession(request.params).session.hasBackgroundWork?.() ?? false;
+      }
+      if (request.method === "session.readAccountCredits") {
+        return parseHarnessAccountCredits(
+          await requireSession(request.params).session.readAccountCredits?.(),
+        );
+      }
       if (request.method === "session.readSnapshot") {
         return requireSession(request.params).session.readSnapshot();
       }
@@ -892,7 +1056,7 @@ export async function startHarnessBrokerServer(input: {
       if (request.method === "session.reopen") {
         const record = requireSession(request.params);
         if (!record.faulted) {
-          return { ok: true, value: sessionMetadata(record) };
+          return { ok: true, value: sessionMetadata(record, input.adapter) };
         }
         if (!record.nativeRef) {
           return {
@@ -981,13 +1145,47 @@ export async function startHarnessBrokerServer(input: {
           record.generation,
           record.forwarderEpoch,
         );
-        return { ok: true, value: sessionMetadata(record) };
+        return { ok: true, value: sessionMetadata(record, input.adapter) };
       }
       const record = requireSession(request.params);
       await closeRecord(record);
       return null;
     };
 
+    const dispatch = async (request: HarnessBrokerRequest): Promise<void> => {
+      if (state.closed) return;
+      if (retiring) {
+        await respond(request, {
+          ok: false,
+          error: {
+            code: HARNESS_BROKER_RETIRING_ERROR_CODE,
+            message: "Harness broker is exiting; retry on a new broker",
+            retryable: true,
+          },
+        });
+        return;
+      }
+      try {
+        await respond(request, { ok: true, value: await handleRequest(request) });
+      } catch (error) {
+        await respond(request, {
+          ok: false,
+          error: protocolError(error instanceof Error ? error.message : String(error)),
+        });
+      }
+    };
+    // Stop and interaction answers must reach the adapter while a steer still waits for native
+    // consumption; serializing those behind the steer would stall a user-visible Stop.
+    const isUrgent = (request: HarnessBrokerRequest): boolean => {
+      if (request.method !== "session.execute") return false;
+      const params = sessionExecuteParamsSchema.safeParse(request.params);
+      if (!params.success) return false;
+      const command = brokerHostCommandSchema.safeParse(params.data.command);
+      return (
+        command.success &&
+        (command.data.type === "turn.cancel" || command.data.type === "interaction.respond")
+      );
+    };
     consumeBrokerFrames(
       socket,
       (raw) => {
@@ -998,10 +1196,13 @@ export async function startHarnessBrokerServer(input: {
           socket.destroy();
           return;
         }
-        state.queue = state.queue
-          .then(async () => {
-            if (state.closed) return;
-            if (!state.authenticated) {
+        const release = (): void => {
+          state.queuedFrames -= 1;
+          scheduleIdle();
+        };
+        if (!state.authenticated) {
+          state.queue = state.queue
+            .then(async () => {
               const hello = harnessBrokerHelloSchema.safeParse(raw);
               if (
                 !hello.success ||
@@ -1011,48 +1212,59 @@ export async function startHarnessBrokerServer(input: {
                 socket.destroy();
                 return;
               }
+              state.maxResponseBytes = Math.min(
+                hello.data.maxResponseBytes ?? HARNESS_BROKER_MAX_FRAME_BYTES,
+                HARNESS_BROKER_MAX_RESPONSE_BYTES,
+              );
               state.authenticated = true;
               state.inputSequence = 1;
               await send({ kind: "response", id: randomUUID(), ok: true, value: { ready: true } });
-              return;
-            }
-            const parsed = harnessBrokerRequestSchema.safeParse(raw);
-            if (
-              !parsed.success ||
-              parsed.data.generation !== generation ||
-              parsed.data.sequence !== state.inputSequence + 1
-            ) {
+            })
+            .finally(release)
+            .catch(() => {
               socket.destroy();
-              return;
-            }
-            state.inputSequence = parsed.data.sequence;
-            if (retiring) {
-              await respond(parsed.data, {
-                ok: false,
-                error: {
-                  code: HARNESS_BROKER_RETIRING_ERROR_CODE,
-                  message: "Harness broker is exiting; retry on a new broker",
-                  retryable: true,
-                },
-              });
-              return;
-            }
+            });
+          return;
+        }
+        const parsed = harnessBrokerRequestSchema.safeParse(raw);
+        if (
+          !parsed.success ||
+          parsed.data.generation !== generation ||
+          parsed.data.sequence !== state.inputSequence + 1
+        ) {
+          socket.destroy();
+          return;
+        }
+        state.inputSequence = parsed.data.sequence;
+        if (
+          parsed.data.method === "adapter.auth.handle" ||
+          parsed.data.method === "adapter.auth.preflightMutation"
+        ) {
+          // Run interactive auth RPCs off state.queue so they never block sessions or loginCancel.
+          void (async () => {
             try {
               await respond(parsed.data, { ok: true, value: await handleRequest(parsed.data) });
             } catch (error) {
-              await respond(parsed.data, {
-                ok: false,
-                error: protocolError(error instanceof Error ? error.message : String(error)),
-              });
+              await respond(parsed.data, { ok: false, error: brokerAuthError(error) });
             } finally {
-              // One authenticated connection intentionally serializes requests. This bounds
-              // native Harness concurrency at one while the client bounds queued requests.
+              release();
             }
-          })
-          .finally(() => {
-            state.queuedFrames -= 1;
-            scheduleIdle();
-          })
+          })().catch(() => {
+            socket.destroy();
+          });
+          return;
+        }
+        if (isUrgent(parsed.data)) {
+          void dispatch(parsed.data)
+            .finally(release)
+            .catch(() => {
+              socket.destroy();
+            });
+          return;
+        }
+        state.queue = state.queue
+          .then(() => dispatch(parsed.data))
+          .finally(release)
           .catch(() => {
             socket.destroy();
           });
@@ -1066,6 +1278,15 @@ export async function startHarnessBrokerServer(input: {
       for (const sessionId of [...state.sessions]) {
         const record = sessions.get(sessionId);
         if (record) void closeRecord(record);
+      }
+      for (const [loginId, entry] of [...activeAuthLogins]) {
+        if (entry.connectionId !== state.id) continue;
+        activeAuthLogins.delete(loginId);
+        if (input.adapter.auth) {
+          void input.adapter.auth
+            .handle({ harnessId: entry.harnessId, action: "loginCancel", loginId })
+            .catch(() => undefined);
+        }
       }
       scheduleIdle();
     });
@@ -1102,6 +1323,18 @@ export async function startHarnessBrokerServer(input: {
       await Promise.all(
         [...sessions.values()].map((record) => record.outputTask.catch(() => undefined)),
       );
+      const pendingAuthLogins = [...activeAuthLogins.entries()];
+      activeAuthLogins.clear();
+      if (input.adapter.auth && pendingAuthLogins.length > 0) {
+        await Promise.all(
+          pendingAuthLogins.map(([loginId, entry]) =>
+            input.adapter
+              .auth!.handle({ harnessId: entry.harnessId, action: "loginCancel", loginId })
+              .catch(() => undefined),
+          ),
+        );
+      }
+      await Promise.resolve(input.adapter.auth?.dispose?.()).catch(() => undefined);
       await input.adapter.close().catch(() => undefined);
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (process.platform !== "win32") await rm(input.socketPath, { force: true });

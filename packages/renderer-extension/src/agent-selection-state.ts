@@ -10,6 +10,10 @@ export type ExternalRendererAgent = string;
 export const DEFAULT_RENDERER_AGENTS: readonly RendererAgent[] = ["codex"];
 export type RendererAgentAvailability =
   "checking" | "ready" | "notInstalled" | "unavailable" | "error";
+export type PickerAgentAvailability = RendererAgentAvailability | "credentialAccessRequired";
+export function isPickerAgentSelectable(status?: PickerAgentAvailability): boolean {
+  return status === "ready" || status === "credentialAccessRequired";
+}
 export type ComposerAgentPhase = "draft" | "locked";
 
 interface AgentConfiguration {
@@ -34,6 +38,7 @@ export interface DraftAgentControllerOptions {
   defaultAgent?: RendererAgent;
 }
 export interface DraftAgentSwitchOperations {
+  reconfigure?: boolean;
   applyAgent(agent: RendererAgent): boolean;
   clearPrewarm(): Promise<void>;
 }
@@ -122,8 +127,11 @@ export class DraftAgentController<Composer extends object> {
   invalidateModelRequests(composer: Composer): void {
     this.beginModelRequest(composer);
   }
+  modelRequestGeneration(composer: Composer): number {
+    return this.#modelRequestGenerations.get(this.#state(composer)) ?? 0;
+  }
   isCurrentModelRequest(composer: Composer, generation: number): boolean {
-    return (this.#modelRequestGenerations.get(this.#state(composer)) ?? 0) === generation;
+    return this.modelRequestGeneration(composer) === generation;
   }
   beginOwnershipRequest(composer: Composer): number {
     const generation = ++this.#ownershipRequestSequence;
@@ -285,7 +293,7 @@ export class DraftAgentController<Composer extends object> {
     const state = this.#state(composer);
     if (!this.#enabledAgents.has(nextAgent)) return false;
     if (state.phase !== "draft" || this.#switching.has(state)) return false;
-    if (state.agent === nextAgent) return true;
+    if (state.agent === nextAgent && !operations.reconfigure) return true;
     this.#pendingSubmissions.delete(state);
     this.#switching.add(state);
     try {

@@ -1,7 +1,10 @@
-import type { Stats } from "node:fs";
-import { lstat, opendir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { realpathSync, type Stats } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 import type {
   HarnessUsageEntry,
@@ -15,14 +18,16 @@ import {
   withUsageSession,
 } from "@codexhost/harness-adapter/usage-statistics";
 
-import { nativeBrainRoot } from "./fork.js";
+import { hasImplicitZeroCacheWrite, normalizeAntigravityUsageModel } from "./acp-usage.js";
+import { nativeBrainRoot, nativeConversationSummariesDbPath } from "./fork.js";
+import { readNativeDbFingerprint } from "./native-db-fingerprint.js";
 
 function count(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 /** The home agy resolves `~/.gemini` against: `USERPROFILE` on Windows, `HOME` elsewhere. */
-function antigravityHome(environment: NodeJS.ProcessEnv): string {
+export function antigravityHome(environment: NodeJS.ProcessEnv): string {
   return (
     (process.platform === "win32" ? environment.USERPROFILE : environment.HOME) || os.homedir()
   );
@@ -62,41 +67,222 @@ async function transcriptFingerprint(file: string): Promise<string | null> {
   return info?.isFile() && info.size > 0 ? `${info.ino}:${info.size}:${info.mtimeMs}` : null;
 }
 
+const LIST_CONCURRENCY = 32;
+const WINDOWS_DRIVE_URI_PATH = /^\/[A-Za-z](?::|%3[Aa])(?:\/|$)/u;
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/u;
+const POSIX_TEMP_DIR_PREFIXES = [
+  "/tmp/",
+  "/private/tmp/",
+  "/var/tmp/",
+  "/private/var/tmp/",
+  "/var/folders/",
+  "/private/var/folders/",
+];
+const WINDOWS_TEMP_DIR_PATTERNS = [
+  /^[a-z]:\/users\/[^/]+\/appdata\/local\/temp\//u,
+  /^[a-z]:\/windows\/temp\//u,
+];
+
+function normalizeForFilter(target: string): string {
+  const slashed = target.replaceAll("\\", "/");
+  return slashed.endsWith("/") ? slashed : `${slashed}/`;
+}
+
+function isFilesystemRoot(target: string): boolean {
+  return target === "/" || /^[A-Za-z]:\\$/u.test(target);
+}
+
+function runtimeTempPrefixes(environment: NodeJS.ProcessEnv): string[] {
+  const prefixes = new Set<string>();
+  const add = (directory: string | undefined): void => {
+    if (!directory) return;
+    const trimmed = directory.trim();
+    if (!trimmed) return;
+    const normalized = normalizeForFilter(trimmed).toLowerCase();
+    if (normalized === "/" || /^[a-z]:\/$/u.test(normalized)) return;
+    prefixes.add(normalized);
+  };
+  const candidates = [os.tmpdir(), environment.TMPDIR, environment.TEMP, environment.TMP];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    add(candidate);
+    try {
+      add(realpathSync(candidate));
+    } catch {
+      // Ignore when tmpdir cannot be resolved on disk.
+    }
+  }
+  return [...prefixes];
+}
+
+function decodeWorkspaceUri(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.includes("\0")) return null;
+  let candidate = raw.trim();
+  if (!candidate) return null;
+  if (/^file:/iu.test(candidate)) {
+    let url: URL;
+    try {
+      url = new URL(candidate);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== "file:") return null;
+    if (url.hostname && url.hostname.toLowerCase() !== "localhost") return null;
+    try {
+      const windows = WINDOWS_DRIVE_URI_PATH.test(url.pathname);
+      candidate = fileURLToPath(url, { windows });
+    } catch {
+      return null;
+    }
+  }
+  if (candidate.includes("\0")) return null;
+  if (WINDOWS_DRIVE_PATH.test(candidate)) {
+    return path.win32.resolve(candidate);
+  }
+  if (candidate.startsWith("/")) {
+    return path.posix.resolve(candidate);
+  }
+  return null;
+}
+
+function isIgnoredWorkspacePath(cwd: string, tempPrefixes: readonly string[]): boolean {
+  const lower = normalizeForFilter(cwd).toLowerCase();
+  if (lower.includes("/antigravity-history/hooks/")) return true;
+  if (POSIX_TEMP_DIR_PREFIXES.some((prefix) => lower.startsWith(prefix))) return true;
+  if (WINDOWS_TEMP_DIR_PATTERNS.some((pattern) => pattern.test(lower))) return true;
+  return tempPrefixes.some((prefix) => lower.startsWith(prefix));
+}
+
+function selectWorkspaceCwd(raw: unknown, tempPrefixes: readonly string[]): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
+  let uris: unknown;
+  try {
+    uris = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(uris)) return undefined;
+  let rootFallback: string | undefined;
+  for (const uri of uris) {
+    const cwd = decodeWorkspaceUri(uri);
+    if (!cwd || isIgnoredWorkspacePath(cwd, tempPrefixes)) continue;
+    if (!isFilesystemRoot(cwd)) return cwd;
+    rootFallback ??= cwd;
+  }
+  return rootFallback;
+}
+
+interface SummaryWorkspacesResult {
+  workspaces: Map<string, string>;
+  cacheable: boolean;
+}
+
+/**
+ * Best-effort read-only batch read of persisted conversation workspaces from
+ * `conversation_summaries.db`. Missing, locked, schema-mismatched, or unreadable databases
+ * degrade to an empty map without failing usage statistics.
+ */
+async function readSummaryWorkspaces(
+  dbPath: string,
+  environment: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<SummaryWorkspacesResult> {
+  signal.throwIfAborted();
+  let info: Stats | null;
+  try {
+    info = await lstatIfPresent(dbPath);
+  } catch {
+    return { workspaces: new Map(), cacheable: false };
+  }
+  if (!info?.isFile()) return { workspaces: new Map(), cacheable: true };
+  let db: DatabaseSync | undefined;
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    signal.throwIfAborted();
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const tempPrefixes = runtimeTempPrefixes(environment);
+    const workspaces = new Map<string, string>();
+    for (const row of db
+      .prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries")
+      .iterate()) {
+      if (typeof row.conversation_id !== "string" || row.conversation_id.length === 0) continue;
+      const cwd = selectWorkspaceCwd(row.workspace_uris, tempPrefixes);
+      if (cwd !== undefined) workspaces.set(row.conversation_id, cwd);
+    }
+    return { workspaces, cacheable: true };
+  } catch {
+    signal.throwIfAborted();
+    return { workspaces: new Map(), cacheable: false };
+  } finally {
+    db?.close();
+  }
+}
+
+function combineFingerprint(fileFingerprint: string, cwd: string | undefined): string {
+  if (cwd === undefined) return fileFingerprint;
+  return `${fileFingerprint}:cwd:${createHash("sha256").update(cwd).digest("hex")}`;
+}
+
+function conversationIdFromTranscript(file: string): string {
+  return path.basename(path.resolve(file, "..", "..", ".."));
+}
+
+interface ListedTranscript {
+  id: string;
+  conversationId: string;
+  fileFingerprint: string;
+}
+
 async function listTranscripts(
   brainRoot: string,
   signal: AbortSignal,
-): Promise<HarnessUsageSource[]> {
+): Promise<ListedTranscript[]> {
   signal.throwIfAborted();
-  const conversations = await opendir(brainRoot).catch((error: unknown) => {
+  const entries = await readdir(brainRoot, { withFileTypes: true }).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   });
-  if (!conversations) return [];
-  const sources: HarnessUsageSource[] = [];
-  for await (const entry of conversations) {
+  if (!entries) return [];
+  const directories = entries.filter((entry) => entry.isDirectory());
+  const sources: ListedTranscript[] = [];
+  for (let offset = 0; offset < directories.length; offset += LIST_CONCURRENCY) {
     signal.throwIfAborted();
-    if (!entry.isDirectory()) continue;
-    const file = transcriptPath(brainRoot, entry.name);
-    const fingerprint = await transcriptFingerprint(file);
-    if (fingerprint) sources.push({ id: file, fingerprint });
+    const batch = directories.slice(offset, offset + LIST_CONCURRENCY);
+    const inspected = await Promise.all(
+      batch.map(async (entry) => {
+        const file = transcriptPath(brainRoot, entry.name);
+        const fileFingerprint = await transcriptFingerprint(file);
+        return fileFingerprint ? { id: file, conversationId: entry.name, fileFingerprint } : null;
+      }),
+    );
+    for (const source of inspected) {
+      if (source) sources.push(source);
+    }
   }
+  signal.throwIfAborted();
   return sources;
+}
+
+export interface ReadAntigravityUsageOptions {
+  cwd?: string;
 }
 
 /**
  * Every model request in one Conversation's `transcript.jsonl`: agy writes one `PLANNER_RESPONSE`
  * step per request with its `input_tokens`, `cache_read_tokens`, `output_tokens` and UTC
- * `created_at`. Verified on Antigravity CLI 1.4.6 transcripts: `input_tokens` excludes cache reads
- * (a follow-up request's `cache_read_tokens` is about the previous request's whole prompt), so
- * input is recombined to include them. The transcript records neither the model, cache writes,
- * thinking tokens nor the working directory; they stay unknown. The entry ID leaves out the
- * Conversation, so a copy of a request in a derived Conversation deduplicates with the original.
+ * `created_at`. `input_tokens` excludes cache reads, so input is recombined to include them.
+ * CLI 1.5.9 also records the model; older transcripts leave it unknown. Cache writes and thinking
+ * tokens stay unknown; the working directory comes from `conversation_summaries.db` when
+ * available. The entry ID leaves out the Conversation, so a copy of a request in a derived
+ * Conversation deduplicates with the original.
  */
 export async function readAntigravityUsage(
   file: string,
   signal: AbortSignal,
+  options?: ReadAntigravityUsageOptions,
 ): Promise<HarnessUsageEntry[]> {
-  const sessionId = path.basename(path.resolve(file, "..", "..", ".."));
+  const sessionId = conversationIdFromTranscript(file);
+  const cwd = options?.cwd;
   // A step written again replaces its earlier record rather than counting twice.
   const requests = new Map<number, HarnessUsageEntry>();
   for await (const record of jsonlRecords(file, '"input_tokens"', signal)) {
@@ -107,41 +293,106 @@ export async function readAntigravityUsage(
     const cached = count(record.cache_read_tokens);
     const at = nativeTimeMs(record.created_at);
     if (step === null || input === null || output === null || at === null) continue;
+    const identity = normalizeAntigravityUsageModel(record.model);
     requests.set(
       step,
       withUsageSession(
         {
           id: `${String(record.created_at)}:${step}:${input}:${cached ?? "-"}:${output}`,
           occurredAtMs: at,
+          ...identity,
           inputTokens: input + (cached ?? 0),
-          ...(cached !== null ? { cachedInputTokens: cached } : {}),
+          ...(cached !== null
+            ? {
+                cachedInputTokens: cached,
+                ...(hasImplicitZeroCacheWrite(identity) ? { cacheWriteInputTokens: 0 } : {}),
+              }
+            : {}),
           outputTokens: output,
         },
-        { sessionId },
+        { sessionId, cwd },
       ),
     );
   }
   return [...requests.values()];
 }
 
+interface ListedSourceState {
+  fileFingerprint: string;
+  cwd: string | undefined;
+}
+
 /** Read-only access to agy's own transcripts; never starts agy or calls its Language Server. */
 export function createAntigravityUsageStatistics(
   environment: NodeJS.ProcessEnv,
 ): HarnessUsageStatisticsCapability {
-  const brainRoot = nativeBrainRoot(antigravityHome(environment));
-  /** Fingerprints of the latest listing; a read must still match the one it was listed with. */
-  let listed = new Map<string, string>();
+  const home = antigravityHome(environment);
+  const brainRoot = nativeBrainRoot(home);
+  const summaryDbPath = nativeConversationSummariesDbPath(home);
+  /** Fingerprints and resolved workspaces of the latest listing. */
+  let listed = new Map<string, ListedSourceState>();
+  let summaryCache: { dbFingerprint: string; workspaces: Map<string, string> } | null = null;
+  let summaryLoading: {
+    dbFingerprint: string;
+    signal: AbortSignal;
+    promise: Promise<Map<string, string>>;
+  } | null = null;
+
+  async function loadWorkspaces(signal: AbortSignal): Promise<Map<string, string>> {
+    signal.throwIfAborted();
+    const dbFingerprint = await readNativeDbFingerprint(summaryDbPath);
+    signal.throwIfAborted();
+    if (dbFingerprint !== null && summaryCache?.dbFingerprint === dbFingerprint) {
+      return summaryCache.workspaces;
+    }
+    if (
+      dbFingerprint !== null &&
+      summaryLoading?.dbFingerprint === dbFingerprint &&
+      summaryLoading.signal === signal
+    ) {
+      return summaryLoading.promise;
+    }
+    const promise = readSummaryWorkspaces(summaryDbPath, environment, signal).then((result) => {
+      if (result.cacheable && dbFingerprint !== null) {
+        summaryCache = { dbFingerprint, workspaces: result.workspaces };
+      } else {
+        summaryCache = null;
+      }
+      return result.workspaces;
+    });
+    if (dbFingerprint === null) return promise;
+    const entry = { dbFingerprint, signal, promise };
+    summaryLoading = entry;
+    try {
+      return await promise;
+    } finally {
+      if (summaryLoading === entry) summaryLoading = null;
+    }
+  }
+
   return Object.freeze({
-    async listSources(signal: AbortSignal) {
-      const sources = await listTranscripts(brainRoot, signal);
-      listed = new Map(sources.map(({ id, fingerprint }) => [id, fingerprint]));
+    async listSources(signal: AbortSignal): Promise<HarnessUsageSource[]> {
+      const transcripts = await listTranscripts(brainRoot, signal);
+      const workspaces =
+        transcripts.length > 0 ? await loadWorkspaces(signal) : new Map<string, string>();
+      const nextListed = new Map<string, ListedSourceState>();
+      const sources: HarnessUsageSource[] = [];
+      for (const { id, conversationId, fileFingerprint } of transcripts) {
+        const cwd = workspaces.get(conversationId);
+        nextListed.set(id, { fileFingerprint, cwd });
+        sources.push({ id, fingerprint: combineFingerprint(fileFingerprint, cwd) });
+      }
+      listed = nextListed;
       return sources;
     },
     async readSource(id: string, signal: AbortSignal) {
       const expected = listed.get(id);
+      const sessionId = conversationIdFromTranscript(id);
+      const cwd =
+        expected !== undefined ? expected.cwd : (await loadWorkspaces(signal)).get(sessionId);
       let entries: HarnessUsageEntry[];
       try {
-        entries = await readAntigravityUsage(id, signal);
+        entries = await readAntigravityUsage(id, signal, cwd !== undefined ? { cwd } : undefined);
       } catch (error) {
         // A listed transcript removed before it was opened is a changed source, not a failure.
         if (expected !== undefined && isMissing(error)) {
@@ -153,10 +404,18 @@ export function createAntigravityUsageStatistics(
       }
       // agy appends steps while a Turn runs. A read the listing no longer describes is not
       // returned, so the Host lists again and retries instead of caching it under that listing.
-      if (expected !== undefined && (await transcriptFingerprint(id)) !== expected) {
-        throw new HarnessUsageSourceChangedError(
-          "Antigravity transcript changed while reading; refresh to retry",
-        );
+      if (expected !== undefined) {
+        if ((await transcriptFingerprint(id)) !== expected.fileFingerprint) {
+          throw new HarnessUsageSourceChangedError(
+            "Antigravity transcript changed while reading; refresh to retry",
+          );
+        }
+        const currentCwd = (await loadWorkspaces(signal)).get(sessionId);
+        if (currentCwd !== expected.cwd) {
+          throw new HarnessUsageSourceChangedError(
+            "Antigravity conversation workspace changed while reading; refresh to retry",
+          );
+        }
       }
       return entries;
     },

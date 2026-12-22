@@ -1,7 +1,15 @@
-import { readFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
+import {
+  MACOS_SHELL_APP_RELATIVE,
+  MACOS_SHELL_SIGNATURE_PATH,
+  createMacosShellInfoPlist,
+  stageMacosShellBundle,
+} from "../../scripts/release/macos-shell-bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 
@@ -10,6 +18,7 @@ describe("platform packagers", () => {
     const source = await readFile(path.join(root, "scripts/release/macos/package.sh"), "utf8");
     expect(source).toContain('CONTENTS="$APP_PATH/Contents"');
     expect(source).toContain('RESOURCES="$CONTENTS/Resources"');
+    expect(source).toContain('"$CONTENTS/Helpers/CodexHost.app"');
     expect(source).toContain("codesign --verify --deep --strict");
     expect(source).toContain('runtime/node" -e');
     expect(source).not.toContain("--options runtime");
@@ -18,6 +27,8 @@ describe("platform packagers", () => {
     expect(source).toContain("iconutil -c icns");
     expect(source).toContain("CFBundleIconFile");
     expect(source).toContain("codexhost.icns");
+    expect(source).toContain("NSMicrophoneUsageDescription");
+    expect(createMacosShellInfoPlist("0.26.1")).toContain("NSMicrophoneUsageDescription");
     expect(source).toContain("create-dmg");
     expect(source).toContain("--window-size 800 400");
     expect(source).toContain("--window-pos 200 120");
@@ -32,6 +43,37 @@ describe("platform packagers", () => {
     expect(source).not.toContain("ditto -c -k");
     expect(source).not.toContain("cargo-packager");
   });
+
+  it.runIf(process.platform === "darwin")(
+    "ad-hoc signs staged macOS CodexHost.app with com.codexhost.shell identifier",
+    async () => {
+      const work = await mkdtemp(path.join(os.tmpdir(), "codexhost-shell-bundle-test-"));
+      try {
+        await stageMacosShellBundle({
+          sourceExecutable: "/usr/bin/true",
+          iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
+          destinationRoot: work,
+          version: "0.29.0",
+        });
+        const appPath = path.join(work, MACOS_SHELL_APP_RELATIVE);
+        const signatureStats = await stat(path.join(work, MACOS_SHELL_SIGNATURE_PATH));
+        expect(signatureStats.isFile()).toBe(true);
+        execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath], {
+          stdio: "pipe",
+        });
+        const details = spawnSync("/usr/bin/codesign", ["-dvv", appPath], {
+          encoding: "utf8",
+        });
+        expect(details.status).toBe(0);
+        const signatureOutput = `${details.stdout}${details.stderr}`;
+        expect(signatureOutput).toContain("Identifier=com.codexhost.shell");
+        expect(signatureOutput).toMatch(/Info\.plist entries=\d+/u);
+        expect(signatureOutput).not.toContain("Info.plist=not bound");
+      } finally {
+        await rm(work, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("publishes one tag-bound four-platform installer and npm release", async () => {
     const [workflow, releaseBuilder, releaseClient, releaseValidation] = await Promise.all([
@@ -50,11 +92,16 @@ describe("platform packagers", () => {
     expect(workflow).toContain("npm_tag: result.npmTag");
     expect(workflow).toContain("ref: ${{ needs.prepare.outputs.commit_sha }}");
     expect(workflow).not.toContain("ref: ${{ needs.prepare.outputs.tag }}");
-    expect(workflow).toContain("Revalidate tag and CI immediately before npm publication");
-    expect(workflow).toContain("Revalidate tag and CI immediately before GitHub publication");
+    expect(workflow).toContain(
+      "Revalidate tag and selected CI policy immediately before npm publication",
+    );
+    expect(workflow).toContain(
+      "Revalidate tag and selected CI policy immediately before GitHub publication",
+    );
 
     expect(workflow).toContain("codexhost-*.dmg");
     expect(workflow).toContain("codexhost-*.exe");
+    expect(workflow).toContain("codexhost-*.tar.gz");
     expect(workflow).not.toContain("codexhost-*.msi");
     expect(workflow).toContain("npm run release:npm --");
     expect(workflow).toContain("Build npm package from installer outputs");
@@ -89,6 +136,7 @@ describe("platform packagers", () => {
 
     expect(workflow).not.toContain("smoke-npm:");
     expect(workflow).not.toContain("npm view");
+    expect(workflow).toContain("relay-v2-binaries:");
     expect(workflow).toContain("publish-release:");
     const publishRelease = workflow.slice(workflow.indexOf("  publish-release:"));
     expect(publishRelease).toContain("gh release create");
@@ -96,6 +144,10 @@ describe("platform packagers", () => {
     expect(publishRelease).toContain('"codexhost-${VERSION}-windows-arm64.exe"');
     expect(publishRelease).toContain('"codexhost-${VERSION}-macos-x64.dmg"');
     expect(publishRelease).toContain('"codexhost-${VERSION}-macos-arm64.dmg"');
+    expect(publishRelease).toContain('"codexhost-${VERSION}-linux-x64.tar.gz"');
+    expect(publishRelease).toContain('"codexhost-${VERSION}-linux-arm64.tar.gz"');
+    expect(publishRelease).toContain('"codexhost-relay-v2-linux-amd64"');
+    expect(publishRelease).toContain('"codexhost-relay-v2-linux-arm64"');
     expect(publishRelease).not.toContain('"codexhost-cli-${VERSION}');
     expect(workflow).not.toContain("softprops/action-gh-release");
     expect(workflow).not.toContain("codexhost-*.sha256");
@@ -107,6 +159,60 @@ describe("platform packagers", () => {
     expect(releaseClient).toContain("size");
     expect(releaseClient).toContain("digest");
     expect(releaseClient).toContain("sha256:");
+  });
+
+  it("prepares Windows process shutdown only after Install, using the bundled temporary helper", async () => {
+    const installer = await readFile(
+      path.join(root, "scripts/release/windows/Installer.iss"),
+      "utf8",
+    );
+    const helper =
+      'Source: "{#PayloadRoot}\\libexec\\codexhost-updater.exe"; DestName: "codexhost-install-helper.exe"; Flags: dontcopy';
+    expect(installer).toContain(helper);
+    expect(installer.indexOf(helper)).toBeLessThan(
+      installer.indexOf('Source: "{#PayloadRoot}\\*"'),
+    );
+    const code = installer.split("[Code]")[1];
+    expect(code).toContain("function PrepareToInstall(var NeedsRestart: Boolean): String;");
+    expect(code).not.toMatch(/InitializeSetup|InitializeWizard|MsgBox|WizardForm/);
+    expect(code).toContain("ExtractTemporaryFile('codexhost-install-helper.exe')");
+    expect(code).toContain("ExpandConstant('{tmp}\\codexhost-install-helper.exe')");
+    expect(code).toContain(
+      "'prepare-install --install-root ' + AddQuotes(AddBackslash(ExpandConstant('{app}')) + '.')",
+    );
+    expect(code).toContain("ExecAndLogOutput(");
+    expect(code).toContain("ewWaitUntilTerminated, ResultCode, nil");
+    expect(code).toContain("else if ResultCode <> 0 then begin");
+    expect(code).toContain("Could not close the running codexhost installation");
+    expect(installer).not.toMatch(/CloseApplications\s*=\s*no/i);
+    expect(installer).not.toMatch(/taskkill|powershell|\[Run\]/i);
+  });
+
+  it("stops services and removes autostart and the optional taskbar shortcut only on uninstall", async () => {
+    const installer = await readFile(
+      path.join(root, "scripts/release/windows/Installer.iss"),
+      "utf8",
+    );
+    const uninstall = installer.split(/\[UninstallRun\]\r?\n/u)[1].split(/\r?\n\[/u)[0];
+    expect(uninstall.trim().split(/\r?\n/u)).toEqual([
+      'Filename: "{app}\\bin\\codexhost.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopCodexhostServices"',
+      'Filename: "{app}\\bin\\codexhost.exe"; Parameters: "autostart off"; Flags: runhidden; RunOnceId: "DisableCodexhostAutostart"',
+      'Filename: "{app}\\bin\\codexhost.exe"; Parameters: "shortcut remove --windows-taskbar"; Flags: runhidden; RunOnceId: "RemoveCodexhostTaskbarShortcut"',
+    ]);
+    expect(installer.split("[Code]")[1]).not.toMatch(/autostart|unins|Serve/u);
+    expect(installer).not.toMatch(/\[Registry\]|RegDelete|taskkill|powershell/iu);
+    expect(installer).toContain("UninstalledAll=%1 was successfully removed");
+    expect(installer).toContain("Tailscale Serve configuration is still retained");
+    expect(installer).toContain("tailscale serve --https=443 --set-path=/ off");
+  });
+
+  it("statically links the MSVC runtime so Windows executables need no VC++ Redistributable", async () => {
+    const config = await readFile(path.join(root, ".cargo/config.toml"), "utf8");
+    for (const target of ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]) {
+      expect(config).toContain(
+        `[target.${target}]\nrustflags = ["-C", "target-feature=+crt-static"]`,
+      );
+    }
   });
 
   it("builds a standard Inno Setup installer for both Windows architectures", async () => {

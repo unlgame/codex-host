@@ -1,12 +1,23 @@
 import { spawn } from "node:child_process";
+import type * as ChildProcessModule from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import net, { type AddressInfo } from "node:net";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { runRemoteHostCli } from "../src/remote-host-cli.js";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 
-vi.mock("node:child_process", () => ({
-  spawn: vi.fn(() => ({ unref: vi.fn() })),
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<typeof ChildProcessModule>()),
+  spawn: vi.fn(() => {
+    const child = Object.assign(new EventEmitter(), { stderr: new PassThrough() });
+    queueMicrotask(() => child.emit("close", 0, null));
+    return child;
+  }),
 }));
 
 import type {
@@ -17,6 +28,7 @@ import {
   classifyRemoteHostProbeResponse,
   probeWebSocket,
   inspectRemoteHost,
+  restartRemoteHost,
   setRemoteHostLifecycleDependenciesForTest,
   startRemoteHost,
   stopRemoteHost,
@@ -57,6 +69,105 @@ function runtime(
 }
 
 describe("remote Host lifecycle", () => {
+  it.each(["ssh", "desktop"] as const)(
+    "uses the installed %s execution session instead of an inherited selection",
+    async (executionSession) => {
+      restore = setRemoteHostLifecycleDependenciesForTest({
+        inspectInstallation: vi.fn().mockResolvedValue({ ...readyInstallation, executionSession }),
+        probeProtocol: vi.fn().mockResolvedValue(runtime("stopped")),
+        waitForRuntime: vi.fn().mockResolvedValue(runtime("running", "codexhost")),
+      });
+      await startRemoteHost({
+        platform: "darwin",
+        environment: { HOME: home, CODEXHOST_REMOTE_EXECUTION_SESSION: "stale" },
+      });
+      expect(spawn).toHaveBeenCalledWith(
+        manifest.wrapperPath,
+        expect.any(Array),
+        expect.objectContaining({
+          env: expect.objectContaining({ CODEXHOST_REMOTE_EXECUTION_SESSION: executionSession }),
+        }),
+      );
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    {
+      name: "desktop launch diagnostics",
+      script:
+        'process.stderr.write("x".repeat(4000) + "\\ndesktop launch failed: desktop session unavailable\\n"); process.exitCode = 1;',
+      message: "desktop launch failed: desktop session unavailable",
+    },
+    {
+      name: "exit code without stderr",
+      script: "process.exitCode = 7;",
+      message: "exit code 7",
+    },
+    {
+      name: "signal without stderr",
+      script: 'process.kill(process.pid, "SIGTERM");',
+      message: "SIGTERM",
+    },
+  ])(
+    "returns early startup errors from the real launch path ($name)",
+    async ({ script, message }) => {
+      const directory = await mkdtemp(path.join(tmpdir(), "remote-start-"));
+      const wrapperPath = path.join(directory, "codex");
+      await writeFile(wrapperPath, `#!${process.execPath}\n${script}\n`, { mode: 0o700 });
+      const { spawn: realSpawn } =
+        await vi.importActual<typeof ChildProcessModule>("node:child_process");
+      vi.mocked(spawn).mockImplementationOnce(realSpawn);
+      const probe = vi.fn().mockResolvedValue(runtime("stopped"));
+      restore = setRemoteHostLifecycleDependenciesForTest({
+        inspectInstallation: vi.fn().mockResolvedValue({
+          ...readyInstallation,
+          wrapperPath,
+          executionSession: "desktop",
+        }),
+        probeProtocol: probe,
+      });
+      try {
+        const error = await startRemoteHost({
+          platform: "darwin",
+          environment: { HOME: home },
+        }).catch((error: Error) => error);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain(message);
+        expect((error as Error).message.length).toBeLessThanOrEqual(2_000);
+        expect(probe).toHaveBeenCalledOnce();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+    3_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "returns spawn errors through CLI remote start",
+    async () => {
+      const { spawn: realSpawn } =
+        await vi.importActual<typeof ChildProcessModule>("node:child_process");
+      vi.mocked(spawn).mockImplementationOnce(realSpawn);
+      restore = setRemoteHostLifecycleDependenciesForTest({
+        inspectInstallation: vi.fn().mockResolvedValue({
+          ...readyInstallation,
+          wrapperPath: path.join(tmpdir(), "missing-remote-start", "codex"),
+        }),
+        probeProtocol: vi.fn().mockResolvedValue(runtime("stopped")),
+      });
+      const stderr = new PassThrough();
+      expect(
+        await runRemoteHostCli({
+          arguments: ["start"],
+          environment: { HOME: home },
+          output: new PassThrough(),
+          diagnosticOutput: stderr,
+        }),
+      ).toBe(1);
+      expect(stderr.read().toString()).toContain("ENOENT");
+    },
+  );
+
   it("uses the lightweight update status method to identify the managed Host", () => {
     expect(
       classifyRemoteHostProbeResponse(
@@ -143,6 +254,86 @@ describe("remote Host lifecycle", () => {
     expect(terminate).not.toHaveBeenCalled();
   });
 
+  it.each(["running", "unknown"] as const)(
+    "refreshes the listener and shared owner under the fresh login (%s)",
+    async (state) => {
+      const environment = { HOME: home, HTTP_PROXY: "http://new-proxy.test:8080" };
+      let oldSocket = true;
+      let sharedRefreshed = false;
+      let newSocket = false;
+      restore = setRemoteHostLifecycleDependenciesForTest({
+        inspectInstallation: async () => readyInstallation,
+        probeProtocol: async () => runtime(state),
+        runTerminator: async (_manifest, socket, role) => {
+          expect(socket).toBe(socketPath);
+          expect(role).toBe("managed");
+          oldSocket = false;
+        },
+        socketExists: async () => oldSocket,
+        restartSharedHost: async (_manifest, fresh) => {
+          expect(oldSocket).toBe(false);
+          expect(fresh.HTTP_PROXY).toBe(environment.HTTP_PROXY);
+          sharedRefreshed = true;
+        },
+        launch: (_manifest, fresh) => {
+          expect(sharedRefreshed).toBe(true);
+          expect(fresh.HTTP_PROXY).toBe(environment.HTTP_PROXY);
+          newSocket = true;
+        },
+        waitForRuntime: async () => {
+          expect(newSocket).toBe(true);
+          return runtime("running", "codexhost");
+        },
+      });
+      await expect(restartRemoteHost({ platform: "linux", environment })).resolves.toEqual({
+        state: "running",
+        changed: true,
+        socketPath,
+      });
+    },
+  );
+
+  it.each(["conflict", "unknown"] as const)(
+    "does not restart when the socket has a foreign owner (%s)",
+    async (state) => {
+      restore = setRemoteHostLifecycleDependenciesForTest({
+        inspectInstallation: async () => readyInstallation,
+        probeProtocol: async () => runtime(state),
+        runTerminator: async () => {
+          throw new Error("remote Host socket owner does not match");
+        },
+        restartSharedHost: async () => {
+          throw new Error("Shared Host should be untouched");
+        },
+        launch: () => {
+          throw new Error("Listener should be untouched");
+        },
+      });
+      await expect(
+        restartRemoteHost({ platform: "linux", environment: { HOME: home } }),
+      ).rejects.toThrow(state === "conflict" ? "not owned by codexhost" : "owner does not match");
+    },
+  );
+
+  it("restores the SSH listener and reports the independent owner failure", async () => {
+    let listening = false;
+    restore = setRemoteHostLifecycleDependenciesForTest({
+      inspectInstallation: async () => readyInstallation,
+      probeProtocol: async () => runtime("stopped"),
+      restartSharedHost: async () => {
+        throw new Error("Shared Host belongs to another codexhost installation");
+      },
+      launch: () => {
+        listening = true;
+      },
+      waitForRuntime: async () => runtime("running", "codexhost"),
+    });
+    await expect(
+      restartRemoteHost({ platform: "linux", environment: { HOME: home } }),
+    ).rejects.toThrow("SSH listener started, but the Shared Host could not be restarted");
+    expect(listening).toBe(true);
+  });
+
   it.each([undefined, "/custom/claude"])(
     "leaves Claude discovery to the inherited environment (override: %s)",
     async (command) => {
@@ -188,7 +379,9 @@ describe("remote Host lifecycle", () => {
       runTerminator: vi.fn(async (_manifest, _socket, role) => {
         operations.push(`terminate:${role}`);
       }),
-      launch: vi.fn(() => operations.push("launch")),
+      launch: vi.fn(() => {
+        operations.push("launch");
+      }),
       waitForRuntime: vi.fn(async () => {
         operations.push("ready");
         return runtime("running", "codexhost");
@@ -250,6 +443,38 @@ describe("remote Host lifecycle", () => {
       { HOME: home },
     );
   });
+
+  it.skipIf(process.platform === "win32").each(["running", "stopped"] as const)(
+    "CLI stop uses the installed manifest without --shim (%s)",
+    async (state) => {
+      const terminate = vi.fn();
+      const inspect = vi.fn().mockResolvedValue(readyInstallation);
+      restore = setRemoteHostLifecycleDependenciesForTest({
+        inspectInstallation: inspect,
+        probeProtocol: vi.fn().mockResolvedValue(runtime(state, "codexhost")),
+        runTerminator: terminate,
+        socketExists: vi.fn().mockResolvedValue(false),
+      });
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      expect(
+        await runRemoteHostCli({
+          arguments: ["stop"],
+          environment: { HOME: home },
+          output: stdout,
+          diagnosticOutput: stderr,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(stdout.read().toString())).toEqual({
+        state: "stopped",
+        changed: state === "running",
+        socketPath,
+      });
+      expect(stderr.read()).toBeNull();
+      expect(inspect).toHaveBeenCalledWith({ environment: { HOME: home } });
+      expect(terminate).toHaveBeenCalledTimes(state === "running" ? 1 : 0);
+    },
+  );
 
   it("allows stopping an outdated installation but still refuses to start it", async () => {
     const terminate = vi.fn();
@@ -318,4 +543,22 @@ describe("remote Host lifecycle", () => {
       expect(terminate).not.toHaveBeenCalled();
     },
   );
+});
+
+it("passes the persisted shared directory to a fresh SSH listener without replacing its own store", async () => {
+  restore = setRemoteHostLifecycleDependenciesForTest({
+    inspectInstallation: vi
+      .fn()
+      .mockResolvedValue({ ...readyInstallation, sharedDataDirectory: "/custom/shared-host" }),
+    probeProtocol: vi.fn().mockResolvedValue(runtime("stopped")),
+    waitForRuntime: vi.fn().mockResolvedValue(runtime("running", "codexhost")),
+  });
+  await startRemoteHost({
+    platform: "linux",
+    environment: { HOME: home, CODEXHOST_SHARED_DATA_DIR: "/stale/inherited" },
+  });
+  expect(vi.mocked(spawn).mock.calls[0]?.[2]?.env).toMatchObject({
+    CODEXHOST_SHARED_DATA_DIR: "/custom/shared-host",
+    CODEXHOST_DATA_DIR: manifest.dataDirectory,
+  });
 });

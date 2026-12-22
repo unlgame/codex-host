@@ -1,0 +1,89 @@
+/* Drag events must keep reaching the page so the owner's enter/leave count
+   stays balanced. */
+.mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background-color: var(--dsw-alias-bg-mask-drop);
+  backdrop-filter: blur(10px);
+  animation: fade-in 160ms ease-out;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mask {
+    animation: none;
+  }
+}
+
+.wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: -3%;
+  padding: 0 40px;
+  color: var(--dsw-alias-label-primary);
+  text-align: center;
+}
+
+.illustration {
+  width: 115px;
+  height: 84px;
+}
+
+.title {
+  margin-top: 16px;
+  font: var(--dsw-font-l-20);
+}
+
+.desc {
+  margin-top: 16px;
+  font: var(--dsw-font-s-14);
+  color: var(--dsw-alias-label-tertiary);
+  white-space: pre-wrap;
+}
+
+.local {
+  position: absolute;
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--dsw-alias-state-business-primary) 58%, transparent);
+}
+
+.local .wrap {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 0;
+  padding: 24px;
+  overflow-wrap: anywhere;
+}
+
+.local .illustration {
+  flex: none;
+  width: min(115px, 100%);
+  height: auto;
+  aspect-ratio: 115 / 84;
+}
+
+.local .illustration svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.local .title,
+.local .desc {
+  max-width: 100%;
+}

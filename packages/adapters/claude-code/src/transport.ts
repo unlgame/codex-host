@@ -1,3 +1,6 @@
+import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+
+import type { ClaudePromptCacheTtlSeconds } from "./claude-prompt-cache.js";
 import type { ClaudeUsageRecord } from "./claude-usage.js";
 import type {
   HarnessAccountSnapshot,
@@ -6,17 +9,28 @@ import type {
 } from "@codexhost/shared-contracts";
 
 import type { ClaudeSlashCommandSnapshot } from "./slash-commands.js";
+import type { ClaudeCustomProviderAccountsProbeResult } from "./custom-provider-quota.js";
 import type { ClaudeNativeFileChange } from "./file-change.js";
 import type { ClaudeModelInspectionSnapshot } from "./model-catalog.js";
 import type { ClaudePermissionMode } from "./permission-modes.js";
 
+/** Native user message content: prompt text, or text followed by image blocks. */
+export type ClaudeUserContent = SDKUserMessage["message"]["content"];
+
 export type ClaudeTransportFailureKind =
-  "authentication" | "cancellationUnproven" | "native" | "protocol" | "textConflict";
+  | "authentication"
+  | "billing"
+  | "cancellationUnproven"
+  | "native"
+  | "protocol"
+  | "quotaExhausted"
+  | "rateLimited"
+  | "textConflict";
 
 export type ClaudeTransportTurnResult =
   | { status: "succeeded" }
   | { status: "cancelled"; reason: string }
-  | { status: "failed"; kind: ClaudeTransportFailureKind };
+  | { status: "failed"; kind: ClaudeTransportFailureKind; resetsAtUnix?: number };
 
 export interface ClaudeQuestionOption {
   label: string;
@@ -88,16 +102,20 @@ export interface ClaudeLastRequestUsage {
   outputTokens: number;
   cacheCreationInputTokens: number;
   cacheReadInputTokens: number;
+  promptCacheTtlSeconds?: ClaudePromptCacheTtlSeconds;
 }
 
 export type ClaudeTurnEvent =
-  | { type: "segment.started" }
+  /** `mcpServers` lists the configured MCP server names Claude reported for this Segment. */
+  | { type: "segment.started"; mcpServers?: string[] }
   | { type: "subagents.live"; nativeSubagentIds: string[] }
   | { type: "compaction.started" }
   | { type: "compaction.completed"; outcome: "succeeded" | "failed" }
   | { type: "text.delta"; messageId: string; delta: string }
   | { type: "reasoning.delta"; messageId: string; delta: string }
   | { type: "reasoning.completed"; messageId: string }
+  /** User-facing commentary. Complete-only narration did not open a live Reasoning Item. */
+  | { type: "narration.completed"; messageId: string; text: string; completeOnly?: true }
   | {
       type: "message.completed";
       messageId: string;
@@ -123,6 +141,8 @@ export type ClaudeTurnEvent =
     }
   | {
       type: "subagent.started";
+      model?: string;
+      reasoningEffort?: string;
       callId: string;
       operation: "spawn" | "send";
       description: string;
@@ -133,6 +153,8 @@ export type ClaudeTurnEvent =
     }
   | {
       type: "subagent.updated";
+      model?: string;
+      reasoningEffort?: string;
       callId: string;
       status: "pending" | "running" | "completed" | "failed" | "interrupted";
       description?: string;
@@ -201,7 +223,11 @@ export type ClaudeTurnEvent =
       reason: "responded" | "cancelled" | "superseded";
     }
   /** One finished native model request, for Host usage metering. */
-  | { type: "usage.request"; record: ClaudeUsageRecord }
+  | {
+      type: "usage.request";
+      record: ClaudeUsageRecord;
+      promptCacheTtlSeconds?: ClaudePromptCacheTtlSeconds;
+    }
   | {
       type: "usage.result";
       totalCostUsd?: number;
@@ -281,7 +307,7 @@ export interface ClaudeTurnTransport {
    */
   stopTasks(taskIds: readonly string[]): Promise<void>;
   start(): Promise<void>;
-  getContextUsage(): Promise<ClaudeTransportContextUsage | null>;
+  getContextUsage(detail?: "summary" | "full"): Promise<ClaudeTransportContextUsage | null>;
   /** Live slash commands of the started native Session, when known. */
   slashCommands?(): ClaudeSlashCommandSnapshot | null;
   /**
@@ -297,7 +323,11 @@ export interface ClaudeTurnTransport {
    */
   canSteerActiveTurn?(): boolean;
   getPermissionMode(): ClaudePermissionMode;
-  setModel(model?: string): Promise<void>;
+  /**
+   * Switches the live Model. `thinkingOptionId`, when it differs from the current selection, is
+   * applied with the Model so a choice the new Model does not support is never left running.
+   */
+  setModel(model?: string, thinkingOptionId?: HarnessThinkingOptionId): Promise<void>;
   setThinkingOption(thinkingOptionId: HarnessThinkingOptionId): Promise<void>;
   setPermissionMode(permissionMode: ClaudePermissionMode): Promise<void>;
   compact(
@@ -319,12 +349,12 @@ export interface ClaudeTurnTransport {
    * with the events that Segment still holds.
    */
   runTurn(
-    text: string,
+    content: ClaudeUserContent,
     userMessageId: string,
     onEvent: (event: ClaudeTurnEvent) => void,
   ): Promise<ClaudeTransportTurnResult>;
   /**
-   * Inserts text into the active Turn at Claude's tool boundary (`priority: "next"`).
+   * Inserts input into the active Turn at Claude's tool boundary (`priority: "next"`).
    * Resolves when Claude emits `command_lifecycle` `queued` for that message, or after a bounded
    * wait once it is written: from then on Claude owns its delivery, joining the running Turn after
    * the current tool call, or running it next. The Turn ending first does not reject a written
@@ -335,7 +365,11 @@ export interface ClaudeTurnTransport {
    * (`command_lifecycle` `started`), `false` when it ends without one, the `queued` receipt never
    * arrives, or the transport closes or faults first.
    */
-  steer(text: string, messageId: string, onTakeover?: (started: boolean) => void): Promise<void>;
+  steer(
+    content: ClaudeUserContent,
+    messageId: string,
+    onTakeover?: (started: boolean) => void,
+  ): Promise<void>;
   respondToInteraction(response: ClaudeInteractionResponse): Promise<void>;
   /** Interrupts the running requested or autonomous Turn; its Terminal still follows. */
   abort(): Promise<void>;
@@ -371,6 +405,7 @@ export interface ClaudeModelInspector {
 
 export interface ClaudeModelInspectorFactoryInput {
   cwd: string;
+  environment?: NodeJS.ProcessEnv;
 }
 
 export interface ClaudeAdapterDependencies {
@@ -385,6 +420,15 @@ export interface ClaudeAdapterDependencies {
     sourceSessionId: string;
   }): Promise<{ sessionId: string }>;
   getSessionInfo(input: { sessionId: string }): Promise<{ cwd?: string } | undefined>;
+  /**
+   * Legacy custom-Provider account hook retained for compatibility; when both
+   * hooks are supplied, `inspectCustomProviderAccounts` takes precedence over
+   * `probeCustomProviderAccounts`.
+   */
+  inspectCustomProviderAccounts?(signal?: AbortSignal): Promise<readonly HarnessAccountSnapshot[]>;
+  probeCustomProviderAccounts?(
+    signal?: AbortSignal,
+  ): Promise<ClaudeCustomProviderAccountsProbeResult>;
   inspectInstallation(): void;
   /** Null means the native transcript is absent, not a successfully read empty history. */
   readSessionMessages(input: { cwd: string; sessionId: string }): Promise<unknown[] | null>;

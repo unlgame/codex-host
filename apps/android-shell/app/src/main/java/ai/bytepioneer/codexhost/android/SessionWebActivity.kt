@@ -1,0 +1,1086 @@
+package ai.bytepioneer.codexhost.android
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.http.SslCertificate
+import android.net.http.SslError
+import android.os.Build
+import android.os.Bundle
+import android.os.Message
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.animation.DecelerateInterpolator
+import android.webkit.ClientCertRequest
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
+import androidx.lifecycle.lifecycleScope
+import ai.bytepioneer.codexhost.android.core.AuthResult
+import ai.bytepioneer.codexhost.android.core.AuthSessionClient
+import ai.bytepioneer.codexhost.android.core.HostProfile
+import ai.bytepioneer.codexhost.android.core.NetworkLossAction
+import ai.bytepioneer.codexhost.android.core.Origin
+import ai.bytepioneer.codexhost.android.core.RelayV2Profile
+import ai.bytepioneer.codexhost.android.core.RenderProcessRecovery
+import ai.bytepioneer.codexhost.android.core.SessionAuthRecovery
+import ai.bytepioneer.codexhost.android.core.SessionNetworkRecovery
+import ai.bytepioneer.codexhost.android.core.SpkiPinVerifier
+import ai.bytepioneer.codexhost.android.core.WebChromeTheme
+import ai.bytepioneer.codexhost.android.core.WebChromeThemeParser
+import ai.bytepioneer.codexhost.android.core.WebChromeThemeSessionState
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.progressindicator.CircularProgressIndicator
+import java.io.ByteArrayInputStream
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal class SessionWebActivity : NativeActivity() {
+    private enum class SessionState { CONNECTING, CONNECTED, ERROR }
+
+    private inner class AndroidHostSwitcherBridge(
+        private val ownerWebView: WebView,
+        private val themeGeneration: Long,
+    ) {
+        @JavascriptInterface
+        fun getCurrentHostName(): String = currentHostName
+
+        @JavascriptInterface
+        fun registerMounted() {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && web === ownerWebView) {
+                    bridgeMounted = true
+                    fallbackJob?.cancel()
+                    fallbackPillBar.isVisible = false
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openHostSwitcher() {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && web === ownerWebView) switcherSheet.show()
+            }
+        }
+
+        @JavascriptInterface
+        fun updateSystemBarsTheme(backgroundColor: String?, isDark: Boolean) {
+            val parsed = WebChromeThemeParser.parse(backgroundColor, darkHint = isDark) ?: return
+            runOnUiThread {
+                if (isFinishing || isDestroyed || failed || web !== ownerWebView) return@runOnUiThread
+                chromeThemeState.onThemeReported(
+                    generation = themeGeneration,
+                    theme = parsed,
+                    coverVisible = coverActive,
+                )?.let(::applyWebChromeTheme)
+            }
+        }
+    }
+
+    private val uploads = AttachmentPicker(this) { tell(R.string.picker_error) }
+    private val pendingAudioPermissionRequests = mutableListOf<PermissionRequest>()
+    private var pendingAudioPermissionWebView: WebView? = null
+    private var audioPermissionInFlight = false
+    private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        audioPermissionInFlight = false
+        val requests = pendingAudioPermissionRequests.toList()
+        val owner = pendingAudioPermissionWebView
+        pendingAudioPermissionRequests.clear()
+        pendingAudioPermissionWebView = null
+        if (requests.isEmpty()) return@registerForActivityResult
+        val canGrant =
+            granted &&
+            !isFinishing &&
+            !isDestroyed &&
+            !failed &&
+            !coverActive &&
+            web === owner &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        for (request in requests) {
+            if (canGrant) {
+                runCatching { request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) }
+            } else {
+                runCatching { request.deny() }
+            }
+        }
+    }
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private val networkListener = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (origin?.secure == true && sessionState == SessionState.CONNECTED && !failed && !revoked) {
+                followConnectedHost()
+            }
+            maybeAutoReconnectOnNetwork()
+        }
+
+        override fun onLost(network: Network) = runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            when (
+                SessionNetworkRecovery.onNetworkLost(
+                    opened = opened,
+                    online = isOnline(),
+                    revoked = revoked,
+                )
+            ) {
+                NetworkLossAction.IGNORE,
+                NetworkLossAction.KEEP_LIVE_WEBVIEW -> Unit
+                NetworkLossAction.SHOW_OFFLINE_AND_AWAIT_NETWORK -> {
+                    connection?.cancel()
+                    showError(R.string.offline, retryOnNetwork = true)
+                }
+            }
+        }
+    }
+    private var observingNetwork = false
+    private val proxyOwner = Any()
+    private var networkConfigured = false
+    private var connection: Job? = null
+    private var fallbackJob: Job? = null
+    private var web: WebView? = null
+    private var popup: WebView? = null
+    private var failed = false
+    private var retryWhenOnline = false
+    private var reconnectOnResume = false
+    private var autoRecoveredRendererCrash = false
+    private var pageFinishedAtMillis: Long? = null
+    private var authRecovery: SessionAuthRecovery = SessionAuthRecovery.Ready
+    private var revoked = false
+    private var opened = false
+    private var deleting = false
+    private var deferredClick: Intent? = null
+    private var checkingUpdate = false
+    @Volatile
+    private var bridgeMounted = false
+    @Volatile
+    private var currentHostName = ""
+    private var sessionState = SessionState.CONNECTING
+    private var coverActive = true
+    private val chromeThemeState = WebChromeThemeSessionState()
+    private var themeSyncScriptInstalled = false
+    private lateinit var id: String
+    private lateinit var rootContainer: View
+    private lateinit var fallbackPillBar: View
+    private lateinit var pillStatusDot: View
+    private lateinit var pillHostName: TextView
+    private lateinit var pane: FrameLayout
+    private lateinit var cover: LinearLayout
+    private lateinit var coverIconTile: FrameLayout
+    private lateinit var coverIcon: ImageView
+    private lateinit var coverProgress: CircularProgressIndicator
+    private lateinit var coverTitle: TextView
+    private lateinit var coverMessage: TextView
+    private lateinit var retry: MaterialButton
+    private lateinit var switchCoverButton: MaterialButton
+    private lateinit var switcherSheet: HostSwitcherSheet
+    private var origin: Origin? = null
+    private var activeRelayV2: RelayV2Profile? = null
+    private var activeRelayOrigin: Origin? = null
+    private var clientCertJob: Job? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        id = intent.getStringExtra(EXTRA_ID).orEmpty()
+        if (TaskNotifications.current != null && TaskNotifications.current != id) TaskNotifications.follow(this, null)
+        setContentView(R.layout.activity_session_web)
+
+        rootContainer = findViewById(R.id.rootContainer)
+        installEdgeToEdge(rootContainer, rootContainer, rootContainer, includeIme = true)
+
+        fallbackPillBar = findViewById(R.id.fallbackPillBar)
+        pillStatusDot = findViewById(R.id.pillStatusDot)
+        pillHostName = findViewById(R.id.pillHostName)
+        pane = findViewById(R.id.sessionPane)
+        cover = findViewById(R.id.coverPanel)
+        coverIconTile = findViewById(R.id.coverIconTile)
+        coverIcon = findViewById(R.id.coverIcon)
+        coverProgress = findViewById(R.id.coverProgress)
+        coverTitle = findViewById(R.id.coverTitle)
+        coverMessage = findViewById(R.id.coverMessage)
+        retry = findViewById(R.id.retryButton)
+        switchCoverButton = findViewById(R.id.switchCoverButton)
+
+        switcherSheet = HostSwitcherSheet(
+            activity = this,
+            loadHosts = { store.list() },
+            activeHostId = { id },
+            statusColorRes = ::sessionStatusColorRes,
+            onSelect = { targetId -> if (!deleting) switchToHost(targetId) },
+            onRename = ::renameHost,
+            onDelete = ::deleteHost,
+            onAddHost = { if (!deleting) startActivity(Intent(this, PairHostActivity::class.java)) },
+            onAllHosts = { finish() },
+            onCheckUpdates = {
+                HostActions.checkForUpdates(this, { checkingUpdate }, { checkingUpdate = it }, ::openInBrowser)
+            },
+        )
+
+        findViewById<View>(R.id.hostPill).setOnClickListener { switcherSheet.show() }
+        switchCoverButton.setOnClickListener { switcherSheet.show() }
+        retry.setOnClickListener {
+            if (revoked) {
+                pairAgain()
+            } else {
+                autoRecoveredRendererCrash = false
+                connect()
+            }
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (!coverActive && web?.canGoBack() == true) web?.goBack() else finish()
+            }
+        })
+        connectivity?.let {
+            observingNetwork = runCatching { it.registerDefaultNetworkCallback(networkListener) }.isSuccess
+        }
+        updatePillStatusDot()
+        refreshHostUi()
+        connect()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (deleting) {
+            if (intent.data?.scheme == "codexhost") deferredClick = intent
+            return
+        }
+        handleHostIntent(intent)
+    }
+
+    private fun handleHostIntent(intent: Intent) {
+        val targetId = intent.getStringExtra(EXTRA_ID).orEmpty()
+        if (targetId.isBlank() || runCatching { store.get(targetId) }.getOrNull() == null) return
+        setIntent(intent)
+        switchToHost(targetId)
+    }
+
+    private val notifications = NotificationBridge(this) {
+        !coverActive && !failed && !revoked && web?.isVisible == true
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        notifications.refresh()
+    }
+
+    override fun onPause() {
+        notifications.pause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        notifications.resume(id)
+        if (sessionState == SessionState.CONNECTED && !failed && !revoked) followConnectedHost()
+        refreshHostUi()
+        if (reconnectOnResume && !revoked) {
+            reconnectOnResume = false
+            connect()
+        } else {
+            maybeAutoReconnectOnNetwork()
+        }
+        ApkUpdater.resumePendingInstall(this)
+    }
+
+    private fun maybeAutoReconnectOnNetwork() {
+        if (
+            SessionNetworkRecovery.shouldAutoRetryOnNetworkAvailable(
+                opened = opened,
+                retryWhenOnline = retryWhenOnline,
+                connecting = connection?.isActive == true,
+                revoked = revoked,
+                online = isOnline(),
+            )
+        ) {
+            connect()
+        }
+    }
+
+    private fun isOnline() = connectivity?.activeNetwork != null
+
+    private fun sessionStatusColorRes(): Int = when (sessionState) {
+        SessionState.CONNECTED -> R.color.status_connected
+        SessionState.CONNECTING -> R.color.status_connecting
+        SessionState.ERROR -> R.color.status_error
+    }
+
+    private fun updatePillStatusDot() {
+        pillStatusDot.backgroundTintList = ColorStateList.valueOf(
+            ContextCompat.getColor(this, sessionStatusColorRes()),
+        )
+    }
+
+    private fun updateHostNameCache() {
+        runCatching { store.get(id)?.profile?.name }
+            .getOrNull()
+            ?.let {
+                currentHostName = it
+                pillHostName.text = it
+            }
+    }
+
+    private fun followConnectedHost() {
+        if (!notifications.resumed) return
+        val allowed = origin?.let { it.secure || ai.bytepioneer.codexhost.android.core.NetworkSecurityPolicy.isPrivateOrLoopback(it) } == true
+        TaskNotifications.follow(this, id.takeIf { activeRelayV2 == null && allowed })
+    }
+
+    private fun refreshHostUi() {
+        updateHostNameCache()
+        if (switcherSheet.isShowing) switcherSheet.refresh()
+    }
+
+    private fun clearNotificationTarget() {
+        intent.data = null
+        intent.removeExtra(DirectNotificationService.SESSION)
+        intent.removeExtra(DirectNotificationService.ROOM)
+    }
+
+    private fun switchToHost(targetId: String) {
+        switcherSheet.dismiss()
+        if (targetId == id && !revoked && !failed) {
+            if (intent.data?.scheme != "codexhost") return
+            if (notifications.open(intent)) {
+                if (!notifications.supportsReceipt) clearNotificationTarget()
+                return
+            }
+        }
+        if (targetId != id && intent.getStringExtra(EXTRA_ID) != targetId) clearNotificationTarget()
+        if (notifications.resumed) notifications.resume(targetId)
+        connection?.cancel()
+        connection = null
+        fallbackJob?.cancel()
+        fallbackJob = null
+        bridgeMounted = false
+        fallbackPillBar.isVisible = false
+        closeWebView()
+        if (networkConfigured) {
+            runCatching { BrowserBoundary.block(proxyOwner, uiExecutor) }
+            networkConfigured = false
+        }
+        if (targetId != id) TaskNotifications.follow(this, null)
+        id = targetId
+        intent.putExtra(EXTRA_ID, targetId)
+        origin = null
+        activeRelayV2 = null
+        activeRelayOrigin = null
+        revoked = false
+        opened = false
+        failed = false
+        retryWhenOnline = false
+        reconnectOnResume = false
+        autoRecoveredRendererCrash = false
+        authRecovery = SessionAuthRecovery.Ready
+        retry.setText(R.string.retry)
+        updateHostNameCache()
+        connect()
+        refreshHostUi()
+    }
+
+    private fun connect(forceRefresh: Boolean = false) {
+        if (connection?.isActive == true || revoked || isFinishing) return
+        authRecovery = SessionAuthRecovery.Ready
+        failed = false
+        retryWhenOnline = false
+        reconnectOnResume = false
+        bridgeMounted = false
+        fallbackJob?.cancel()
+        fallbackJob = null
+        fallbackPillBar.isVisible = false
+        closeWebView() // Discard callbacks and script activity from the previous connection attempt.
+        showConnectingCover()
+        connection = lifecycleScope.launch {
+            try {
+                if (!BrowserBoundary.supported()) return@launch showError(R.string.webview_unsupported, false)
+                val stored = withContext(Dispatchers.IO) { store.get(id) }
+                    ?: return@launch showError(R.string.storage_error, false)
+                currentHostName = stored.profile.name
+                pillHostName.text = stored.profile.name
+                val selected = Origin.parse(stored.profile.origin)
+                    ?: return@launch showError(R.string.storage_error, false)
+                val relayV2 = stored.profile.relayV2
+                val relayOrigin = relayV2?.let { Origin.parse(it.relayUrl) }
+                if (relayV2 != null && relayOrigin == null) {
+                    return@launch showError(R.string.storage_error, false)
+                }
+                if (!selected.secure && relayV2 == null) {
+                    TaskNotifications.httpNetworks.remember(id, connectivity?.activeNetwork)
+                }
+                origin = selected
+                activeRelayV2 = relayV2
+                activeRelayOrigin = relayOrigin
+                val token = stored.token
+                if (token == null) return@launch showRevoked()
+                if (!isOnline()) return@launch showError(R.string.offline, retryOnNetwork = true)
+                BrowserBoundary.initialize(uiExecutor)
+                BrowserBoundary.prepareHost(applicationContext, id)
+                if (relayV2 == null) {
+                    val cookies = BrowserBoundary.cookiesFor(id)
+                    val hasCookie = cookies.getCookie(selected.address).orEmpty().split(';').any { part ->
+                        selected.matchesCookieName(part.substringBefore('=').trim()) && part.substringAfter('=', "").isNotEmpty()
+                    }
+                    if (!hasCookie || forceRefresh) {
+                        when (val auth = withContext(Dispatchers.IO) { AuthSessionClient().login(selected, token) }) {
+                            is AuthResult.Authenticated -> {
+                                if (!BrowserBoundary.setCookie(id, selected, auth.setCookie)) {
+                                    return@launch showError(R.string.cookie_error)
+                                }
+                                authRecovery = SessionAuthRecovery.LoadingWithFreshCookie
+                            }
+                            AuthResult.TokenExpiredOrInvalid -> {
+                                closeWebView()
+                                runCatching { BrowserBoundary.block(proxyOwner, uiExecutor) }
+                                // Persist the revocation independently of WebView's cookie operations.
+                                val persisted = runCatching { store.clearToken(id) }.isSuccess
+                                showRevoked()
+                                try {
+                                    BrowserBoundary.clearCookies(applicationContext, id)
+                                } finally {
+                                    if (!persisted) tell(R.string.storage_error)
+                                }
+                                return@launch
+                            }
+                            AuthResult.RateLimited -> return@launch showError(R.string.rate_limited)
+                            AuthResult.Unavailable -> return@launch showError(
+                                if (isOnline()) R.string.host_unreachable else R.string.offline,
+                                retryOnNetwork = true,
+                            )
+                            AuthResult.Rejected -> return@launch showError(R.string.host_rejected)
+                        }
+                    }
+                }
+                val allowedOrigins = listOfNotNull(selected, relayOrigin).distinct()
+                if (!networkConfigured) {
+                    BrowserBoundary.allow(proxyOwner, allowedOrigins, uiExecutor)
+                    networkConfigured = true
+                }
+                if (!isOnline()) return@launch showError(R.string.offline, retryOnNetwork = true)
+                val browser = web ?: createWebView(selected, relayV2, relayOrigin)
+                val targetUrl = relayV2?.buildUrl(selected, key = token, name = stored.profile.name)
+                    ?: ai.bytepioneer.codexhost.android.core.DirectEvents.destination(
+                        selected,
+                        intent.getStringExtra(DirectNotificationService.SESSION),
+                        intent.getStringExtra(DirectNotificationService.ROOM),
+                        notifications.beginDelivery(intent),
+                    ).toString()
+                browser.loadUrl(targetUrl)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!revoked) showError(R.string.web_session_error) else tell(R.string.storage_error)
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled") // Only the paired codexhost origin can run inside this WebView.
+    private fun createWebView(
+        selected: Origin,
+        relayV2: RelayV2Profile?,
+        relayOrigin: Origin?,
+    ): WebView = WebView(this).also { view ->
+        web = view
+        val themeGeneration = chromeThemeState.beginSession()
+        view.setBackgroundColor(ContextCompat.getColor(this, R.color.canvas_bg))
+        view.overScrollMode = View.OVER_SCROLL_NEVER
+        view.isVerticalScrollBarEnabled = false
+        view.isHorizontalScrollBarEnabled = false
+        view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+        BrowserBoundary.attachProfile(view, id)
+        BrowserBoundary.installCompatPolyfills(view, selected)
+        themeSyncScriptInstalled = BrowserBoundary.installThemeSync(view, selected)
+        BrowserBoundary.cookiesFor(id).setAcceptThirdPartyCookies(view, false)
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(true)
+        }
+        notifications.install(view, selected, { web === view }, ::clearNotificationTarget)
+        view.addJavascriptInterface(AndroidHostSwitcherBridge(view, themeGeneration), BRIDGE_NAME)
+        view.webViewClient = SessionClient(selected, relayV2, relayOrigin, themeGeneration)
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<android.net.Uri>>, params: FileChooserParams): Boolean {
+                if (failed || coverActive || web !== view) callback.onReceiveValue(null) else uploads.choose(callback, params)
+                return true
+            }
+
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean =
+                isUserGesture && !failed && openPopup(selected, relayOrigin, resultMsg)
+
+            override fun onPermissionRequest(request: PermissionRequest) {
+                runOnUiThread {
+                    val resources = request.resources.orEmpty()
+                    val onlyAudio = resources.isNotEmpty() && resources.all { it == PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    val requestOrigin = request.origin?.toString()?.let(Origin::parse)
+                    if (
+                        !onlyAudio ||
+                        requestOrigin != selected ||
+                        web !== view ||
+                        failed ||
+                        coverActive ||
+                        isFinishing ||
+                        isDestroyed
+                    ) {
+                        runCatching { request.deny() }
+                        return@runOnUiThread
+                    }
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        runCatching { request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) }
+                        return@runOnUiThread
+                    }
+                    if (pendingAudioPermissionWebView != null && pendingAudioPermissionWebView !== view) {
+                        clearPendingAudioPermissionRequests()
+                    }
+                    if (pendingAudioPermissionRequests.none { it === request }) {
+                        pendingAudioPermissionRequests.add(request)
+                    }
+                    pendingAudioPermissionWebView = view
+                    if (!audioPermissionInFlight) {
+                        audioPermissionInFlight = true
+                        if (runCatching { audioPermission.launch(Manifest.permission.RECORD_AUDIO) }.isFailure) {
+                            audioPermissionInFlight = false
+                            clearPendingAudioPermissionRequests()
+                        }
+                    }
+                }
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                runOnUiThread {
+                    pendingAudioPermissionRequests.removeAll { it === request }
+                    if (pendingAudioPermissionRequests.isEmpty()) {
+                        pendingAudioPermissionWebView = null
+                    }
+                }
+            }
+        }
+        pane.addView(view, 0, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        view.isVisible = false
+    }
+
+    private fun scheduleFallbackPillIfUnmounted() {
+        fallbackJob?.cancel()
+        if (bridgeMounted) return
+        fallbackJob = lifecycleScope.launch {
+            delay(FALLBACK_WAIT_MS)
+            if (!bridgeMounted && !coverActive && !isFinishing && !isDestroyed) {
+                fallbackPillBar.isVisible = true
+            }
+        }
+    }
+
+    private inner class SessionClient(
+        private val selected: Origin,
+        private val relayV2: RelayV2Profile?,
+        private val relayOrigin: Origin?,
+        private val themeGeneration: Long,
+    ) : WebViewClient() {
+        private val extraSubresourceOrigins: Set<Origin> =
+            if (relayOrigin != null && relayOrigin != selected) setOf(relayOrigin) else emptySet()
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            if (failed || web !== view) return true
+            val target = request.url.toString()
+            if (selected.allowsWebNavigation(target, request.isForMainFrame)) return false
+            if (request.isForMainFrame && Origin.parse(target) != null) {
+                if (coverActive) showError(R.string.web_session_error)
+                openInBrowser(target)
+            }
+            return true
+        }
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            blockForeignRequest(request, selected, extraSubresourceOrigins)
+
+        override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+            if (view === web) {
+                notifications.reset()
+            }
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String) {
+            if (web !== view || failed || Origin.parse(url) != selected) return
+            authRecovery = authRecovery.onPageVisible(SystemClock.elapsedRealtime())
+            retryWhenOnline = false
+            reconnectOnResume = false
+            sessionState = SessionState.CONNECTED
+            followConnectedHost()
+            updatePillStatusDot()
+            coverActive = false
+            view.isVisible = true
+            if (!opened && !switcherSheet.isShowing) view.requestFocus()
+            notifications.refresh()
+            revealWebViewOverCover()
+            chromeThemeState.onPageCommitVisible(themeGeneration)?.let(::applyWebChromeTheme)
+            if (!themeSyncScriptInstalled || !chromeThemeState.hasAppliedTheme) {
+                BrowserBoundary.injectThemeSyncFallback(view)
+            }
+            refreshHostUi()
+            scheduleFallbackPillIfUnmounted()
+            if (!opened) {
+                opened = true
+                val hostId = id
+                lifecycleScope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { store.markOpened(hostId) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        if (!isFinishing && !isDestroyed) tell(R.string.storage_error)
+                    }
+                }
+            }
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            if (web !== view || failed || !opened || Origin.parse(url) != selected) return
+            // Legacy pages only acknowledge delivery by finishing the target URL.
+            if (!notifications.supportsReceipt && intent.data?.scheme == "codexhost") clearNotificationTarget()
+            if (pageFinishedAtMillis == null) {
+                pageFinishedAtMillis = SystemClock.elapsedRealtime()
+            }
+            if (!chromeThemeState.hasAppliedTheme) {
+                BrowserBoundary.injectThemeSyncFallback(view)
+            }
+        }
+
+        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, error: WebResourceResponse) {
+            if (failed || web !== view || Origin.parse(request.url.toString()) != selected) return
+            if (relayV2 != null) {
+                if (!request.isForMainFrame) return
+                when (error.statusCode) {
+                    429 -> showError(R.string.rate_limited)
+                    else -> showError(R.string.web_session_error)
+                }
+                return
+            }
+            if (!request.isForMainFrame && request.url.path != "/api/auth/status") return
+            when (error.statusCode) {
+                401 -> if (authRecovery.canRefreshAfterUnauthorized(SystemClock.elapsedRealtime())) {
+                    connect(forceRefresh = true)
+                } else {
+                    showError(R.string.host_rejected)
+                }
+                429 -> showError(R.string.rate_limited)
+                else -> if (request.isForMainFrame) showError(R.string.web_session_error)
+            }
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            if (
+                web === view &&
+                !failed &&
+                !opened &&
+                request.isForMainFrame &&
+                Origin.parse(request.url.toString()) == selected
+            ) {
+                showError(
+                    if (isOnline()) R.string.host_unreachable else R.string.offline,
+                    retryOnNetwork = true,
+                )
+            }
+        }
+
+        override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) {
+            if (web !== view || failed || isFinishing || isDestroyed ||
+                relayOrigin?.matchesClientCertRequest(request.host, request.port) != true ||
+                clientCertJob?.isActive == true
+            ) {
+                request.ignore()
+                return
+            }
+            clientCertJob = lifecycleScope.launch {
+                val identity = try {
+                    chooseRelayClientCertificate(this@SessionWebActivity, request)
+                } catch (cancelled: CancellationException) {
+                    request.ignore()
+                    throw cancelled
+                }
+                if (identity == null || web !== view || failed || isFinishing || isDestroyed) {
+                    // Unlike cancel(), ignore() lets the user retry without restarting the app.
+                    request.ignore()
+                } else {
+                    request.proceed(identity.privateKey, identity.chain)
+                }
+            }
+        }
+
+        override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+            val errorOrigin = SpkiPinVerifier.parseTlsOrigin(error.url)
+            if (
+                web === view &&
+                !failed &&
+                SpkiPinVerifier.shouldProceedPinnedSslError(
+                    errorUrl = error.url,
+                    certificate = extractX509Certificate(error.certificate),
+                    relayOrigin = relayOrigin,
+                    expectedPin = relayV2?.pin,
+                )
+            ) {
+                handler.proceed()
+                return
+            }
+            handler.cancel()
+            if (web === view && !failed && (errorOrigin == selected || errorOrigin == relayOrigin)) {
+                showError(R.string.untrusted_tls)
+            }
+        }
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+            if (web === view) {
+                val stableSession = SessionNetworkRecovery.isRendererSessionStable(
+                    pageFinishedAtMillis = pageFinishedAtMillis,
+                    nowMillis = SystemClock.elapsedRealtime(),
+                )
+                closeWebView()
+                if (stableSession) autoRecoveredRendererCrash = false
+                val activityStarted = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                when (
+                    SessionNetworkRecovery.onRenderProcessGone(
+                        didCrash = detail.didCrash(),
+                        activityStarted = activityStarted,
+                        autoRecoveredCrash = autoRecoveredRendererCrash,
+                        stableSession = stableSession,
+                    )
+                ) {
+                    RenderProcessRecovery.RECONNECT_ON_RESUME -> {
+                        reconnectOnResume = true
+                        showConnectingCover()
+                    }
+                    RenderProcessRecovery.RECONNECT_NOW -> {
+                        if (detail.didCrash()) autoRecoveredRendererCrash = true
+                        connect()
+                    }
+                    RenderProcessRecovery.SHOW_ERROR -> showError(R.string.web_session_error)
+                }
+            }
+            return true
+        }
+    }
+
+    private fun extractX509Certificate(certificate: SslCertificate?): X509Certificate? {
+        if (certificate == null) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            certificate.x509Certificate?.let { return it }
+        }
+        val state = SslCertificate.saveState(certificate) ?: return null
+        val derBytes = state.getByteArray("x509-certificate") ?: return null
+        return runCatching {
+            CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(derBytes)) as? X509Certificate
+        }.getOrNull()
+    }
+
+    private fun blockForeignRequest(
+        request: WebResourceRequest,
+        selected: Origin,
+        extraSubresourceOrigins: Set<Origin> = emptySet(),
+    ): WebResourceResponse? =
+        if (selected.allowsWebRequest(request.url.toString(), request.isForMainFrame, extraSubresourceOrigins)) null else
+            WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), null)
+
+    private fun openPopup(selected: Origin, relayOrigin: Origin?, resultMsg: Message): Boolean {
+        val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+        closePopup()
+        val extraSubresourceOrigins =
+            if (relayOrigin != null && relayOrigin != selected) setOf(relayOrigin) else emptySet()
+        val child = WebView(this)
+        popup = child
+        BrowserBoundary.attachProfile(child, id)
+        child.settings.allowFileAccess = false
+        child.settings.allowContentAccess = false
+        child.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val url = request.url.toString()
+                if (url == "about:blank") return false // Some pages open a blank window before setting its URL.
+                if (request.isForMainFrame && !failed) {
+                    val target = Origin.parse(url)
+                    if (target == selected) web?.loadUrl(url) else if (target != null) openInBrowser(url)
+                    pane.post { if (popup === view) closePopup() }
+                }
+                return true
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                blockForeignRequest(request, selected, extraSubresourceOrigins)
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (popup === view) closePopup()
+                return true
+            }
+        }
+        transport.webView = child
+        resultMsg.sendToTarget()
+        return true
+    }
+
+    private fun applyWebChromeTheme(theme: WebChromeTheme) {
+        rootContainer.setBackgroundColor(theme.backgroundColor)
+        window.decorView.setBackgroundColor(theme.backgroundColor)
+        web?.setBackgroundColor(theme.backgroundColor)
+        applySystemBarAppearance(
+            lightSystemBars = theme.lightSystemBars,
+            backgroundColor = theme.backgroundColor,
+        )
+    }
+
+    private fun resetChromeThemeToNative() {
+        if (!chromeThemeState.resetToNative()) return
+        val nativeBackground = ContextCompat.getColor(this, R.color.canvas_bg)
+        rootContainer.setBackgroundColor(nativeBackground)
+        window.decorView.setBackgroundColor(nativeBackground)
+        applySystemBarAppearance(
+            lightSystemBars = !isSystemNightMode(),
+            backgroundColor = nativeBackground,
+        )
+    }
+
+    private fun revealWebViewOverCover() {
+        cover.animate().cancel()
+        retry.isEnabled = false
+        retry.isClickable = false
+        switchCoverButton.isEnabled = false
+        switchCoverButton.isClickable = false
+        if (!cover.isVisible) {
+            cover.alpha = 1f
+            return
+        }
+        cover.animate()
+            .alpha(0f)
+            .setDuration(COVER_FADE_DURATION_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withLayer()
+            .withEndAction {
+                if (!coverActive && !isDestroyed) {
+                    cover.isVisible = false
+                    cover.alpha = 1f
+                }
+            }
+            .start()
+    }
+
+    private fun showCoverImmediately() {
+        coverActive = true
+        notifications.refresh()
+        cover.animate().cancel()
+        cover.alpha = 1f
+        cover.isVisible = true
+        retry.isEnabled = true
+        retry.isClickable = true
+        switchCoverButton.isEnabled = true
+        switchCoverButton.isClickable = true
+    }
+
+    private fun showConnectingCover() {
+        resetChromeThemeToNative()
+        sessionState = SessionState.CONNECTING
+        updatePillStatusDot()
+        web?.isVisible = false
+        showCoverImmediately()
+        coverIconTile.setBackgroundResource(R.drawable.bg_emblem_tile)
+        coverIcon.clearColorFilter()
+        coverIcon.setImageResource(R.drawable.ic_codexhost_mark)
+        coverProgress.isVisible = true
+        coverTitle.setText(R.string.session_connecting)
+        coverMessage.setText(R.string.connecting_subtitle)
+        retry.isVisible = false
+        refreshHostUi()
+    }
+
+    private fun showError(text: Int, canRetry: Boolean = true, retryOnNetwork: Boolean = false) {
+        resetChromeThemeToNative()
+        opened = false
+        pageFinishedAtMillis = null
+        failed = true
+        retryWhenOnline = retryOnNetwork && canRetry && !revoked
+        sessionState = SessionState.ERROR
+        updatePillStatusDot()
+        fallbackJob?.cancel()
+        fallbackJob = null
+        fallbackPillBar.isVisible = false
+        clearPendingAudioPermissionRequests()
+        closePopup()
+        web?.stopLoading()
+        web?.isVisible = false
+        showCoverImmediately()
+        coverIconTile.setBackgroundResource(R.drawable.bg_error_tile)
+        coverIcon.setImageResource(R.drawable.ic_alert)
+        coverIcon.setColorFilter(ContextCompat.getColor(this, R.color.error_red))
+        coverProgress.isVisible = false
+        coverTitle.setText(if (revoked) R.string.token_revoked_title else R.string.connection_failed_title)
+        coverMessage.setText(text)
+        retry.isVisible = canRetry
+        refreshHostUi()
+    }
+
+    private fun showRevoked() {
+        DirectNotificationService.stop(this, id)
+        revoked = true
+        retry.setText(R.string.scan_again)
+        showError(R.string.token_invalid)
+        if (!isFinishing && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.token_revoked_title)
+                .setMessage(R.string.token_invalid)
+                .setPositiveButton(R.string.scan_again) { _, _ -> pairAgain() }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun pairAgain() {
+        val prefill = origin?.let { activeRelayV2?.buildUrl(it, key = null) ?: it.address }
+        startActivity(Intent(this, PairHostActivity::class.java).putExtra(PairHostActivity.EXTRA_ORIGIN, prefill))
+        finish()
+    }
+
+    private fun renameHost(profile: HostProfile) {
+        if (deleting) return
+        HostActions.showRenameDialog(this, profile) { name ->
+            if (runCatching { store.rename(profile.id, name) }.isFailure) tell(R.string.storage_error)
+            refreshHostUi()
+        }
+    }
+
+    private fun deleteHost(profile: HostProfile) {
+        if (deleting) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.delete)
+            .setMessage(getString(R.string.delete_host_message, profile.name))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.delete) { _, _ ->
+                deleting = true
+                lifecycleScope.launch {
+                    try {
+                        if (!BrowserBoundary.supported()) {
+                            tell(R.string.webview_unsupported)
+                            return@launch
+                        }
+                        val deletingCurrent = profile.id == id
+                        if (deletingCurrent) {
+                            connection?.cancel()
+                            connection = null
+                            closeWebView()
+                            if (networkConfigured) {
+                                runCatching { BrowserBoundary.block(proxyOwner, uiExecutor) }
+                                networkConfigured = false
+                            }
+                        }
+                        BrowserBoundary.initialize(uiExecutor)
+                        BrowserBoundary.deleteProfileData(applicationContext, profile.id)
+                        store.delete(profile.id)
+                        val remaining = store.list()
+                        if (deletingCurrent) {
+                            if (remaining.isEmpty()) {
+                                switcherSheet.dismiss()
+                                finish()
+                            } else {
+                                switchToHost(remaining.first().id)
+                            }
+                        } else {
+                            refreshHostUi()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        tell(R.string.storage_error)
+                    } finally {
+                        deleting = false
+                        val pending = deferredClick
+                        deferredClick = null
+                        if (pending != null && !isFinishing && !isDestroyed) handleHostIntent(pending)
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun closePopup() {
+        val child = popup ?: return
+        popup = null
+        child.destroy()
+    }
+
+    private fun clearPendingAudioPermissionRequests() {
+        if (pendingAudioPermissionRequests.isEmpty()) {
+            pendingAudioPermissionWebView = null
+            return
+        }
+        val requests = pendingAudioPermissionRequests.toList()
+        pendingAudioPermissionRequests.clear()
+        pendingAudioPermissionWebView = null
+        for (request in requests) {
+            runCatching { request.deny() }
+        }
+    }
+
+    private fun closeWebView() {
+        clientCertJob?.cancel()
+        clientCertJob = null
+        notifications.reset()
+        opened = false
+        pageFinishedAtMillis = null
+        chromeThemeState.invalidateSession()
+        themeSyncScriptInstalled = false
+        clearPendingAudioPermissionRequests()
+        closePopup()
+        uploads.close()
+        val browser = web ?: return
+        web = null
+        pane.removeView(browser)
+        browser.destroy()
+    }
+
+    override fun onDestroy() {
+        cover.animate().cancel()
+        switcherSheet.dismiss()
+        fallbackJob?.cancel()
+        connection?.cancel()
+        if (observingNetwork) connectivity?.unregisterNetworkCallback(networkListener)
+        closeWebView()
+        runCatching { BrowserBoundary.block(proxyOwner, uiExecutor) }
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val EXTRA_ID = "hostId"
+        private const val BRIDGE_NAME = "__codexhostAndroidHostSwitcher"
+        private const val FALLBACK_WAIT_MS = 1800L
+        private const val COVER_FADE_DURATION_MS = 160L
+        fun intent(context: Context, id: String) = Intent(context, SessionWebActivity::class.java).putExtra(EXTRA_ID, id)
+    }
+}

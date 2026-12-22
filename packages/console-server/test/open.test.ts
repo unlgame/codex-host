@@ -1,14 +1,111 @@
 import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { consoleBuildId, consoleUrl } from "../src/open.js";
+import { consoleBuildId, consoleUrl, openConsole, stopConsole } from "../src/open.js";
 
 it("opens the overview containing diagnostics", () => {
   expect(consoleUrl(4399)).toBe("http://127.0.0.1:4399/");
   expect(consoleUrl(26340)).toBe("http://127.0.0.1:26340/");
+});
+
+it("returns the running console address for manual recovery when the browser cannot open", async () => {
+  const appDirectory = await mkdtemp(path.join(os.tmpdir(), "console-browser-open-"));
+  const entryPath = path.join(appDirectory, "console-server.mjs");
+  const environment = { CODEXHOST_DATA_DIR: appDirectory };
+  const buildId = await consoleBuildId(entryPath, environment);
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(
+      JSON.stringify({ service: "codexhost-console", appDirectory, pid: process.pid, buildId }),
+    );
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const port = (server.address() as { port: number }).port;
+    const options = {
+      appDirectory,
+      entryPath,
+      environment: { ...environment, CODEXHOST_CONSOLE_PORT: String(port) },
+      launcherExecutable: path.join(appDirectory, "missing-launcher"),
+    };
+    await expect(openConsole(options)).rejects.toThrow(`Open ${consoleUrl(port)} manually`);
+    await expect(openConsole({ ...options, browser: false })).resolves.toBe(consoleUrl(port));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(appDirectory, { recursive: true, force: true });
+  }
+});
+
+describe("console stop", () => {
+  it.each(["console", "foreign", "free"])(
+    "reports stopping a %s endpoint without starting services",
+    async (kind) => {
+      const home = await mkdtemp(path.join(os.tmpdir(), "console-stop-"));
+      const requests: string[] = [];
+      const server = createServer((request, response) => {
+        requests.push(`${request.method} ${request.url}`);
+        response.setHeader("content-type", "application/json");
+        if (request.url === "/api/shutdown") {
+          expect(request.headers["x-codexhost-console"]).toBe("1");
+          response.end("{}");
+          setTimeout(() => server.close(), 200);
+        } else {
+          response.end(
+            JSON.stringify({
+              service: kind === "console" ? "codexhost-console" : "other",
+              appDirectory: home,
+              pid: process.pid,
+            }),
+          );
+        }
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const port = (server.address() as { port: number }).port;
+      if (kind === "free") await new Promise<void>((resolve) => server.close(() => resolve()));
+      try {
+        const result = await new Promise((resolve) => {
+          execFile(
+            process.execPath,
+            ["--import", "tsx", "src/main.ts", "stop"],
+            {
+              cwd: path.resolve(import.meta.dirname, ".."),
+              env: {
+                ...process.env,
+                HOME: home,
+                USERPROFILE: home,
+                CODEX_HOME: path.join(home, "codex"),
+                CODEXHOST_DATA_DIR: home,
+                CODEXHOST_CONSOLE_PORT: String(port),
+              },
+            },
+            (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }),
+          );
+        });
+        expect(result).toEqual({ code: kind === "console" ? 0 : 3, stdout: "", stderr: "" });
+        expect(requests.filter((request) => request === "POST /api/shutdown")).toHaveLength(
+          kind === "console" ? 1 : 0,
+        );
+        if (kind === "console") expect(server.listening).toBe(false);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("uses the existing port validation", async () => {
+    await expect(stopConsole({ CODEXHOST_CONSOLE_PORT: "invalid" })).rejects.toThrow(
+      "CODEXHOST_CONSOLE_PORT",
+    );
+  });
 });
 
 describe("console instance identity", () => {

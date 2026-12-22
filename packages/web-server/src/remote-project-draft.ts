@@ -1,0 +1,300 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { NativePermissionView } from "@codexhost/session-runtime/session-presentation";
+import {
+  encodeHarnessPluginRoute,
+  harnessIdSchema,
+  harnessInspectionSchema,
+  harnessModelRefFromKey,
+  harnessModelRefKey,
+  harnessPluginRouteSchema,
+  roleSlugSchema,
+  type RemoteSessionOperation,
+} from "@codexhost/shared-contracts";
+import { groupOf } from "./harnesses.ts";
+import { type ModelSelection } from "./ch-harness-catalog.ts";
+import { defaultProjections } from "./session-log.ts";
+import { RpcError, type StreamSink } from "./transport.ts";
+import { WEB_IMAGE_LIMITS } from "./web-images.ts";
+
+type Call = (operation: RemoteSessionOperation) => Promise<unknown>;
+type Target = { hostId: string; epoch: string; cwd: string };
+const plugins = z.array(z.object({ id: harnessIdSchema, name: z.string() }));
+
+export interface RemoteDraftCatalog {
+  default?: ModelSelection;
+  groups: ReturnType<typeof groupOf>[];
+  routableProviders: string[];
+  failures: Array<{
+    id: string;
+    name: string;
+    message: string;
+    credentialAccessRequired?: true;
+  }>;
+}
+
+type DraftPermissions = { view: NativePermissionView; modeId?: string };
+export type RemoteDraftPermissionLoader = (harnessId: string) => Promise<DraftPermissions | null>;
+
+export type RemoteDraftCatalogLoader = (() => Promise<RemoteDraftCatalog>) | Call;
+
+export async function loadCatalog(target: Target, call: Call): Promise<RemoteDraftCatalog> {
+  const { hostId, epoch } = target;
+  const installed = plugins.parse(await call({ kind: "projectHarnesses", hostId, epoch }));
+  const providers = [{ id: "codex", name: "Codex" }, ...installed.filter((p) => p.id !== "codex")];
+  const rows = await Promise.all(
+    providers.map(async ({ id, name }) => {
+      try {
+        const inspection = harnessInspectionSchema.parse(
+          await call({ kind: "inspectHarness", ...target, harnessId: id }),
+        );
+        if (inspection.status === "ready" && inspection.catalog.models[0]) {
+          return {
+            group: groupOf(id, name, inspection),
+            preferred: harnessModelRefKey(
+              inspection.catalog.defaultModel ?? inspection.catalog.models[0].ref,
+            ),
+          };
+        }
+        if (inspection.status !== "ready" && inspection.status !== "notInstalled")
+          return { failure: { id, name, message: inspection.error.message } };
+      } catch {
+        return { failure: { id, name, message: "Remote Harness inspection failed." } };
+      }
+      return {};
+    }),
+  );
+  const groups = rows.flatMap((row) => (row.group ? [row.group] : []));
+  const first = rows.find((row) => row.group && row.preferred);
+  if (!first?.group || !first.preferred)
+    throw new RpcError("remote/no-harness", "No ready Harness in the selected remote project.");
+  return {
+    default: { provider: first.group.id, model: first.preferred },
+    groups,
+    routableProviders: groups.map((g) => g.id),
+    failures: rows.flatMap((row) => (row.failure ? [row.failure] : [])),
+  };
+}
+
+function requestedRoleSlug(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return value;
+  const parsed = roleSlugSchema.safeParse(value);
+  if (!parsed.success) throw new RpcError("session/role-invalid", "Invalid Agent Role.");
+  return parsed.data;
+}
+
+/** An unsubmitted composer. Only the confirmed native ID is persisted by the workspace store. */
+export class RemoteProjectDraft {
+  readonly id = "web-remote:draft-" + randomUUID();
+  readonly createdAt = Date.now();
+  lastUsed = this.createdAt;
+  sending = false;
+  selection?: ModelSelection;
+  roleSlug?: string;
+  private selectedHarnessName: string | undefined;
+  private permissions: DraftPermissions | null = null;
+
+  private catalogRequest?: Promise<RemoteDraftCatalog>;
+  submission?: { key: string; result: Promise<unknown> };
+  canonicalId?: string;
+  uploadScope?: string;
+  constructor(
+    readonly workspaceId: string,
+    readonly projectId: string,
+    readonly target: Target,
+    readonly displayName: string,
+  ) {}
+  ensureUploadScope(): string {
+    this.uploadScope ??= randomUUID();
+    return this.uploadScope;
+  }
+  private invokeCatalogLoader(load: RemoteDraftCatalogLoader): Promise<RemoteDraftCatalog> {
+    return load.length === 0
+      ? (load as () => Promise<RemoteDraftCatalog>)()
+      : loadCatalog(this.target, load as Call);
+  }
+  invalidateCatalog(): void {
+    delete this.catalogRequest;
+  }
+  catalog(load: RemoteDraftCatalogLoader) {
+    this.catalogRequest ??= this.invokeCatalogLoader(load).catch((error: unknown) => {
+      delete this.catalogRequest;
+      throw error;
+    });
+    return this.catalogRequest;
+  }
+  async initialize(load: RemoteDraftCatalogLoader, permissions: RemoteDraftPermissionLoader) {
+    const catalog = await this.catalog(load);
+    if (!catalog.default) return;
+    const selection = catalog.default;
+    const controls = await permissions(selection.provider);
+    this.selection = selection;
+    this.selectedHarnessName = catalog.groups.find((g) => g.id === selection.provider)?.name;
+    this.permissions = controls;
+  }
+  async select(
+    request: Record<string, unknown>,
+    load: RemoteDraftCatalogLoader,
+    permissions?: RemoteDraftPermissionLoader,
+  ) {
+    const previous = this.selection;
+    const roleSlug = requestedRoleSlug(request.roleSlug);
+    const catalog = await this.catalog(load);
+    if (this.submission || this.selection !== previous)
+      throw new RpcError("session/busy", "The first message is already being sent.");
+    const group = catalog.groups.find((g) => g.id === request.provider);
+    const model =
+      group?.models.find((m) => m.id === request.model) ??
+      group?.models.find(
+        (m) => m.fastModel === request.model || m.ultrafastModel === request.model,
+      );
+    const bindingRole = typeof roleSlug === "string";
+    const allowCustomRoleModel =
+      bindingRole &&
+      group !== undefined &&
+      group.models.length > 0 &&
+      typeof request.model === "string" &&
+      request.model.trim().length > 0;
+    if (
+      !group ||
+      typeof request.model !== "string" ||
+      (!model && !allowCustomRoleModel) ||
+      (model !== undefined &&
+        request.reasoningEffort != null &&
+        !model.reasoning?.efforts.some((e) => e.id === request.reasoningEffort))
+    )
+      throw new RpcError("session/model-unavailable", "Choose a model from the remote project.");
+    if (group.id !== previous?.provider) {
+      const controls = permissions ? await permissions(group.id) : null;
+      if (this.submission || this.selection !== previous)
+        throw new RpcError("session/busy", "Draft selection changed.");
+      this.permissions = controls;
+    }
+    this.selection = {
+      provider: group.id,
+      model: request.model,
+      ...(typeof request.reasoningEffort === "string"
+        ? { reasoningEffort: request.reasoningEffort }
+        : {}),
+    };
+    this.selectedHarnessName = group.name;
+    if (typeof roleSlug === "string") this.roleSlug = roleSlug;
+    else if (roleSlug === null || group.id !== previous?.provider) delete this.roleSlug;
+  }
+  get permissionModes() {
+    return this.permissions?.view.catalog?.modes;
+  }
+
+  selectPermission(modeId: string) {
+    if (this.submission)
+      throw new RpcError("session/busy", "The first message is already being sent.");
+    const mode = this.permissionModes?.find((item) => item.id === modeId);
+    if (!mode || !this.permissions)
+      throw new RpcError("session/permission-unavailable", "Mode not advertised by this Harness.");
+    this.permissions.modeId = modeId;
+    return mode;
+  }
+
+  async startOperation(load: RemoteDraftCatalogLoader): Promise<RemoteSessionOperation> {
+    const selection: ModelSelection | undefined =
+      this.selection ?? (await this.catalog(load)).default;
+    if (!selection) {
+      throw new RpcError("remote/no-harness", "No ready Harness in the selected remote project.");
+    }
+    const { provider, model, reasoningEffort } = selection;
+    const ref = harnessModelRefFromKey(model);
+    const permissionModeId = this.permissions?.modeId;
+    const roleFields =
+      this.roleSlug === undefined
+        ? {}
+        : {
+            roleSlug: this.roleSlug,
+            ...(!reasoningEffort ? { thinkingOptionId: null as null } : {}),
+          };
+    const base = { kind: "startSelected" as const, ...this.target, harnessId: provider };
+    if (provider !== "codex")
+      return {
+        ...base,
+        ...roleFields,
+        model: encodeHarnessPluginRoute(
+          harnessPluginRouteSchema.parse({
+            harnessId: provider,
+            model: ref,
+            thinkingOptionId: reasoningEffort,
+            ...(permissionModeId ? { permissionModeId } : {}),
+          }),
+        ),
+      };
+    return {
+      ...base,
+      ...roleFields,
+      model: ref.id,
+      ...(ref.serviceTier ? { serviceTier: ref.serviceTier } : {}),
+      ...(permissionModeId ? { permissionModeId } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
+  }
+  summary(attachmentsSupported = false, color?: string, online = true) {
+    return {
+      sessionId: this.id,
+      cwd: "",
+      updatedAt: this.createdAt,
+      running: false,
+      blank: true,
+      agentAvailable: true,
+      projections: {
+        kind: "cached",
+        asOfSeq: 0,
+        values: {
+          ...defaultProjections(),
+          modelSelection: { lastUsed: null, next: this.selection ?? null },
+          draftRoleSlug: this.roleSlug ?? null,
+          nativePermissions: this.permissions
+            ? { ...this.permissions.view, locked: !online }
+            : null,
+          permissions: { currentValue: this.permissions?.modeId ?? "" },
+          ...(this.selection
+            ? {
+                harnessIdentity: {
+                  id: this.selection.provider,
+                  name: this.selectedHarnessName ?? this.selection.provider,
+                },
+              }
+            : {}),
+          threadReference: { hostId: this.target.hostId },
+          remoteHost: {
+            hostId: this.target.hostId,
+            displayName: this.displayName,
+            state: online ? "connected" : "disconnected",
+            ...(color !== undefined ? { color } : {}),
+            filePreview: attachmentsSupported,
+            workspaceFiles: false,
+            officePreview: false,
+          },
+          nativeDiscovery: false,
+          attachmentInput: { enabled: attachmentsSupported },
+          ...(attachmentsSupported ? { imageLimits: WEB_IMAGE_LIMITS } : {}),
+          sessionListMetadata: { blank: true, lastPromptAt: null },
+        },
+      },
+    };
+  }
+  follow(sink: StreamSink, attachmentsSupported = false, color?: string, online = true) {
+    sink.push({
+      type: "snapshot",
+      header: {
+        version: 4,
+        id: this.id,
+        createdAt: this.createdAt,
+        cwd: "",
+        isSeeded: false,
+        agentPreset: "standard",
+      },
+      cursor: -1,
+      records: [],
+      hasMore: false,
+      projections: this.summary(attachmentsSupported, color, online).projections,
+      assistantStream: { revision: 0 },
+    });
+  }
+}

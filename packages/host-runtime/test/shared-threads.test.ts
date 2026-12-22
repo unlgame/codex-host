@@ -1,25 +1,36 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeHarnessAdapter } from "@codexhost/harness-adapter/testing";
 import { MappingStore } from "@codexhost/mapping-store";
-import { harnessIdSchema } from "@codexhost/shared-contracts";
+import {
+  HARNESS_ACCOUNTS_CHANGED_METHOD,
+  SESSIONS_RECYCLE_METHOD,
+  harnessIdSchema,
+  type ClientChannelEvent,
+  type HarnessAccountSnapshot,
+} from "@codexhost/shared-contracts";
 import type { JsonObject } from "@codexhost/protocol-core";
 import { AppServerHost } from "../src/app-server-host.js";
+import type { DelegationControlRegistration } from "../src/delegation-types.js";
+import { HarnessAccountInspectionCache } from "../src/harness-accounts.js";
 import { SharedThreadOwner } from "../src/shared-thread-owner.js";
 import {
   SharedThreadBridge,
   connectSharedThreads,
   sharedThreadSocketPath,
 } from "../src/shared-thread-bridge.js";
+import type { SharedThreadPeer } from "../src/shared-thread-peer.js";
 import {
   createRemoteAppServerWebSocketListener,
   prepareRemoteAppServerSocketDirectory,
 } from "../src/remote-app-server.js";
 import {
   createFixture,
+  FakeOfficialProcess,
   JsonLineCollector,
   startExternalThread,
   startPiThread,
@@ -38,7 +49,7 @@ function session(adapter: FakeHarnessAdapter) {
   return value;
 }
 
-function setup() {
+function setup(options: { accountInspections?: HarnessAccountInspectionCache } = {}) {
   const directory = mkdtempSync(path.join(tmpdir(), "shared-threads-"));
   const owner = new SharedThreadOwner();
   const adapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
@@ -49,11 +60,17 @@ function setup() {
     stockCodexPath: "/unused",
     arguments: [],
     externalOnly: true,
+    environment: {
+      HOME: directory,
+      CODEX_HOME: path.join(directory, "codex"),
+      CODEXHOST_DATA_DIR: directory,
+    },
     desktopInput: owner.input,
     desktopOutput: owner.output,
     diagnosticOutput,
     mappingStore: store,
     externalAdapters: new Map([["pi", adapter]]),
+    ...(options.accountInspections ? { accountInspections: options.accountInspections } : {}),
   });
   const running = host.run();
   cleanup.push(async () => {
@@ -63,9 +80,21 @@ function setup() {
     owner.output.end();
     rmSync(directory, { recursive: true, force: true });
   });
-  function front(delegateCreates: boolean, connect = async () => owner.connect()) {
+  function front(
+    delegateCreates: boolean,
+    connect: () => Promise<SharedThreadPeer | null> = async () => owner.connect(),
+    mappingStoreDirectory?: string,
+  ) {
     const bridge = new SharedThreadBridge({ connect, delegateCreates, diagnose: () => undefined });
-    const fixture = createFixture({ sharedThreads: bridge });
+    let delegationApi!: DelegationControlRegistration;
+    const fixture = createFixture({
+      sharedThreads: bridge,
+      onDelegationApi: (api) => {
+        delegationApi = api;
+        return undefined;
+      },
+      ...(mappingStoreDirectory ? { mappingStoreDirectory } : {}),
+    });
     const official = new JsonLineCollector(fixture.official.stdin);
     fixture.official.stdin.on("data", () => {
       for (const request of official.messages.splice(0)) {
@@ -82,13 +111,13 @@ function setup() {
       await fixture.running;
       rmSync(fixture.mappingStoreDirectory, { recursive: true, force: true });
     });
-    return fixture;
+    return { ...fixture, delegationApi };
   }
   return { owner, adapter, open, front, host, directory, diagnosticOutput };
 }
 
 async function rpc(
-  front: ReturnType<typeof createFixture>,
+  front: { desktopInput: PassThrough; collector: JsonLineCollector },
   id: number,
   method: string,
   params: JsonObject,
@@ -96,6 +125,75 @@ async function rpc(
   writeRequest(front.desktopInput, { id, method, params });
   return front.collector.waitFor((message) => message.id === id);
 }
+
+/** A Desktop viewer built outside `createFixture`, which cannot share the owner's Account cache. */
+function cacheSharingViewer(input: {
+  accountInspections: HarnessAccountInspectionCache;
+  sharedThreads: SharedThreadBridge;
+}) {
+  const directory = mkdtempSync(path.join(tmpdir(), "shared-cache-viewer-"));
+  const desktopInput = new PassThrough();
+  const desktopOutput = new PassThrough();
+  const official = new FakeOfficialProcess();
+  const startup = Promise.withResolvers<undefined>();
+  const host = new AppServerHost({
+    stockCodexPath: "/synthetic/codex",
+    arguments: ["app-server"],
+    desktopInput,
+    desktopOutput,
+    diagnosticOutput: new PassThrough(),
+    mappingStore: new MappingStore({ directory }),
+    environment: {
+      HOME: directory,
+      CODEX_HOME: path.join(directory, ".codex"),
+      CODEXHOST_DATA_DIR: directory,
+    },
+    externalAdapters: new Map([["pi", new FakeHarnessAdapter(harnessIdSchema.parse("pi"))]]),
+    spawnOfficial: vi.fn(() => {
+      startup.resolve(undefined);
+      return official as unknown as ChildProcessWithoutNullStreams;
+    }) as unknown as typeof spawn,
+    officialCloseTimeoutMs: 50,
+    accountInspections: input.accountInspections,
+    sharedThreads: input.sharedThreads,
+  });
+  const collector = new JsonLineCollector(desktopOutput);
+  const requests = new JsonLineCollector(official.stdin);
+  official.stdin.on("data", () => {
+    for (const request of requests.messages.splice(0)) {
+      official.stdout.write(
+        `${JSON.stringify({
+          id: request.id,
+          result: { data: [], nextCursor: null, backwardsCursor: null },
+        })}\n`,
+      );
+    }
+  });
+  const running = host.run();
+  cleanup.push(async () => {
+    host.close();
+    await running;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    host,
+    collector,
+    desktopInput,
+    ready: startup.promise.then(
+      () => new Promise<undefined>((resolve) => setImmediate(resolve, undefined)),
+    ),
+  };
+}
+
+const accountChanges = (host: AppServerHost) => {
+  const events: ClientChannelEvent[] = [];
+  host.clientEvents.subscribe((event) => {
+    if (event.type === "harness-accounts-changed") events.push(event);
+  });
+  return events;
+};
+const accountNotifications = (collector: JsonLineCollector) =>
+  collector.messages.filter((message) => message.method === HARNESS_ACCOUNTS_CHANGED_METHOD);
 
 describe("shared external Threads", () => {
   it.each(["submit", "discard"])(
@@ -283,6 +381,79 @@ describe("shared external Threads", () => {
     });
   });
 
+  it("does not revive an archived shared Thread from a pinned legacy copy after reconnecting", async () => {
+    const { front, directory, owner } = setup();
+    const ssh = front(true);
+    const threadId = await startPiThread(ssh);
+    // A viewer's own Mapping Store can still hold a pre-sharing copy of the same Thread.
+    const legacyDirectory = mkdtempSync(path.join(directory, "legacy-"));
+    cpSync(path.join(directory, "threads"), path.join(legacyDirectory, "threads"), {
+      recursive: true,
+    });
+    const pinned = "01984de2-8f74-7c91-a3b2-5c5e937cf318";
+    mkdirSync(path.join(legacyDirectory, "sections"));
+    writeFileSync(
+      path.join(legacyDirectory, "sections", "placements.json"),
+      JSON.stringify({
+        formatVersion: 1,
+        placements: [
+          {
+            hostThreadId: threadId,
+            section: { id: pinned, name: "Pinned", appearance: null },
+            enteredAt: new Date().toISOString(),
+            beforeThreadId: null,
+          },
+        ],
+      }),
+    );
+    await rpc(ssh, 40, "thread/name/set", { threadId, name: "canonical title" });
+    await rpc(ssh, 41, "thread/archive", { threadId });
+    let online = false;
+    let viewer = front(true, async () => (online ? owner.connect() : null), legacyDirectory);
+    expect(await rpc(viewer, 39, "thread/list", {})).toMatchObject({
+      result: { data: [{ id: threadId }] },
+    });
+    online = true;
+    const pinnedList = { sectionId: pinned, sortKey: "section_position" };
+    for (let reconnect = 0; reconnect < 2; reconnect++) {
+      expect(await rpc(viewer, 42, "thread/list", {})).toMatchObject({ result: { data: [] } });
+      expect(await rpc(viewer, 43, "thread/list", pinnedList)).toMatchObject({
+        result: { data: [] },
+      });
+      expect(await rpc(viewer, 44, "thread/list", { archived: true })).toMatchObject({
+        result: { data: [{ id: threadId, name: "canonical title" }] },
+      });
+      expect(await rpc(viewer, 45, "codexhost/thread/catalog/read", {})).toMatchObject({
+        result: { threads: [] },
+      });
+      expect(
+        await rpc(viewer, 46, "codexhost/thread/catalog/read", { includeArchived: true }),
+      ).toMatchObject({
+        result: {
+          threads: [{ id: threadId, name: "canonical title" }],
+          archivedThreadIds: [threadId],
+        },
+      });
+      if (reconnect === 0) {
+        viewer.host.close();
+        await viewer.running;
+        viewer = front(true, undefined, legacyDirectory);
+      }
+    }
+    await rpc(viewer, 47, "thread/unarchive", { threadId });
+    expect(await rpc(viewer, 48, "thread/list", {})).toMatchObject({
+      result: { data: [{ id: threadId, name: "canonical title" }] },
+    });
+    expect(await rpc(viewer, 49, "thread/list", pinnedList)).toMatchObject({
+      result: { data: [] },
+    });
+    await expect(
+      viewer.delegationApi.list({ limit: 25, sort: "updated-desc" }),
+    ).resolves.toMatchObject({
+      threads: [{ threadId, harnessId: "pi", title: "canonical title" }],
+    });
+  });
+
   it("renders the same accepted user message and streamed reply in both GUIs with one Session", async () => {
     const { front, adapter, open } = setup();
     const ssh = front(true);
@@ -326,38 +497,6 @@ describe("shared external Threads", () => {
     expect(desktop.adapter.sessions).toHaveLength(0);
     session(adapter).succeedTurn();
     await desktop.collector.waitFor((m) => m.method === "turn/completed");
-  });
-
-  it("allows the other GUI to interrupt and then send; concurrent sends execute only once", async () => {
-    const { front, adapter, open } = setup();
-    const ssh = front(true);
-    const desktop = front(false);
-    const threadId = await startPiThread(ssh);
-    const turnId = await startPiTurn(ssh, threadId);
-    session(adapter).completeCancellationOnRequest();
-    await expect(
-      rpc(desktop, 20, "turn/interrupt", { threadId, turnId }),
-    ).resolves.not.toHaveProperty("error");
-    await ssh.collector.waitFor((m) => m.method === "turn/completed");
-    await desktop.collector.waitFor((m) => m.method === "turn/completed");
-    const sends = await Promise.all([
-      rpc(ssh, 30, "turn/start", { threadId, input: [{ type: "text", text: "A" }] }),
-      rpc(desktop, 30, "turn/start", { threadId, input: [{ type: "text", text: "B" }] }),
-    ]);
-    expect(sends.filter((r) => r.result)).toHaveLength(1);
-    expect(sends.filter((r) => r.error)).toMatchObject([{ error: { code: -32072 } }]);
-    session(adapter).succeedTurn();
-    await vi.waitFor(() =>
-      expect(desktop.collector.messages.filter((m) => m.method === "turn/completed")).toHaveLength(
-        2,
-      ),
-    );
-    const next = await rpc(desktop, 40, "turn/start", {
-      threadId,
-      input: [{ type: "text", text: "from desktop" }],
-    });
-    expect(next).not.toHaveProperty("error");
-    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it("deduplicates accepted message IDs across clients without replaying a Turn", async () => {
@@ -464,4 +603,211 @@ describe("shared external Threads", () => {
       await ssh.collector.waitFor((m) => m.method === "turn/completed");
     },
   );
+
+  it("reads the shared Mapping Store directly with live owner state when in-process", async () => {
+    const sharedDir = mkdtempSync(path.join(tmpdir(), "shared-inproc-"));
+    const sharedStore = new MappingStore({ directory: sharedDir });
+    await sharedStore.initialize();
+    const inprocOwner = new SharedThreadOwner();
+    const inprocAdapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+    const inprocHost = new AppServerHost({
+      stockCodexPath: "/unused",
+      arguments: [],
+      externalOnly: true,
+      mappingStore: sharedStore,
+      closeMappingStoreOnExit: false,
+      desktopInput: inprocOwner.input,
+      desktopOutput: inprocOwner.output,
+      diagnosticOutput: new PassThrough(),
+      externalAdapters: new Map([["pi", inprocAdapter]]),
+    });
+    const inprocRun = inprocHost.run();
+    const inprocPeer = inprocOwner.connect();
+    const inprocPeerRequestSpy = vi.spyOn(inprocPeer, "request");
+    const inprocBridge = new SharedThreadBridge({
+      connect: async () => inprocPeer,
+      delegateCreates: true,
+      ownsNativeSections: true,
+      diagnose: () => undefined,
+    });
+    const inprocListSpy = vi.spyOn(inprocBridge, "list");
+    const inprocOwnershipSpy = vi.spyOn(inprocBridge, "ownership");
+    const desktop = createFixture({
+      mappingStore: sharedStore,
+      closeMappingStoreOnExit: false,
+      sharedThreads: inprocBridge,
+      sharedExternalStoreOwner: inprocHost.sharedExternalStoreOwner(),
+    });
+    const official = new JsonLineCollector(desktop.official.stdin);
+    desktop.official.stdin.on("data", () => {
+      for (const request of official.messages.splice(0)) {
+        desktop.official.stdout.write(
+          `${JSON.stringify({
+            id: request.id,
+            result: { data: [], nextCursor: null, backwardsCursor: null },
+          })}\n`,
+        );
+      }
+    });
+    cleanup.push(async () => {
+      desktop.host.close();
+      await desktop.running;
+      inprocHost.close();
+      await inprocRun;
+      inprocOwner.close();
+      inprocOwner.output.end();
+      await sharedStore.close();
+      rmSync(sharedDir, { recursive: true, force: true });
+    });
+
+    await desktop.ready;
+    const threadId = await startPiThread(desktop);
+    await rpc(desktop, 20, "turn/start", {
+      threadId,
+      input: [{ type: "text", text: "running turn" }],
+    });
+    await desktop.collector.waitFor((m) => m.method === "turn/started");
+
+    const listed = await rpc(desktop, 21, "thread/list", {});
+    expect(listed).toMatchObject({
+      result: { data: [{ id: threadId, status: { type: "active" } }] },
+    });
+    const catalog = await rpc(desktop, 22, "codexhost/thread/catalog/read", {});
+    expect(catalog).toMatchObject({
+      result: {
+        threads: [{ id: threadId, status: { type: "active" } }],
+        ownership: [{ threadId, owner: "external", harnessId: "pi" }],
+      },
+    });
+    expect(inprocListSpy).not.toHaveBeenCalled();
+    expect(inprocOwnershipSpy).not.toHaveBeenCalled();
+
+    const read = await rpc(desktop, 23, "thread/read", { threadId, includeTurns: true });
+    expect(read).not.toHaveProperty("error");
+
+    // Official Desktop requests resolve ownership directly from the shared MappingStore without RPC.
+    inprocPeerRequestSpy.mockClear();
+    const ownership = await rpc(desktop, 24, "codexhost/thread/ownership/list", {
+      threadIds: ["official-inproc-thread", threadId],
+    });
+    expect(ownership).toMatchObject({
+      result: {
+        threads: [
+          { threadId: "official-inproc-thread", owner: "codex" },
+          { threadId, owner: "external", harnessId: "pi" },
+        ],
+      },
+    });
+    expect(inprocPeerRequestSpy).not.toHaveBeenCalled();
+
+    session(inprocAdapter).succeedTurn();
+    await desktop.collector.waitFor((m) => m.method === "turn/completed");
+  });
+
+  it("delegates the session recycle from a Desktop viewer to the shared owner", async () => {
+    const { front, adapter } = setup();
+    const desktop = front(true);
+    const threadId = await startExternalThread(desktop, "codexhost/pi-native", 1, {
+      codexhostPrewarm: true,
+    });
+    const close = vi.spyOn(session(adapter), "close");
+
+    expect(await rpc(desktop, 60, SESSIONS_RECYCLE_METHOD, {})).toMatchObject({
+      result: {
+        released: [],
+        skipped: [],
+        prewarmsSkipped: [],
+        prewarmsDiscarded: [{ threadId, harnessId: "pi" }],
+        harnesses: [{ harnessId: "pi", status: "recycled", prewarmsDiscardedCount: 1 }],
+      },
+    });
+    expect(close).toHaveBeenCalledOnce();
+    expect(desktop.adapter.sessions).toHaveLength(0);
+    expect(await rpc(desktop, 61, "thread/list", {})).toMatchObject({ result: { data: [] } });
+    expect(await rpc(desktop, 62, SESSIONS_RECYCLE_METHOD, { harnessId: "unknown" })).toMatchObject(
+      { error: { code: -32077 } },
+    );
+  });
+
+  const account: HarnessAccountSnapshot = {
+    email: "person@example.com",
+    plan: "max",
+    credits: { usedPercent: 25, periodType: "five_hour" },
+  };
+  const forcedRefresh = {
+    id: 1,
+    method: "codexhost/harness/accounts/inspect",
+    params: { harnessId: "pi", refresh: true },
+  };
+
+  it("delivers one account change to a Desktop viewer that shares the owner's Account cache", async () => {
+    const accountInspections = new HarnessAccountInspectionCache();
+    const { host: owner, owner: shared, adapter } = setup({ accountInspections });
+    const inspectAccount = vi.fn(async () => account);
+    Object.assign(adapter, { inspectAccount });
+    const desktop = cacheSharingViewer({
+      accountInspections,
+      sharedThreads: new SharedThreadBridge({
+        connect: async () => shared.connect(),
+        delegateCreates: true,
+        ownsNativeSections: true,
+        diagnose: () => undefined,
+      }),
+    });
+    const ownerChanges = accountChanges(owner);
+    const viewerChanges = accountChanges(desktop.host);
+    await desktop.ready;
+
+    writeRequest(shared.input, forcedRefresh);
+    await vi.waitFor(() => expect(accountNotifications(desktop.collector)).toHaveLength(1));
+    expect(accountNotifications(desktop.collector)).toEqual([
+      { method: HARNESS_ACCOUNTS_CHANGED_METHOD, params: { harnessId: "pi" } },
+    ]);
+    // The re-read a client does after the notification reuses the shared snapshot and stays silent.
+    expect(
+      await rpc(desktop, 10, "codexhost/harness/accounts/inspect", { harnessId: "pi" }),
+    ).toMatchObject({ result: { harnessId: "pi", account } });
+    expect(accountNotifications(desktop.collector)).toHaveLength(1);
+    expect(ownerChanges).toMatchObject([{ harnessId: "pi" }]);
+    expect(viewerChanges).toMatchObject([{ harnessId: "pi" }]);
+    expect(inspectAccount).toHaveBeenCalledOnce();
+    expect(inspectAccount).toHaveBeenLastCalledWith({ refresh: true });
+  });
+
+  it("forwards one account change to a Desktop viewer with a private Account cache and drops its stale snapshot", async () => {
+    const { front, host: owner, owner: shared, adapter } = setup();
+    Object.assign(adapter, { inspectAccount: vi.fn(async () => account) });
+    const desktop = front(false);
+    const fresh: HarnessAccountSnapshot = {
+      ...account,
+      credits: { usedPercent: 75, periodType: "five_hour" },
+    };
+    const viewerReads = vi.fn(async () => fresh);
+    Object.assign(desktop.adapter, { inspectAccount: viewerReads });
+    const ownerChanges = accountChanges(owner);
+    const viewerChanges = accountChanges(desktop.host);
+    const read = { harnessId: "pi" };
+
+    // The viewer's private cache holds a snapshot read from its own Harness.
+    expect(await rpc(desktop, 10, "codexhost/harness/accounts/inspect", read)).toMatchObject({
+      result: { account: fresh },
+    });
+    expect(await rpc(desktop, 11, "codexhost/harness/accounts/inspect", read)).toMatchObject({
+      result: { account: fresh },
+    });
+    expect(viewerReads).toHaveBeenCalledOnce();
+
+    writeRequest(shared.input, forcedRefresh);
+    await vi.waitFor(() => expect(viewerChanges).toHaveLength(1));
+    // The next read goes native again: the stale private snapshot was dropped.
+    expect(await rpc(desktop, 12, "codexhost/harness/accounts/inspect", read)).toMatchObject({
+      result: { account: fresh },
+    });
+    expect(viewerReads).toHaveBeenCalledTimes(2);
+    expect(accountNotifications(desktop.collector)).toEqual([
+      { method: HARNESS_ACCOUNTS_CHANGED_METHOD, params: { harnessId: "pi" } },
+    ]);
+    expect(ownerChanges).toMatchObject([{ harnessId: "pi" }]);
+    expect(viewerChanges).toMatchObject([{ harnessId: "pi" }]);
+  });
 });

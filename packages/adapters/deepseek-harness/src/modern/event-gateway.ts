@@ -9,10 +9,14 @@ import {
 
 export type ModernApprovalOutcome = "allowed-once" | "rejected" | "cancelled" | "unavailable";
 
+/** Locale → copy map from DSH sandbox escalation / auto-review approvals. */
+export type ModernApprovalDisplayReason = Readonly<Record<string, string>>;
+
 export interface ModernApprovalRequest {
   readonly toolName: string;
   readonly callId?: string;
   readonly reason?: string;
+  readonly displayReason?: ModernApprovalDisplayReason;
 }
 
 export interface ModernQuestionOption {
@@ -20,11 +24,22 @@ export interface ModernQuestionOption {
   readonly description?: string;
 }
 
-export interface ModernQuestionIntent {
-  readonly kind: "plan-review";
-  readonly approve: string;
-  readonly callId?: string;
-}
+/** A question whose answer is one fixed action; neither kind accepts free text. */
+export type ModernQuestionIntent =
+  | {
+      readonly kind: "plan-review";
+      readonly approve: string;
+      readonly callId?: string;
+    }
+  | {
+      /** DSH 0.2.2 permission decision, such as a computer-use application consent. */
+      readonly kind: "approval";
+      readonly approve: string;
+      readonly reject: string;
+      readonly always?: string;
+      /** DSH 0.3.0 offers saved decisions as this pair instead of `always`. */
+      readonly remember?: { readonly approve: string; readonly reject: string };
+    };
 
 export interface ModernQuestionItem {
   readonly id: string;
@@ -42,9 +57,19 @@ export interface ModernQuestionWait {
   readonly timed?: boolean;
 }
 
+/**
+ * DSH 0.3.0-rc.3 blocking deadline, such as a computer-use approval's. DSH alone expires the
+ * question, rejecting it with `ASK_TIMED_OUT` and cancelling the event. A Host expiry would answer
+ * `ASK_CANCELLED`, which DSH records as the user dismissing the question.
+ */
+export interface ModernQuestionTimeout {
+  readonly id: string;
+}
+
 export interface ModernQuestionRequest {
   readonly questions: readonly ModernQuestionItem[];
   readonly wait?: ModernQuestionWait;
+  readonly timeout?: ModernQuestionTimeout;
 }
 
 export interface ModernQuestionAnswerItem {
@@ -975,10 +1000,11 @@ function attachedKnownInvocation(
 
 function parseApprovalRequest(value: Readonly<Record<string, unknown>>): ModernApprovalRequest {
   if (
-    !hasOnlyKeys(value, ["toolName"], ["callId", "reason"]) ||
+    !hasOnlyKeys(value, ["toolName"], ["callId", "reason", "displayReason"]) ||
     !nonBlankString(value.toolName) ||
     (Object.hasOwn(value, "callId") && !nonBlankString(value.callId)) ||
-    (Object.hasOwn(value, "reason") && !boundedString(value.reason))
+    (Object.hasOwn(value, "reason") && !boundedString(value.reason)) ||
+    (Object.hasOwn(value, "displayReason") && !isApprovalDisplayReason(value.displayReason))
   ) {
     throw invalidFrame();
   }
@@ -986,11 +1012,23 @@ function parseApprovalRequest(value: Readonly<Record<string, unknown>>): ModernA
     toolName: value.toolName,
     ...(typeof value.callId === "string" ? { callId: value.callId } : {}),
     ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
+    ...(Object.hasOwn(value, "displayReason")
+      ? { displayReason: value.displayReason as ModernApprovalDisplayReason }
+      : {}),
   };
 }
 
+function isApprovalDisplayReason(value: unknown): value is ModernApprovalDisplayReason {
+  if (!isPlainRecord(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return false;
+  return entries.every(
+    ([locale, text]) => locale.length > 0 && nonBlankString(text) && boundedString(text),
+  );
+}
+
 function parseQuestionRequest(value: Readonly<Record<string, unknown>>): ModernQuestionRequest {
-  if (!hasOnlyKeys(value, ["questions"], ["wait"]) || !Array.isArray(value.questions)) {
+  if (!hasOnlyKeys(value, ["questions"], ["wait", "timeout"]) || !Array.isArray(value.questions)) {
     throw invalidFrame();
   }
   assertCollection(value.questions);
@@ -998,7 +1036,24 @@ function parseQuestionRequest(value: Readonly<Record<string, unknown>>): ModernQ
   const questions = value.questions.map(parseQuestionItem);
   if (new Set(questions.map(({ id }) => id)).size !== questions.length) throw invalidFrame();
   const wait = Object.hasOwn(value, "wait") ? parseQuestionWait(value.wait) : undefined;
-  return { questions, ...(wait ? { wait } : {}) };
+  const timeout = Object.hasOwn(value, "timeout") ? parseQuestionTimeout(value.timeout) : undefined;
+  // A question is either a tool call's wait or a blocking request with an optional deadline.
+  if (wait !== undefined && timeout !== undefined) throw invalidFrame();
+  // DSH asks a permission decision alone and blocks until it is answered or its deadline passes.
+  if (
+    questions.some(({ intent }) => intent?.kind === "approval") &&
+    (questions.length !== 1 || wait !== undefined)
+  ) {
+    throw invalidFrame();
+  }
+  return { questions, ...(wait ? { wait } : {}), ...(timeout ? { timeout } : {}) };
+}
+
+function parseQuestionTimeout(value: unknown): ModernQuestionTimeout {
+  if (!isPlainRecord(value) || !hasExactKeys(value, ["id"]) || !validIdentifier(value.id)) {
+    throw invalidFrame();
+  }
+  return { id: value.id };
 }
 
 function parseQuestionWait(value: unknown): ModernQuestionWait {
@@ -1041,11 +1096,25 @@ function parseQuestionItem(value: unknown): ModernQuestionItem {
   }
   let intent: ModernQuestionIntent | undefined;
   if (Object.hasOwn(value, "intent")) intent = parseQuestionIntent(value.intent);
-  if (
-    intent &&
-    (typeof value.detail !== "string" || !options?.some(({ label }) => label === intent.approve))
-  ) {
+  if (intent && typeof value.detail !== "string") throw invalidFrame();
+  if (intent?.kind === "plan-review" && !options?.some(({ label }) => label === intent.approve)) {
     throw invalidFrame();
+  }
+  if (intent?.kind === "approval") {
+    const labels = [
+      intent.approve,
+      intent.reject,
+      ...(intent.always ? [intent.always] : []),
+      ...(intent.remember ? [intent.remember.approve, intent.remember.reject] : []),
+    ];
+    if (
+      value.multiSelect === true ||
+      new Set(labels).size !== labels.length ||
+      options?.length !== labels.length ||
+      !labels.every((label) => options.some((option) => option.label === label))
+    ) {
+      throw invalidFrame();
+    }
   }
   return {
     id: value.id,
@@ -1074,6 +1143,7 @@ function parseQuestionOption(value: unknown): ModernQuestionOption {
 }
 
 function parseQuestionIntent(value: unknown): ModernQuestionIntent {
+  if (isPlainRecord(value) && value.kind === "approval") return parseApprovalIntent(value);
   if (
     !isPlainRecord(value) ||
     !hasOnlyKeys(value, ["kind", "approve"], ["callId"]) ||
@@ -1088,6 +1158,65 @@ function parseQuestionIntent(value: unknown): ModernQuestionIntent {
     approve: value.approve,
     ...(typeof value.callId === "string" ? { callId: value.callId } : {}),
   };
+}
+
+/** Subject and localized display are presentation data; codexhost shows the native question. */
+function parseApprovalIntent(value: Record<string, unknown>): ModernQuestionIntent {
+  if (
+    !hasOnlyKeys(
+      value,
+      ["kind", "approve", "reject"],
+      ["always", "remember", "subject", "display"],
+    ) ||
+    !nonBlankString(value.approve) ||
+    !nonBlankString(value.reject) ||
+    (Object.hasOwn(value, "always") && !nonBlankString(value.always)) ||
+    (Object.hasOwn(value, "remember") && !validApprovalRemember(value.remember)) ||
+    (Object.hasOwn(value, "subject") && !validApprovalSubject(value.subject)) ||
+    (Object.hasOwn(value, "display") && !validApprovalDisplay(value.display))
+  ) {
+    throw invalidFrame();
+  }
+  return {
+    kind: "approval",
+    approve: value.approve,
+    reject: value.reject,
+    ...(typeof value.always === "string" ? { always: value.always } : {}),
+    ...(validApprovalRemember(value.remember) ? { remember: value.remember } : {}),
+  };
+}
+
+function validApprovalRemember(
+  value: unknown,
+): value is { readonly approve: string; readonly reject: string } {
+  return (
+    isPlainRecord(value) &&
+    hasExactKeys(value, ["approve", "reject"]) &&
+    nonBlankString(value.approve) &&
+    nonBlankString(value.reject)
+  );
+}
+
+function validApprovalSubject(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    hasOnlyKeys(value, ["name"], ["icon"]) &&
+    nonBlankString(value.name) &&
+    (!Object.hasOwn(value, "icon") || boundedString(value.icon))
+  );
+}
+
+function validApprovalDisplay(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    hasOnlyKeys(value, ["question"], ["detail", "approve"]) &&
+    Object.values(value).every(
+      (text) =>
+        isPlainRecord(text) &&
+        Object.hasOwn(text, "en") &&
+        Object.values(text).every((variant) => boundedString(variant)),
+    )
+  );
 }
 
 function parseQuestionAnswer(value: unknown): ModernQuestionAnswer {

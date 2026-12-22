@@ -1,27 +1,45 @@
+import { expectedWebPaths, isWebResource, webBuildCommand } from "./web-resources.mjs";
 import { spawn } from "node:child_process";
 import { chmod, copyFile, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { isHostChunk, validateHostChunks } from "./host-chunks.mjs";
 import { writeDistributionMetadata } from "./distribution-metadata.mjs";
 import {
   buildPreinstalledHarnessPlugins,
+  isPreinstalledHarnessPluginSharedChunk,
   preinstalledHarnessPluginPaths,
+  validatePreinstalledHarnessPluginSharedChunks,
 } from "./harness-plugins.mjs";
+import {
+  linuxGlibcCargoArguments,
+  stripLinuxDebugInfo,
+  verifyLinuxGlibcBaseline,
+} from "./linux-glibc.mjs";
+import { MACOS_SHELL_BUNDLE_PATHS, stageMacosShellBundle } from "./macos-shell-bundle.mjs";
 import { ensureNodeArchive, extractNodeRuntime } from "./node-runtime.mjs";
 import { parseReleaseArguments, releaseUsage } from "./targets.mjs";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
 const runtimeLicenses = [
   {
-    packageName: "@github/copilot-sdk",
+    packageName: "@microsoft/copilot-sdk",
     license: "MIT",
-    source: "scripts/release/licenses/copilot-sdk-1.0.25-MIT.txt",
+    source: "scripts/release/licenses/copilot-sdk-2.0.11-MIT.txt",
     output: "Copilot-SDK-LICENSE.txt",
   },
   { packageName: "koffi", license: "MIT", source: "LICENSE.txt", output: "Koffi-LICENSE.txt" },
   {
+    packageName: "lossless-json",
+    license: "MIT",
+    source: "LICENSE.md",
+    output: "lossless-json-LICENSE.md",
+  },
+  {
     packageName: "vscode-jsonrpc",
+    parentPackageName: "@microsoft/copilot-sdk",
     license: "MIT",
     source: "License.txt",
     output: "VSCode-JSONRPC-LICENSE.txt",
@@ -86,8 +104,21 @@ const runtimeLicenses = [
     source: "LICENSE",
     output: "QoderCN-Agent-SDK-LICENSE.txt",
   },
+  {
+    packageName: "@qwen-code/sdk",
+    license: "Apache-2.0",
+    source: "scripts/release/licenses/qwen-code-sdk-0.1.26-Apache-2.0.txt",
+    output: "Qwen-Code-SDK-LICENSE.txt",
+  },
   { packageName: "diff", license: "BSD-3-Clause", source: "LICENSE", output: "diff-LICENSE.txt" },
+  {
+    packageName: "entities",
+    license: "BSD-2-Clause",
+    source: "LICENSE",
+    output: "entities-LICENSE.txt",
+  },
   { packageName: "lucide", license: "ISC", source: "LICENSE", output: "lucide-LICENSE.txt" },
+  { packageName: "parse5", license: "MIT", source: "LICENSE", output: "parse5-LICENSE.txt" },
   {
     packageName: "tailwindcss",
     license: "MIT",
@@ -131,19 +162,38 @@ export function releaseBuildCommands(
       label: "Rust release build",
       command: "cargo",
       args: [
-        "build",
+        ...(target.hostPlatform === "linux"
+          ? linuxGlibcCargoArguments(target.rustTarget)
+          : ["build", "--target", target.rustTarget]),
         "--release",
         "--locked",
-        "--target",
-        target.rustTarget,
         "--package",
         "codexhost-launcher",
         "--package",
         "codexhost-shim",
         "--package",
         "codexhost-updater",
+        ...(target.hostPlatform === "win32" ? ["--package", "codexhost-screenshot"] : []),
       ],
     },
+    // Linux releases have no native Desktop shell; Web and Codex Desktop remain the interfaces.
+    ...(target.hostPlatform === "linux"
+      ? []
+      : [
+          {
+            label: "Desktop shell release build",
+            command: "cargo",
+            args: [
+              "build",
+              "--manifest-path",
+              "apps/desktop-shell/src-tauri/Cargo.toml",
+              "--release",
+              "--locked",
+              "--target",
+              target.rustTarget,
+            ],
+          },
+        ]),
   ];
 }
 
@@ -210,18 +260,34 @@ export function resolveRuntimeLicenseSource(root, dependency) {
   return path.resolve(root, dependency.source);
 }
 
+function resolveRuntimeDependencyRoot(root, dependency) {
+  const hoisted = path.join(root, "node_modules", dependency.packageName);
+  if (existsSync(path.join(hoisted, "package.json"))) return hoisted;
+  if (dependency.parentPackageName) {
+    const nested = path.join(
+      root,
+      "node_modules",
+      dependency.parentPackageName,
+      "node_modules",
+      dependency.packageName,
+    );
+    if (existsSync(path.join(nested, "package.json"))) return nested;
+  }
+  return hoisted;
+}
+
 export async function writeThirdPartyNotices(root, payloadRoot) {
   const licensesDirectory = path.join(payloadRoot, "licenses");
   await mkdir(licensesDirectory, { recursive: true });
   const notices = [
     "codexhost third-party notices",
     "",
-    "Node.js 24.13.1",
+    "Node.js 24.22.1",
     "License: see licenses/Node.js-LICENSE.txt",
     "",
   ];
   for (const dependency of runtimeLicenses) {
-    const dependencyRoot = path.join(root, "node_modules", dependency.packageName);
+    const dependencyRoot = resolveRuntimeDependencyRoot(root, dependency);
     const manifest = packageManifest(
       JSON.parse(await readFile(path.join(dependencyRoot, "package.json"), "utf8")),
       dependency.packageName,
@@ -256,6 +322,16 @@ export async function writeThirdPartyNotices(root, payloadRoot) {
     "License text: licenses/create-dmg-background-LICENSE.txt",
     "",
   );
+  await copyReleaseFile(
+    path.join(root, "scripts/release/licenses/desktop-screenshot-NOTICES.txt"),
+    path.join(licensesDirectory, "DesktopScreenshot-NOTICES.txt"),
+    "desktop screenshot native dependency notices",
+  );
+  notices.push(
+    "Desktop screenshot native dependencies (Windows/macOS)",
+    "License and copyright texts: licenses/DesktopScreenshot-NOTICES.txt",
+    "",
+  );
   await writeFile(
     path.join(payloadRoot, "THIRD_PARTY_NOTICES.txt"),
     `${notices.join("\n").trimEnd()}\n`,
@@ -265,21 +341,31 @@ export async function writeThirdPartyNotices(root, payloadRoot) {
 
 export function expectedPayloadPaths(target) {
   const paths = [
+    ...expectedWebPaths(target),
     `bin/codexhost${target.executableSuffix}`,
     `libexec/codexhost-shim${target.executableSuffix}`,
-    ...(target.hostPlatform === "win32" ? ["libexec/codexhost-node-repl.exe"] : []),
+    ...(target.hostPlatform === "win32"
+      ? ["libexec/codexhost-node-repl.exe", "libexec/codexhost-screenshot.exe"]
+      : []),
+    ...(target.hostPlatform === "darwin"
+      ? MACOS_SHELL_BUNDLE_PATHS
+      : target.hostPlatform === "linux"
+        ? []
+        : [`libexec/codexhost-shell${target.executableSuffix}`]),
     `libexec/codexhost-updater${target.executableSuffix}`,
     `runtime/node${target.executableSuffix}`,
     "app/codexhost-distribution.json",
     "app/console-server.mjs",
     "app/console-web.js",
     "app/desktop-controller.mjs",
+    "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
     ...preinstalledHarnessPluginPaths(),
     "licenses/Node.js-LICENSE.txt",
     "licenses/Copilot-SDK-LICENSE.txt",
     "licenses/Koffi-LICENSE.txt",
+    "licenses/lossless-json-LICENSE.md",
     "licenses/VSCode-JSONRPC-LICENSE.txt",
     "licenses/Agent-Client-Protocol-SDK-LICENSE.txt",
     "licenses/Anthropic-SDK-LICENSE.txt",
@@ -290,13 +376,17 @@ export function expectedPayloadPaths(target) {
     "licenses/OpenCode-v2-Client-LICENSE.txt",
     "licenses/Qoder-Agent-SDK-LICENSE.txt",
     "licenses/QoderCN-Agent-SDK-LICENSE.txt",
+    "licenses/Qwen-Code-SDK-LICENSE.txt",
     "licenses/Cordis-LICENSE.txt",
     "licenses/Cosmokit-LICENSE.txt",
     "licenses/diff-LICENSE.txt",
+    "licenses/entities-LICENSE.txt",
     "licenses/lucide-LICENSE.txt",
+    "licenses/parse5-LICENSE.txt",
     "licenses/tailwindcss-LICENSE.txt",
     "licenses/ws-LICENSE.txt",
     "licenses/zod-LICENSE.txt",
+    "licenses/DesktopScreenshot-NOTICES.txt",
     "THIRD_PARTY_NOTICES.txt",
   ];
   if (target.hostPlatform === "win32") {
@@ -327,12 +417,24 @@ export async function validatePayload({ payloadRoot, target, root }) {
   const files = await walkFiles(payloadRoot);
   const actual = files.map((file) => file.relative).sort();
   const missing = expected.filter((relative) => !actual.includes(relative));
-  const extra = actual.filter((relative) => !expected.includes(relative));
+  const extra = actual.filter(
+    (relative) =>
+      !expected.includes(relative) &&
+      !isWebResource(relative, target) &&
+      !isHostChunk(relative) &&
+      !isPreinstalledHarnessPluginSharedChunk(relative),
+  );
   if (missing.length > 0)
     throw new Error(`release Payload is missing files: ${missing.join(", ")}`);
   if (extra.length > 0) {
     throw new Error(`release Payload contains non-allowlist files: ${extra.join(", ")}`);
   }
+  await validateHostChunks(payloadRoot, actual);
+  await validatePreinstalledHarnessPluginSharedChunks({
+    rootDirectory: payloadRoot,
+    actualFiles: actual,
+    label: "release Payload",
+  });
 
   for (const file of files.filter((entry) => /\.(?:js|md|mjs|txt)$/u.test(entry.relative))) {
     const text = await readFile(file.absolute, "utf8");
@@ -342,6 +444,7 @@ export async function validatePayload({ payloadRoot, target, root }) {
         "app/console-server.mjs",
         "app/console-web.js",
         "app/desktop-controller.mjs",
+        "app/desktop-mcp-client.mjs",
         "app/renderer-extension.js",
       ].includes(file.relative)
     ) {
@@ -397,6 +500,12 @@ export async function prepareReleasePayload({ target, root = repositoryRoot }) {
       "release Desktop tool proxy",
       true,
     );
+    await copyReleaseFile(
+      path.join(rustOutput, "codexhost-screenshot.exe"),
+      path.join(payloadRoot, "libexec", "codexhost-screenshot.exe"),
+      "release Desktop screenshot helper",
+      true,
+    );
   }
   await copyReleaseFile(
     path.join(rustOutput, `codexhost-updater${target.executableSuffix}`),
@@ -404,6 +513,33 @@ export async function prepareReleasePayload({ target, root = repositoryRoot }) {
     "release Updater",
     true,
   );
+  const shellOutput = path.join(
+    root,
+    "apps",
+    "desktop-shell",
+    "src-tauri",
+    "target",
+    target.rustTarget,
+    "release",
+  );
+  if (target.hostPlatform === "darwin") {
+    await stageMacosShellBundle({
+      sourceExecutable: path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+      iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
+      destinationRoot: payloadRoot,
+      version,
+    });
+  } else if (target.hostPlatform === "linux") {
+    stripLinuxDebugInfo({ packageRoot: payloadRoot });
+    verifyLinuxGlibcBaseline({ packageRoot: payloadRoot });
+  } else {
+    await copyReleaseFile(
+      path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+      path.join(payloadRoot, "libexec", `codexhost-shell${target.executableSuffix}`),
+      "release Desktop shell",
+      true,
+    );
+  }
 
   await runCommand(
     {
@@ -466,6 +602,7 @@ export async function prepareReleasePayload({ target, root = repositoryRoot }) {
     cacheDirectory: path.join(root, ".codexhost", "release-cache", "node"),
   });
   await extractNodeRuntime({ target, archivePath, payloadRoot });
+  await runCommand(webBuildCommand(path.join(payloadRoot, "app"), target), root);
   await writeThirdPartyNotices(root, payloadRoot);
   await validatePayload({ payloadRoot, target, root });
   return { version, installerVersion, outputRoot, payloadRoot };
@@ -476,18 +613,60 @@ async function requireNonEmptyArtifact(artifactPath) {
   if (metadata.size === 0) throw new Error(`release artifact is empty: ${artifactPath}`);
 }
 
+export function releaseArtifactExtension(target) {
+  if (target.hostPlatform === "darwin") return ".dmg";
+  if (target.hostPlatform === "win32") return ".exe";
+  return ".tar.gz";
+}
+
+// The archive holds one versioned top-level directory, so extraction never spills into the
+// destination; the Updater relies on that single root when it stages an update.
+export function linuxArchiveCommand({ payloadRoot, artifactPath, rootName }) {
+  return {
+    label: "Linux archive packaging",
+    command: "tar",
+    args: [
+      "--create",
+      "--gzip",
+      "--file",
+      artifactPath,
+      "--sort=name",
+      "--owner=0",
+      "--group=0",
+      "--numeric-owner",
+      "--directory",
+      path.dirname(payloadRoot),
+      `--transform=s,^${path.basename(payloadRoot)},${rootName},`,
+      path.basename(payloadRoot),
+    ],
+  };
+}
+
 export async function packageReleaseTarget({ target, root = repositoryRoot }) {
   const prepared = await prepareReleasePayload({ target, root });
-  const extension = target.hostPlatform === "darwin" ? ".dmg" : ".exe";
-  const artifactBase = path.join(prepared.outputRoot, `codexhost-${prepared.version}-${target.id}`);
-  const artifactPath = `${artifactBase}${extension}`;
+  const artifactName = `codexhost-${prepared.version}-${target.id}`;
+  const artifactBase = path.join(prepared.outputRoot, artifactName);
+  const artifactPath = `${artifactBase}${releaseArtifactExtension(target)}`;
   const priorExtensions =
-    target.hostPlatform === "darwin" ? [".app.zip", ".dmg"] : [".msi", ".exe"];
+    target.hostPlatform === "darwin"
+      ? [".app.zip", ".dmg"]
+      : target.hostPlatform === "win32"
+        ? [".msi", ".exe"]
+        : [".tar.gz"];
   await Promise.all(
     priorExtensions.map((suffix) => rm(`${artifactBase}${suffix}`, { force: true })),
   );
 
-  if (target.hostPlatform === "darwin") {
+  if (target.hostPlatform === "linux") {
+    await runCommand(
+      linuxArchiveCommand({
+        payloadRoot: prepared.payloadRoot,
+        artifactPath,
+        rootName: artifactName,
+      }),
+      root,
+    );
+  } else if (target.hostPlatform === "darwin") {
     await runCommand(
       {
         label: "macOS DMG packaging",

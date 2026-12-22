@@ -5,7 +5,12 @@ import {
   type RemoteHostInstallOptions,
   uninstallRemoteHost,
 } from "./remote-host-install.js";
-import { inspectRemoteHost, startRemoteHost, stopRemoteHost } from "./remote-host-lifecycle.js";
+import {
+  inspectRemoteHost,
+  restartRemoteHost,
+  startRemoteHost,
+  stopRemoteHost,
+} from "./remote-host-lifecycle.js";
 
 interface RemoteCliResources {
   nodePath?: string;
@@ -14,7 +19,7 @@ interface RemoteCliResources {
 }
 
 function parseRemoteCliArguments(arguments_: readonly string[]): {
-  command: "install" | "start" | "stop" | "status" | "uninstall" | "help";
+  command: "install" | "start" | "stop" | "restart" | "status" | "uninstall" | "help";
   options: RemoteHostInstallOptions;
 } {
   const command = arguments_[0];
@@ -25,6 +30,7 @@ function parseRemoteCliArguments(arguments_: readonly string[]): {
     command !== "install" &&
     command !== "start" &&
     command !== "stop" &&
+    command !== "restart" &&
     command !== "status" &&
     command !== "uninstall"
   ) {
@@ -37,8 +43,22 @@ function parseRemoteCliArguments(arguments_: readonly string[]): {
     const value = arguments_[index + 1];
     if (!value) throw new Error(`${argument} requires a value`);
     switch (argument) {
+      case "--native-host":
+        if (command !== "install" || (value !== "ssh" && value !== "shared"))
+          throw new Error("Use remote install --native-host ssh|shared");
+        options.nativeHost = value;
+        break;
+      case "--session":
+        if (command !== "install" || (value !== "ssh" && value !== "desktop")) {
+          throw new Error("Use remote install --session ssh|desktop");
+        }
+        options.executionSession = value;
+        break;
       case "--install-root":
         options.installRoot = value;
+        break;
+      case "--shared-data":
+        options.sharedDataDirectory = value;
         break;
       case "--profile":
         options.profilePath = value;
@@ -78,13 +98,15 @@ export async function runRemoteHostCli(input: {
       output.write(
         [
           "usage:",
-          "  codexhost remote install [--stock-codex PATH]",
+          "  codexhost remote install [--stock-codex PATH] [--shared-data DIRECTORY] [--session ssh|desktop] [--native-host ssh|shared]",
           "  codexhost remote start",
           "  codexhost remote stop",
+          "  codexhost remote restart",
           "  codexhost remote status",
           "  codexhost remote uninstall",
           "",
           "Installs and manages a headless codexhost Remote Host for SSH sessions.",
+          "On macOS, --session desktop uses the logged-in desktop keychain. Locking the screen is supported; logging out stops its tasks.",
         ].join("\n") + "\n",
       );
       return 0;
@@ -101,6 +123,11 @@ export async function runRemoteHostCli(input: {
     }
     if (parsed.command === "stop") {
       const result = await stopRemoteHost(options);
+      output.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    if (parsed.command === "restart") {
+      const result = await restartRemoteHost(options);
       output.write(`${JSON.stringify(result, null, 2)}\n`);
       return 0;
     }

@@ -17,8 +17,7 @@ use std::time::Duration;
 use codexhost_platform::{DesktopIdentity, DesktopInstallation, node_entrypoint_path};
 use serde_json::{Value, json};
 
-use crate::desktop_attachment::endpoint_ready;
-use crate::runtime_instance::{default_descriptor_path, read_descriptor};
+use crate::runtime_instance::default_descriptor_path;
 
 /// `0` disables starting, opening, and announcing the console during launch.
 pub const CONSOLE_ENV: &str = "CODEXHOST_CONSOLE";
@@ -38,7 +37,7 @@ pub struct ConsoleCommand {
 /// How a launch shows the console once its outcome is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presentation {
-    /// Installer launches (Finder, Start Menu) open the default browser.
+    /// Graphical launches open the default browser only for recovery.
     Browser,
     /// Terminal launches (`launch`, used by npm and `npm start`) print the address.
     Print,
@@ -69,20 +68,28 @@ fn node_command(command: &ConsoleCommand) -> Result<Command, Box<dyn Error>> {
     let launcher = env::current_exe()?.canonicalize()?;
     let mut process = Command::new(&command.node);
     process
-        // Suppress only the experimental proxy notice, not other diagnostics.
-        .arg("--disable-warning=UNDICI-EHPA")
+        // Suppress only the experimental proxy notice and trust system CAs.
+        .args(crate::NODE_RUNTIME_ARGS)
         .arg(node_entrypoint_path(&command.console_server))
         .env(LAUNCHER_EXECUTABLE_ENV, &launcher)
+        // The console checks and downloads updates itself when no Host is running.
+        .envs(codexhost_platform::proxy_environment())
         .stdin(Stdio::null());
+    if crate::installation_layout::is_source_checkout_build(&launcher) {
+        for (key, _) in env::vars_os() {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            if crate::NPM_UPDATE_RUNTIME_ENV.contains(&upper.as_str()) {
+                process.env_remove(key);
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     codexhost_platform::configure_background_command(&mut process);
     Ok(process)
 }
 
-/// Starts the console as part of this launch. A terminal launch starts it in
-/// the background; an installer launch waits for it and opens it before Codex
-/// Desktop starts. Resources that do not exist are ignored, so a broken
-/// installation still reports its launch error.
+/// Starts the Console in the background without presenting it. Missing Console
+/// resources do not replace the original launch error.
 pub fn start_for_launch(command: ConsoleCommand) {
     if !console_enabled(env::var_os(CONSOLE_ENV)) || !command.console_server.is_file() {
         return;
@@ -90,38 +97,30 @@ pub fn start_for_launch(command: ConsoleCommand) {
     let Some(presentation) = PRESENTATION.lock().ok().and_then(|slot| *slot) else {
         return;
     };
+    // Spawn before returning so even a launch that only activates an existing
+    // window cannot exit before the background ensure process starts.
+    let ensure = node_command(&command)
+        .ok()
+        .and_then(|mut process| {
+            process
+                .arg("ensure")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        })
+        .map(|mut child| {
+            thread::spawn(move || {
+                let _ = child.wait();
+            })
+        });
     if let Ok(mut slot) = LAUNCH_CONSOLE.lock() {
         *slot = Some(LaunchConsole {
-            command: command.clone(),
+            command,
             presentation,
-            ensure: None,
+            ensure,
             shown: false,
         });
-    }
-    let ensure = thread::spawn(move || {
-        let Ok(mut process) = node_command(&command) else {
-            return;
-        };
-        let Ok(output) = process.arg("ensure").stderr(Stdio::null()).output() else {
-            return;
-        };
-        // A terminal launch prints the address as soon as the console serves,
-        // instead of after Codex Desktop becomes ready.
-        if presentation == Presentation::Print
-            && output.status.success()
-            && let Some(url) = parse_console_url(&output.stdout)
-        {
-            print_once(&url);
-        }
-    });
-    if let Ok(mut slot) = LAUNCH_CONSOLE.lock()
-        && let Some(console) = slot.as_mut()
-    {
-        console.ensure = Some(ensure);
-    }
-    // An installer launch shows the console first, then starts Codex Desktop.
-    if presentation == Presentation::Browser {
-        show(None);
     }
 }
 
@@ -132,19 +131,6 @@ fn parse_console_url(stdout: &[u8]) -> Option<String> {
         .find_map(|line| line.strip_prefix(CONSOLE_URL_PREFIX))
         .map(|url| url.trim().to_owned())
         .filter(|url| crate::validate_loopback_root_url(url).is_ok())
-}
-
-fn print_once(url: &str) {
-    let Ok(mut slot) = LAUNCH_CONSOLE.lock() else {
-        return;
-    };
-    let Some(console) = slot.as_mut() else {
-        return;
-    };
-    if !console.shown {
-        console.shown = true;
-        print_url(url);
-    }
 }
 
 /// Separated by a blank line from what the npm wrapper printed before it.
@@ -162,24 +148,62 @@ fn console_url(command: &ConsoleCommand) -> Result<String, Box<dyn Error>> {
     parse_console_url(&output.stdout).ok_or_else(|| "codexhost console returned no address".into())
 }
 
-/// Shows the console for this launch's outcome. A terminal launch prints the
-/// address. An installer launch already opened the console before starting
-/// Codex Desktop; it opens the overview again only for a problem (`reason`),
-/// and after a successful start watches for a persistent Codex UI integration
-/// failure.
+/// Presents the console address or browser overview only for launch failures.
 pub fn show_for_launch(reason: Option<&str>) -> bool {
-    if reason.is_none() && launch_presentation() == Some(Presentation::Browser) {
+    let shown = show(reason);
+    crate::services::finish_launch(presentation() == Some(Presentation::Print));
+    if reason.is_none()
+        && LAUNCH_CONSOLE.lock().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|console| console.presentation == Presentation::Browser)
+        })
+    {
         watch_integration();
-        return true;
     }
-    show(reason)
+    shown
 }
 
-fn launch_presentation() -> Option<Presentation> {
-    LAUNCH_CONSOLE
-        .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().map(|console| console.presentation))
+/// Stops the loopback console after a managed Desktop session ends, unless
+/// independent Host or Web services still use it. Failure paths that call
+/// [`show_for_launch`] leave the console up for diagnostics and skip this.
+pub fn stop_for_launch() {
+    stop_for_launch_in(crate::startup_record::data_directory().as_deref());
+}
+
+fn stop_for_launch_in(data: Option<&Path>) {
+    let command = {
+        let Ok(mut slot) = LAUNCH_CONSOLE.lock() else {
+            return;
+        };
+        let Some(console) = slot.take() else {
+            return;
+        };
+        if let Some(ensure) = console.ensure {
+            let _ = ensure.join();
+        }
+        console.command
+    };
+    if data.is_some_and(|data| {
+        crate::host_service::current_runtime(data).is_some()
+            || crate::web_service::owner(data)
+                .ok()
+                .flatten()
+                .is_some_and(|owner| owner.web_running().unwrap_or(false))
+    }) {
+        return;
+    }
+    let Ok(mut process) = node_command(&command) else {
+        return;
+    };
+    let _ = process
+        .arg("stop")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn presentation() -> Option<Presentation> {
+    PRESENTATION.lock().ok().and_then(|slot| *slot)
 }
 
 /// Opens the console once if the Desktop Controller of this launch reports a
@@ -231,6 +255,12 @@ fn integration_failing(document: &Value, launch_started_ms: u64, now_ms: u64) ->
 }
 
 fn show(reason: Option<&str>) -> bool {
+    show_with(reason, |url| {
+        codexhost_platform::open_external_url(url).is_ok()
+    })
+}
+
+fn show_with(reason: Option<&str>, open: impl FnOnce(&str) -> bool) -> bool {
     let (command, presentation, ensure) = {
         let Ok(mut slot) = LAUNCH_CONSOLE.lock() else {
             return false;
@@ -238,10 +268,12 @@ fn show(reason: Option<&str>) -> bool {
         let Some(console) = slot.as_mut() else {
             return false;
         };
-        if console.shown && reason.is_none() {
+        if reason.is_none() {
+            return false;
+        }
+        if console.shown && console.presentation == Presentation::Print {
             return true;
         }
-        console.shown = true;
         (
             console.command.clone(),
             console.presentation,
@@ -258,13 +290,20 @@ fn show(reason: Option<&str>) -> bool {
             return false;
         }
     };
-    match presentation {
-        Presentation::Browser => codexhost_platform::open_external_url(&url).is_ok(),
+    let shown = match presentation {
+        Presentation::Browser => open(&url),
         Presentation::Print => {
             print_url(&url);
             true
         }
+    };
+    if shown
+        && let Ok(mut slot) = LAUNCH_CONSOLE.lock()
+        && let Some(console) = slot.as_mut()
+    {
+        console.shown = true;
     }
+    shown
 }
 
 /// Runs a foreground console command (open or update).
@@ -287,15 +326,31 @@ pub fn console_command_for(node: &Path, host_runtime: &Path, installed: &Path) -
     }
 }
 
+pub fn uses_npm_distribution(console_server: &Path) -> bool {
+    std::fs::read(console_server.with_file_name("codexhost-distribution.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|metadata| metadata["schemaVersion"] == 1 && metadata["distribution"] == "npm")
+}
+
 fn desktop_json(installation: &DesktopInstallation, process_ids: &[u32]) -> Value {
     let (platform, identity) = match &installation.identity {
         DesktopIdentity::WindowsPackage {
             package_name,
             package_family_name,
-            ..
+            appx_activation,
         } => (
             "windows",
-            json!({ "packageName": package_name, "packageFamilyName": package_family_name }),
+            json!({
+                "packageName": package_name,
+                "packageFamilyName": package_family_name,
+                "appxActivation": appx_activation.as_ref().map(|identity| {
+                    json!({
+                        "packageFullName": identity.package_full_name,
+                        "appUserModelId": identity.app_user_model_id,
+                    })
+                }),
+            }),
         ),
         DesktopIdentity::MacOsBundle { bundle_identifier } => {
             ("macos", json!({ "bundleIdentifier": bundle_identifier }))
@@ -323,14 +378,30 @@ fn runtime_json() -> Value {
     let Ok(descriptor_path) = default_descriptor_path() else {
         return json!({ "descriptorPath": null, "running": false, "launcherPid": null });
     };
-    let descriptor = read_descriptor(&descriptor_path).ok().flatten();
-    let running = descriptor.as_ref().is_some_and(|descriptor| {
-        endpoint_ready(descriptor.control_port, Duration::from_millis(300))
-    });
+    let Some(data) = crate::startup_record::data_directory() else {
+        return json!({
+            "descriptorPath": descriptor_path.display().to_string(),
+            "running": false,
+            "launcherPid": null,
+        });
+    };
+    runtime_json_at(&descriptor_path, &data)
+}
+
+fn runtime_json_at(descriptor_path: &Path, data: &Path) -> Value {
+    #[cfg(unix)]
+    let launcher_pid = crate::desktop_lifecycle::launcher_pid_for_inspect(descriptor_path, data)
+        .ok()
+        .flatten();
+    #[cfg(not(unix))]
+    let launcher_pid = crate::desktop_attachment::managed_processes_at(descriptor_path, data)
+        .ok()
+        .flatten()
+        .map(|(launcher, _)| launcher.id);
     json!({
         "descriptorPath": descriptor_path.display().to_string(),
-        "running": running,
-        "launcherPid": descriptor.as_ref().filter(|_| running).map(|descriptor| descriptor.launcher_pid),
+        "running": launcher_pid.is_some(),
+        "launcherPid": launcher_pid,
     })
 }
 
@@ -358,9 +429,28 @@ pub fn inspect_json(
     }))
 }
 
+pub fn stop(command: &ConsoleCommand) -> Result<bool, Box<dyn Error>> {
+    if !command.console_server.is_file() {
+        return Ok(false);
+    }
+    let status = node_command(command)?.arg("stop").status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(3) => Ok(false),
+        _ => Err("Console shutdown failed".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::sync::Mutex;
+
+    /// Launch console helpers share process-wide statics; serialize the unix
+    /// tests that mutate them so parallel `cargo test` workers do not race.
+    #[cfg(unix)]
+    static LAUNCH_TEST_GATE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn console_node_suppresses_only_the_experimental_proxy_warning() {
@@ -371,14 +461,65 @@ mod tests {
         .expect("console command");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["--disable-warning=UNDICI-EHPA", "console-server.mjs"]
+            [
+                "--disable-warning=UNDICI-EHPA",
+                "--use-system-ca",
+                "console-server.mjs",
+            ]
         );
+    }
+
+    #[test]
+    fn source_checkout_console_strips_all_npm_update_runtime_variables() {
+        const CHILD: &str = "CODEXHOST_TEST_SOURCE_CONSOLE_NPM_ENV";
+        let executable = env::current_exe().unwrap();
+        if env::var_os(CHILD).is_some() {
+            let command = node_command(&ConsoleCommand {
+                node: PathBuf::from("node"),
+                console_server: PathBuf::from("console-server.mjs"),
+            })
+            .expect("console command");
+            for key in crate::NPM_UPDATE_RUNTIME_ENV {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(name, value)| name == key && value.is_none()),
+                    "source checkout console must strip {key}"
+                );
+            }
+            return;
+        }
+
+        let root = env::temp_dir().join(format!("codexhost-source-console-{}", std::process::id()));
+        let child = root
+            .join("target/debug")
+            .join(executable.file_name().unwrap());
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::copy(&executable, &child).unwrap();
+        let mut command = Command::new(&child);
+        command
+            .args([
+                "--exact",
+                "console::tests::source_checkout_console_strips_all_npm_update_runtime_variables",
+            ])
+            .env(CHILD, "1")
+            .env(crate::NPM_NODE_PATH_ENV, root.join("node"))
+            .env(crate::NPM_CLI_PATH_ENV, root.join("npm-cli.js"))
+            .env(crate::NPM_LAUNCHER_PATH_ENV, root.join("codexhost.js"))
+            .env(crate::NPM_PACKAGE_ROOT_ENV, root.join("package"));
+        let status = crate::tests::status_retrying_busy(&mut command);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(status.unwrap().success());
     }
 
     #[cfg(unix)]
     #[test]
-    fn terminal_launch_uses_the_address_from_ensure_without_asking_again() {
+    fn launch_only_presents_console_for_failures_in_terminal_and_browser() {
         use std::os::unix::fs::PermissionsExt;
+
+        let _gate = LAUNCH_TEST_GATE.lock().expect("launch test gate");
+        *PRESENTATION.lock().expect("presentation") = None;
+        *LAUNCH_CONSOLE.lock().expect("console state") = None;
 
         let root = env::temp_dir().join(format!("codexhost-console-early-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("create fixture");
@@ -389,7 +530,105 @@ mod tests {
         std::fs::write(
             &node,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\nif [ \"$3\" = ensure ]; then echo 'codexhost console: http://127.0.0.1:4399/'; fi\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$4\" >> '{}'\nif [ \"$4\" = ensure ] || [ \"$4\" = open ]; then echo 'codexhost console: http://127.0.0.1:4399/'; fi\n",
+                calls.display()
+            ),
+        )
+        .expect("fake Node");
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755))
+            .expect("make executable");
+
+        set_presentation(Presentation::Print);
+        let command = ConsoleCommand {
+            node,
+            console_server,
+        };
+        start_for_launch(command.clone());
+        let ensure = LAUNCH_CONSOLE
+            .lock()
+            .expect("console state")
+            .as_mut()
+            .and_then(|console| console.ensure.take())
+            .expect("ensure started");
+        ensure.join().expect("ensure finished");
+        assert!(!show(None));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "ensure\n");
+        assert!(show(Some("startup-failure")));
+        assert!(show(Some("startup-failure")));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "ensure\nopen\n");
+
+        std::fs::remove_file(&calls).unwrap();
+        set_presentation(Presentation::Browser);
+        start_for_launch(command);
+        assert!(!show_with(None, |_| panic!(
+            "normal launch must not open a browser"
+        )));
+        for reason in ["startup-failure", "integration-failure"] {
+            assert!(show_with(Some(reason), |url| {
+                assert_eq!(url, "http://127.0.0.1:4399/");
+                true
+            }));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "ensure\nopen\nopen\n"
+        );
+        assert!(
+            !show_with(Some("startup-failure"), |_| false),
+            "an earlier successful open must not hide a later browser failure on Windows"
+        );
+        std::fs::remove_dir_all(&root).expect("remove fixture");
+    }
+
+    #[cfg(unix)]
+    fn assert_stop_for_launch(service: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _gate = LAUNCH_TEST_GATE.lock().expect("launch test gate");
+        *PRESENTATION.lock().expect("presentation") = None;
+        *LAUNCH_CONSOLE.lock().expect("console state") = None;
+
+        let root = env::temp_dir().join(format!(
+            "codexhost-console-stop-{service}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let live = codexhost_platform::process_snapshot(std::process::id()).expect("fixture owner");
+        let mut web = (service == "web").then(|| {
+            Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("Web fixture child")
+        });
+        if service != "none" {
+            let record = json!({
+                "pid": live.id,
+                "started_at_micros": live.started_at_micros + u64::from(service == "stale"),
+                "executable": live.executable,
+                "runtime": env::current_exe().expect("fixture runtime"),
+                "version": env!("CARGO_PKG_VERSION"),
+                "web_pid": web.as_ref().map(|child| child.id()).unwrap_or(live.id),
+                "address": "http://127.0.0.1:4398/",
+                "loginUrl": "http://127.0.0.1:4398/",
+            });
+            for file in ["shared-host-ready.json", "web-service-ready.json"] {
+                if service == "stale"
+                    || (service == "host" && file == "shared-host-ready.json")
+                    || (service == "web" && file == "web-service-ready.json")
+                {
+                    std::fs::write(root.join(file), serde_json::to_vec(&record).unwrap())
+                        .expect("service fixture");
+                }
+            }
+        }
+        let console_server = root.join("console-server.mjs");
+        std::fs::write(&console_server, "fixture").expect("console entry");
+        let calls = root.join("calls");
+        let node = root.join("node");
+        std::fs::write(
+            &node,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$4\" >> '{}'\nif [ \"$4\" = ensure ]; then echo 'codexhost console: http://127.0.0.1:4399/'; fi\n",
                 calls.display()
             ),
         )
@@ -409,18 +648,52 @@ mod tests {
             .and_then(|console| console.ensure.take())
             .expect("ensure started");
         ensure.join().expect("ensure finished");
-        let shown_early = LAUNCH_CONSOLE
+        stop_for_launch_in(Some(&root));
+        if let Some(child) = web.as_mut() {
+            child.kill().expect("stop Web fixture child");
+            child.wait().expect("reap Web fixture child");
+        }
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        let cleared = LAUNCH_CONSOLE
             .lock()
             .expect("console state")
             .as_ref()
-            .is_some_and(|console| console.shown);
-        let shown_at_ready = show_for_launch(None);
-        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+            .is_none();
         std::fs::remove_dir_all(&root).expect("remove fixture");
 
-        assert!(shown_early);
-        assert!(shown_at_ready);
-        assert_eq!(calls, "ensure\n");
+        assert!(cleared);
+        assert_eq!(
+            calls,
+            if service == "host" || service == "web" {
+                "ensure\n"
+            } else {
+                "ensure\nstop\n"
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_for_launch_asks_the_console_to_stop_without_services() {
+        assert_stop_for_launch("none");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_for_launch_ignores_stale_service_records() {
+        assert_stop_for_launch("stale");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_for_launch_preserves_console_for_shared_host() {
+        assert_stop_for_launch("host");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_for_launch_preserves_console_for_web() {
+        assert_stop_for_launch("web");
     }
 
     #[test]
@@ -504,5 +777,117 @@ mod tests {
         assert_eq!(document["schemaVersion"], 1);
         assert!(document["desktop"].is_null());
         assert_eq!(document["desktopError"], "Codex Desktop was not found");
+    }
+
+    #[test]
+    fn runtime_inspect_ignores_an_unrelated_listener_for_a_stale_descriptor() {
+        use std::net::TcpListener;
+
+        let root = env::temp_dir().join(format!(
+            "codexhost-runtime-inspect-{}-{}",
+            std::process::id(),
+            crate::runtime_instance::random_nonce().expect("fixture nonce")
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create data fixture");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind unrelated listener");
+        let descriptor_path = root.join("desktop-runtime-v1.json");
+        let descriptor = crate::runtime_instance::RuntimeDescriptor::new(
+            u32::MAX,
+            listener.local_addr().expect("listener address").port(),
+            crate::runtime_instance::random_nonce().expect("descriptor nonce"),
+        )
+        .expect("stale descriptor");
+        crate::runtime_instance::write_descriptor(&descriptor_path, &descriptor)
+            .expect("write stale descriptor");
+
+        let document = runtime_json_at(&descriptor_path, &data);
+
+        drop(listener);
+        std::fs::remove_dir_all(&root).expect("remove fixture");
+        assert_eq!(document["running"], false);
+        assert!(document["launcherPid"].is_null());
+    }
+
+    #[test]
+    fn desktop_json_serializes_windows_package_with_and_without_appx_activation() {
+        use codexhost_platform::WindowsAppxActivationIdentity;
+
+        let msix_installation = DesktopInstallation {
+            identity: DesktopIdentity::WindowsPackage {
+                package_name: "OpenAI.Codex".into(),
+                package_family_name: "OpenAI.Codex_2p2nqsd0c76g0".into(),
+                appx_activation: Some(WindowsAppxActivationIdentity {
+                    package_full_name: "OpenAI.Codex_26.1021.2667.0_x64__2p2nqsd0c76g0".into(),
+                    app_user_model_id: "OpenAI.Codex_2p2nqsd0c76g0!App".into(),
+                }),
+            },
+            version: "26.1021.2667.0".into(),
+            build: "26.1021.2667.0".into(),
+            asar_integrity: "sha256:abc".into(),
+            install_root: PathBuf::from("C:\\Program Files\\WindowsApps\\OpenAI.Codex"),
+            desktop_launcher: PathBuf::from(
+                "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\ChatGPT.exe",
+            ),
+            desktop_executable: PathBuf::from(
+                "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\ChatGPT.exe",
+            ),
+            packaged_codex_cli: PathBuf::from(
+                "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\resources\\codex.exe",
+            ),
+            executable_codex_cli: PathBuf::from(
+                "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\resources\\codex.exe",
+            ),
+        };
+        let msix_json = desktop_json(&msix_installation, &[1234]);
+        assert_eq!(msix_json["platform"], "windows");
+        assert_eq!(msix_json["identity"]["packageName"], "OpenAI.Codex");
+        assert_eq!(
+            msix_json["identity"]["packageFamilyName"],
+            "OpenAI.Codex_2p2nqsd0c76g0"
+        );
+        assert_eq!(
+            msix_json["identity"]["appxActivation"]["packageFullName"],
+            "OpenAI.Codex_26.1021.2667.0_x64__2p2nqsd0c76g0"
+        );
+        assert_eq!(
+            msix_json["identity"]["appxActivation"]["appUserModelId"],
+            "OpenAI.Codex_2p2nqsd0c76g0!App"
+        );
+
+        let portable_installation = DesktopInstallation {
+            identity: DesktopIdentity::WindowsPackage {
+                package_name: "OpenAI.Codex".into(),
+                package_family_name: "OpenAI.Codex_portable".into(),
+                appx_activation: None,
+            },
+            version: "26.1021.3705.0".into(),
+            build: "26.1021.3705.0".into(),
+            asar_integrity: "sha256:def".into(),
+            install_root: PathBuf::from("E:\\Develop\\codex\\versions\\current"),
+            desktop_launcher: PathBuf::from(
+                "E:\\Develop\\codex\\versions\\current\\app\\ChatGPT.exe",
+            ),
+            desktop_executable: PathBuf::from(
+                "E:\\Develop\\codex\\versions\\current\\app\\ChatGPT.exe",
+            ),
+            packaged_codex_cli: PathBuf::from(
+                "E:\\Develop\\codex\\versions\\current\\app\\resources\\codex.exe",
+            ),
+            executable_codex_cli: PathBuf::from(
+                "E:\\Develop\\codex\\versions\\current\\app\\resources\\codex.exe",
+            ),
+        };
+        let portable_json = desktop_json(&portable_installation, &[]);
+        assert_eq!(portable_json["platform"], "windows");
+        assert_eq!(portable_json["identity"]["packageName"], "OpenAI.Codex");
+        assert_eq!(
+            portable_json["identity"]["packageFamilyName"],
+            "OpenAI.Codex_portable"
+        );
+        assert_eq!(
+            portable_json["identity"].get("appxActivation"),
+            Some(&Value::Null)
+        );
     }
 }

@@ -13,8 +13,11 @@ import { CursorTransport, type CursorCallbacks } from "../src/transport.js";
 import { cursorModelRef, cursorCatalog, cursorNativeModel } from "../src/models.js";
 import { CursorInteractions } from "../src/interactions.js";
 import { cursorSnapshot } from "../src/projection.js";
+import * as forkSupport from "../src/fork-support.js";
 
-const native = vi.hoisted(() => ({ turns: [] as Array<{ id: string; text: string }> }));
+const native = vi.hoisted(() => ({
+  turns: [] as Array<{ id: string; text: string; notification?: true; rewindRoot?: string }>,
+}));
 vi.mock("../src/native-history.js", () => ({
   readCursorNativeTurns: () => structuredClone(native.turns),
   readCursorNativeHistory: () => ({
@@ -135,9 +138,41 @@ describe("Cursor native configuration", () => {
       clock.mockReturnValue(7 * 24 * 60 * 60_000);
       await adapter.inspect();
       expect(open).toHaveBeenCalledTimes(1);
-      await adapter.inspect({ refresh: true });
+      await adapter.inspect({ cwd: "/project", refresh: true });
       expect(open).toHaveBeenCalledTimes(2);
+      await adapter.inspect();
+      expect(open).toHaveBeenCalledTimes(3);
     } finally {
+      await adapter.close();
+    }
+  });
+  it.each([
+    {
+      label: "ready inspection when probe close fails",
+      openResult: async () => info,
+      expected: { status: "ready" },
+    },
+    {
+      label: "unavailable inspection when both open and close fail",
+      openResult: async () => {
+        throw new Error("Authentication required");
+      },
+      expected: { status: "unavailable", error: { code: "authenticationRequired" } },
+    },
+  ])("preserves $label without emitting unhandledRejection", async ({ openResult, expected }) => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(openResult);
+    vi.spyOn(CursorTransport.prototype, "close").mockRejectedValue(
+      new Error("taskkill failed (code=128, killed=false)"),
+    );
+    const adapter = new CursorAdapter();
+    try {
+      await expect(adapter.inspect({ refresh: true })).resolves.toMatchObject(expected);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
       await adapter.close();
     }
   });
@@ -148,13 +183,15 @@ describe("Cursor native configuration", () => {
       vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
         this: CursorTransport,
       ) {
-        this.replay = native.turns.map((turn) => ({
-          sessionId: info.sessionId,
-          update: {
-            sessionUpdate: "user_message_chunk",
-            content: { type: "text", text: turn.text },
-          },
-        }));
+        vi.spyOn(this, "replay", "get").mockReturnValue(
+          native.turns.map((turn) => ({
+            sessionId: info.sessionId,
+            update: {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: turn.text },
+            },
+          })),
+        );
         return info;
       });
       try {
@@ -179,13 +216,22 @@ describe("Cursor native configuration", () => {
       }
     },
   );
-  it("preserves the complete parameterized native model behind an opaque Host ref", () => {
-    const ref = cursorModelRef("model[effort=high]");
-    expect(ref.id).toMatch(/^[A-Za-z0-9._~-]+$/u);
-    expect(cursorNativeModel(info, ref.id)).toBe("model[effort=high]");
-    expect(() => cursorNativeModel(info, "unknown")).toThrow();
-    expect(cursorCatalog(info).thinkingOptions).toEqual([]);
-  });
+  it.each(["model[effort=high]", "系列/模型.v1~高[effort=high]"])(
+    "preserves the complete parameterized native model behind an opaque Host ref: %s",
+    (value) => {
+      const selected = structuredClone(info);
+      const model = selected.configOptions?.find((option) => option.id === "model");
+      if (model?.type !== "select") throw new Error("Expected a Cursor Model selector");
+      model.currentValue = value;
+      model.options = [{ value, name: "Model" }];
+      const catalog = cursorCatalog(selected);
+      if (!catalog.defaultModel) throw new Error("Expected a Cursor Model Ref");
+      expect(catalog.defaultModel.id).toMatch(/^[A-Za-z0-9._~-]+$/u);
+      expect(cursorNativeModel(selected, catalog.defaultModel.id)).toBe(value);
+      expect(() => cursorNativeModel(selected, "unknown")).toThrow();
+      expect(catalog.thinkingOptions).toEqual([]);
+    },
+  );
   it("caches failed inspection without expiry and retries only on explicit refresh", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(0);
     const open = vi
@@ -268,6 +314,82 @@ describe("Cursor turn lifecycle", () => {
     const f = session();
     f.transport.action = async (text) => {
       for (let index = 0; index < count; index++) native.turns.push({ id: randomUUID(), text });
+      return { stopReason: "end_turn" };
+    };
+    await f.session.execute(start);
+    await vi.waitFor(() =>
+      expect(f.output.some((x) => x.kind === "event" && x.event.type === "turn.completed")).toBe(
+        true,
+      ),
+    );
+    await f.session.close();
+    await f.done;
+    expect(f.output).toContainEqual(
+      expect.objectContaining({
+        event: expect.objectContaining({
+          type: "turn.completed",
+          outcome: expect.objectContaining({ status: "failed" }),
+        }),
+      }),
+    );
+  });
+  it.each([true, false])(
+    "keeps prompt identity with notifications (rewind anchor=%s)",
+    async (hasRewindRoot) => {
+      vi.spyOn(forkSupport, "cursorForkAvailable").mockReturnValue(true);
+      const f = session();
+      const notification = (id: string) =>
+        native.turns.push({
+          id: randomUUID(),
+          text: `<system_notification>\n<task>\ntask_id: ${id}\n</task>\n</system_notification>`,
+          notification: true,
+          ...(hasRewindRoot ? { rewindRoot: "a".repeat(64) } : {}),
+        });
+      notification("before");
+      f.transport.action = async (text, callbacks) => {
+        callbacks.update({
+          sessionId: info.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+        });
+        native.turns.push({ id: randomUUID(), text });
+        notification("one");
+        notification("two");
+        return { stopReason: "end_turn" };
+      };
+      await f.session.execute(start);
+      await vi.waitFor(() =>
+        expect(f.output.some((x) => x.kind === "event" && x.event.type === "turn.completed")).toBe(
+          true,
+        ),
+      );
+      await f.session.close();
+      await f.done;
+      const terminal = f.output.filter(
+        (x) => x.kind === "event" && x.event.type === "turn.completed",
+      );
+      expect(terminal[0]).toMatchObject({
+        event: {
+          outcome: { status: "succeeded" },
+          nativeTurnRef: { nativeTurnKey: native.turns[1]?.id },
+        },
+      });
+      if (hasRewindRoot) {
+        expect(terminal[0]).toHaveProperty("event.outcome.checkpoint", {
+          harnessId: "cursor-cli",
+          nativeSessionId: info.sessionId,
+          checkpointId: native.turns[1]?.id,
+          locator: { kind: "cursor-turn" },
+          formatVersion: 1,
+        });
+      } else {
+        expect(terminal[0]).not.toHaveProperty("event.outcome.checkpoint");
+      }
+    },
+  );
+  it("still fails when only background task notifications were added", async () => {
+    const f = session();
+    f.transport.action = async () => {
+      native.turns.push({ id: randomUUID(), text: "<system_notification/>", notification: true });
       return { stopReason: "end_turn" };
     };
     await f.session.execute(start);
@@ -610,7 +732,7 @@ describe("Cursor interactions", () => {
       questions: [{ id: "q", prompt: "Which?", options: [{ id: "a", label: "A" }] }],
     });
     expect(outputs.filter((x) => x.kind === "interaction")).toHaveLength(2);
-    interactions.cancel();
+    interactions.cancelAll();
     expect(await plan).toEqual({ outcome: { outcome: "cancelled" } });
     expect(await question).toEqual({ outcome: { outcome: "cancelled" } });
   });

@@ -1,0 +1,230 @@
+.shell {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--dsw-alias-bg-layer-1, var(--color-background-default, #ffffff));
+  color: var(--dsw-alias-label-primary, var(--color-text-primary, #1a1c1f));
+  font-family: var(--dsw-font-family);
+  overflow: hidden;
+  box-sizing: border-box;
+  -webkit-app-region: no-drag;
+  --dsh-frame-leading-clearance: var(--codexhost-surface-leading-clearance, 0px);
+  --dsh-frame-trailing-clearance: var(--codexhost-surface-trailing-clearance, 0px);
+  --dsh-frame-titlebar-height: var(--codexhost-surface-titlebar-height, 0px);
+}
+
+.shell :global([data-window-drag]) {
+  -webkit-app-region: drag;
+}
+
+.shell
+  :global([data-window-drag])
+  :is(
+    button,
+    a,
+    input,
+    select,
+    textarea,
+    summary,
+    [contenteditable="true"],
+    [tabindex],
+    [role="dialog"],
+    [role="alertdialog"],
+    [role="menu"],
+    [role="listbox"],
+    [role="tooltip"],
+    [role="button"],
+    [role="link"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    [role="checkbox"],
+    [role="radio"],
+    [role="switch"],
+    [role="slider"],
+    [role="combobox"],
+    [role="textbox"],
+    [role="listitem"],
+    [data-menu-popup],
+    [data-role-prompt-popover],
+    [data-group-member-pill],
+    [data-group-mixed-host],
+    [data-window-no-drag]
+  ) {
+  -webkit-app-region: no-drag;
+}
+
+.transparentShell {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  pointer-events: none;
+}
+
+.shell *,
+.shell *::before,
+.shell *::after,
+.settingsSurface *,
+.settingsSurface *::before,
+.settingsSurface *::after,
+.sidebarHost *,
+.sidebarHost *::before,
+.sidebarHost *::after {
+  box-sizing: border-box;
+}
+
+/* Embedded settings surface inside Codex Desktop's settings shell. Keeps background transparent
+   and aligns sticky-bar fade tokens with the host settings canvas (`--settings-bg`). */
+.settingsSurface {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, var(--settings-text, #1a1c1f));
+  font-family: var(--dsw-font-family);
+  --dsw-alias-bg-base: var(--settings-bg, var(--dsw-static-neutral-bluish-00));
+}
+
+:global(body[data-ds-dark-theme]) .settingsSurface {
+  --dsw-alias-bg-base: var(--settings-bg, var(--dsw-static-neutral-bluish-950));
+}
+
+.settingsSurface :global([data-web-extensions]),
+.settingsSurface :global([data-connect-devices]) {
+  padding-top: 0;
+  padding-bottom: 24px;
+}
+
+.mainPane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.rolesScroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  --dsh-frame-top-clearance: max(0px, calc(var(--codexhost-surface-titlebar-height, 0px) - 20px));
+}
+
+/* Native Codex Desktop sidebar embedded Group Chats section. The heading shares the workspace
+   sections' token-driven typography (--dsw-font-s-14 size, tertiary label, --dsw-tracking-ui
+   spacing), so all sidebar section headings read as one list of peers; the sidebar shell owns
+   the text face. 25px heading height, no divider line, 30px thread rows. */
+.sidebarHost {
+  width: 100%;
+  padding: 0 8px;
+  margin: 0;
+  border-bottom: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+}
+
+.sidebarHeading {
+  min-height: 25px;
+  padding: 2px 8px;
+  gap: 5px;
+  border-radius: 8px;
+  font-size: var(--dsw-font-s-14-font-size);
+  font-weight: 500;
+  line-height: 20px;
+  letter-spacing: var(--dsw-tracking-ui, 0em);
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.sidebarHeading:hover {
+  background: rgba(127, 127, 127, 0.08);
+}
+
+.sidebarChevron {
+  opacity: 0;
+  transition:
+    opacity 120ms ease,
+    transform 140ms ease;
+}
+
+.sidebarHeading:is(:hover, :focus-visible, :has(:focus-visible)) .sidebarChevron,
+.sidebarChevronCollapsed {
+  opacity: 0.78;
+}
+
+.sidebarRows {
+  margin-top: 4px;
+  gap: 1px;
+}
+
+/* Match Codex Desktop's 30px native thread row geometry (13px, 10px radius, 80% dark text).
+   The height is fixed because hover swaps a 22px avatar cluster for a 24px menu button. */
+.sidebarRows :global([role="treeitem"]) {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 430;
+  line-height: 18.5px;
+  --dsh-row-surface: transparent;
+}
+
+:global(body[data-ds-dark-theme]) .sidebarRows :global([role="treeitem"]) {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.sidebarRows :global([role="treeitem"]):hover {
+  background: rgba(127, 127, 127, 0.1);
+  --dsh-row-surface: color-mix(
+    in srgb,
+    var(--dsw-alias-label-primary, #1a1c1f) 6%,
+    var(--dsw-specific-sidebar-fill, #f7f7f8)
+  );
+}
+
+.sidebarRows :global([role="treeitem"][aria-selected="true"]) {
+  background: rgba(127, 127, 127, 0.16);
+  --dsh-row-surface: color-mix(
+    in srgb,
+    var(--dsw-alias-label-primary, #1a1c1f) 10%,
+    var(--dsw-specific-sidebar-fill, #f7f7f8)
+  );
+}
+
+:global(body[data-ds-dark-theme]) .sidebarRows :global([role="treeitem"]):hover {
+  --dsh-row-surface: rgb(35, 35, 36);
+}
+
+:global(body[data-ds-dark-theme]) .sidebarRows :global([role="treeitem"][aria-selected="true"]) {
+  --dsh-row-surface: rgb(44, 44, 46);
+}
+
+.portalHost {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1000;
+  --dsh-portal-inset-left: var(
+    --codexhost-surface-inset-left,
+    var(--codexhost-settings-rail-right, 0px)
+  );
+  --dsh-portal-inset-top: max(
+    var(--codexhost-surface-inset-top, var(--codexhost-settings-rail-top, 0px)),
+    var(--codexhost-surface-titlebar-height, 0px)
+  );
+}
+
+.portalHost > * {
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+}

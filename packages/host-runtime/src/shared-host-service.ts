@@ -1,0 +1,338 @@
+import { writeFile, rename, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { discoverHostClientChannel, isHostClientChannelOnline } from "@codexhost/desktop-control";
+import { AppServerHost } from "./app-server-host.js";
+import { createProductionExternalThreadStore } from "./external-thread-repository.js";
+import { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
+import { hasLauncherManagedUpdateRuntime, prepareDelegationRuntime } from "./run-host-runtime.js";
+import { createHostUpdateCoordinator } from "./update-coordinator.js";
+import { HostReleaseAnnouncement } from "./release-announcement.js";
+import { HostProductTelemetry } from "./product-telemetry.js";
+import { prepareLocalCodex } from "./native-account-host.js";
+import { startClientChannelServer } from "./client-channel-server.js";
+import { startConsoleControlServer } from "./console-control-server.js";
+import { SharedThreadOwner } from "./shared-thread-owner.js";
+import { nativeRelaySession } from "./native-relay.js";
+import { sharedHostDesktop } from "./shared-host-desktop.js";
+import type { DelegationControlRegistration } from "./delegation-types.js";
+import { watchRemoteListenerSupervisor } from "./remote-listener-supervisor.js";
+import { ModelPriceCatalog, defaultModelPriceDirectory } from "./model-prices.js";
+import { UsageStatistics } from "./usage-statistics.js";
+import {
+  createRemoteControlAppServerPlan,
+  publishRemoteControlAppServerDescriptor,
+} from "./remote-control-app-server.js";
+import { createRemoteAppServerWebSocketListener } from "./remote-app-server.js";
+import { HarnessAvailabilityCache } from "./availability-cache.js";
+import { HarnessAccountInspectionCache } from "./harness-accounts.js";
+
+/** Rust owns the process tree. This owner outlives every Web/Desktop connection. */
+export async function runSharedHostService(
+  arguments_: string[],
+  environment: NodeJS.ProcessEnv,
+  runtimeUrl: string,
+): Promise<number> {
+  const { values } = parseArgs({
+    args: arguments_,
+    options: {
+      data: { type: "string" },
+      plugins: { type: "string" },
+      "codex-home": { type: "string" },
+      "stock-codex": { type: "string" },
+      "ready-file": { type: "string" },
+      stop: { type: "boolean" },
+    },
+  });
+  if (!values.data || !path.isAbsolute(values.data))
+    throw new Error("Shared Host requires an absolute data directory");
+  const ready = async (message: string) => {
+    const file = values["ready-file"];
+    if (!file) return;
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, message, { mode: 0o600, flag: "wx" });
+      await rename(temporary, file);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  };
+  const env = {
+    ...environment,
+    CODEXHOST_DATA_DIR: values.data,
+    CODEX_HOME: values["codex-home"] ?? environment.CODEX_HOME ?? path.join(homedir(), ".codex"),
+  };
+  const directory = path.join(values.data, "client-hosts");
+  const existing = await discoverHostClientChannel(directory);
+  if (values.stop) {
+    if (!existing || !(await isHostClientChannelOnline(existing))) {
+      process.stdout.write("Shared Host is not running\n");
+      return 0;
+    }
+    if (existing.owner !== "service") throw new Error("Refusing to stop a Desktop-owned Host");
+    const response = await fetch(`http://127.0.0.1:${existing.port}/v1/shutdown`, {
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: `Bearer ${existing.token}`, "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error("Host did not confirm shutdown; do not retry automatically");
+    const { result } = (await response.json()) as { result: { runningTasks?: number } };
+    process.stdout.write(
+      typeof result.runningTasks === "number" && result.runningTasks > 0
+        ? `Shared Host stopped; interrupted ${result.runningTasks} running task(s)\n`
+        : "Shared Host stopped\n",
+    );
+    return 0;
+  }
+  if (existing && (await isHostClientChannelOnline(existing))) {
+    if (existing.owner !== "service") {
+      await ready("A Desktop-owned Host is running; update and restart it first\n");
+      return 1;
+    }
+    await ready("ready\n");
+    return 0;
+  }
+  const store = createProductionExternalThreadStore(env);
+  try {
+    await store.initialize();
+  } catch (error) {
+    await ready(
+      `Shared Host could not acquire its store: ${error instanceof Error ? error.message : "initialization failed"}\n`,
+    );
+    return 1;
+  }
+  const prices = new ModelPriceCatalog({
+    directory: defaultModelPriceDirectory(env),
+    diagnose: (message) => process.stderr.write(`${message}\n`),
+  });
+  void prices.start();
+  const usageStatistics = new UsageStatistics({
+    directory: path.join(defaultModelPriceDirectory(env), "usage-statistics"),
+    prices,
+    diagnose: (message) => process.stderr.write(`${message}\n`),
+  });
+  try {
+    return await prepareDelegationRuntime({
+      environment: env,
+      createHost: async (delegationEnvironment, _register, registry) => {
+        const remote = createRemoteControlAppServerPlan({
+          arguments: ["app-server"],
+          environment: delegationEnvironment,
+          hostRuntimePath: environment.CODEXHOST_HOST_RUNTIME_PATH ?? "",
+        });
+        const hostEnvironment = remote?.environment ?? delegationEnvironment;
+        // The same native scope/account control serves every Desktop connection.
+        // Web-only use does not start stock Codex or depend on it being installed.
+        const official = await prepareLocalCodex({
+          stockCodexPath: values["stock-codex"] ?? "",
+          arguments: remote?.officialArguments ?? ["app-server"],
+          environment: hostEnvironment,
+          diagnosticOutput: process.stderr,
+          deferStart: true,
+          remoteControl: remote !== null,
+          authSlotsDir: path.join(env.CODEXHOST_DATA_DIR, "auth-slots"),
+        });
+        const owner = new SharedThreadOwner();
+        const desktops = new Set<AppServerHost>();
+        const desktopRuns = new Set<Promise<number>>();
+        let delegation: DelegationControlRegistration | undefined;
+        const installed = installedHarnessPluginOptions(hostEnvironment, false, runtimeUrl);
+        const runtimePath = hostEnvironment.CODEXHOST_HOST_RUNTIME_PATH;
+        let runningTasksCount = (): number => 0;
+        const updateCoordinator =
+          runtimePath && hasLauncherManagedUpdateRuntime(hostEnvironment, runtimePath)
+            ? createHostUpdateCoordinator({
+                hostRuntimePath: runtimePath,
+                environment: hostEnvironment,
+                runningTaskCount: () => runningTasksCount(),
+                background: { enabled: true },
+              })
+            : undefined;
+        const releaseAnnouncement = new HostReleaseAnnouncement(
+          fileURLToPath(runtimeUrl),
+          hostEnvironment,
+        );
+        const productTelemetry = new HostProductTelemetry({
+          runtimePath: fileURLToPath(runtimeUrl),
+          environment: hostEnvironment,
+        });
+        if (hostEnvironment.CODEXHOST_REMOTE_SSH_MANAGED === "1") {
+          productTelemetry.recordSurface("ssh-remote");
+        }
+        productTelemetry.start();
+        const availabilityCache = new HarnessAvailabilityCache(
+          path.join(env.CODEXHOST_DATA_DIR, "cache", "harness-availability-v1.json"),
+        );
+        // One Account snapshot cache: the forced refresh of any connection notifies every other.
+        const accountInspections = new HarnessAccountInspectionCache();
+        const host = new AppServerHost({
+          watchRebindRegistry: registry,
+          stockCodexPath: values["stock-codex"] ?? "",
+          arguments: [],
+          environment: hostEnvironment,
+          desktopInput: owner.input,
+          desktopOutput: owner.output,
+          diagnosticOutput: process.stderr,
+          externalOnly: true,
+          harnessEnablementWritable: true,
+          desktopConnected: () => desktops.size > 0,
+          mappingStore: store,
+          closeMappingStoreOnExit: false,
+          officialRuntimeScope: official.officialRuntimeScope,
+          codexRuntimeControl: official.codexRuntimeControl,
+          accountControl: official.accountControl,
+          officialRateLimits: official.accountRateLimits,
+          ...(official.codexAuth ? { codexAuth: official.codexAuth } : {}),
+          subscribeCodexAuthChanged: official.subscribeCodexAuthChanged,
+          broadcastCodexAuthChanged: official.broadcastCodexAuthChanged,
+          modelPrices: prices,
+          usageStatistics,
+          releaseAnnouncement,
+          productTelemetry,
+          availabilityCache,
+          accountInspections,
+          ...(updateCoordinator ? { updateCoordinator } : {}),
+          ...installed,
+          ...(values.plugins
+            ? (() => {
+                const resolvedPlugins = path.resolve(values.plugins);
+                const knownSharedRoots = new Set([
+                  path.resolve(installed.pluginRoots[0] ?? ""),
+                  path.resolve(path.dirname(fileURLToPath(runtimeUrl)), "..", "adapters"),
+                ]);
+                return {
+                  pluginRoots: [values.plugins, ...installed.pluginRoots.slice(1)],
+                  sharedPluginRoots: knownSharedRoots.has(resolvedPlugins) ? [values.plugins] : [],
+                };
+              })()
+            : {}),
+          onDelegationApi: (api) => {
+            delegation = api;
+            return registry.register(api, { harnessCatalog: true });
+          },
+        });
+        runningTasksCount = () =>
+          new Set([
+            ...official.officialRuntimeScope.owner.activeThreadIds,
+            ...[host, ...desktops].flatMap((owner) => owner.runningThreadIds()),
+          ]).size + (host.hostExtensions?.activeOperationCount() ?? 0);
+        const running = host.run();
+        let stopping = false;
+        const stop = () => {
+          stopping = true;
+          for (const desktop of desktops) desktop.close();
+          host.close();
+          owner.close();
+        };
+        void running.catch(stop);
+        const desktopOptions = {
+          environment: hostEnvironment,
+          runtimeUrl,
+          stockCodex: values["stock-codex"] ?? "",
+          official,
+          owner,
+          sharedExternalStoreOwner: host.sharedExternalStoreOwner(),
+          hostExtensions: host.hostExtensions,
+          store,
+          prices,
+          releaseAnnouncement,
+          productTelemetry,
+          availabilityCache,
+          accountInspections,
+          ...(updateCoordinator ? { updateCoordinator } : {}),
+          delegation: () => delegation,
+          register: (api: DelegationControlRegistration) => registry.register(api),
+          connected: desktops,
+          running: desktopRuns,
+        };
+        let channel: Awaited<ReturnType<typeof startClientChannelServer>> | undefined;
+        let console: Awaited<ReturnType<typeof startConsoleControlServer>> | undefined;
+        let remoteListener: ReturnType<typeof createRemoteAppServerWebSocketListener> | undefined;
+        const supervisor = watchRemoteListenerSupervisor({
+          onLost: stop,
+          supervisorRequired: true,
+        });
+        process.once("SIGTERM", stop);
+        process.once("SIGINT", stop);
+        try {
+          channel = await startClientChannelServer({
+            environment: env,
+            owner: "service",
+            nativeCodexHome: official.officialRuntimeScope.permanentHome,
+            nativeSession: (streams) => nativeRelaySession(official.officialRuntimeScope, streams),
+            externalSession: (streams) => owner.createSession(streams),
+            shutdown: {
+              isStopping: () => stopping,
+              runningTasks: () => runningTasksCount(),
+              stop,
+            },
+            desktopSession: (streams, request) =>
+              sharedHostDesktop(desktopOptions, streams, request),
+            target: {
+              clientEvents: host.clientEvents,
+              handleClientRequest: (method, params) => host.handleClientRequest(method, params),
+              clientSnapshot: (id, snapshotOptions) => host.clientSnapshot(id, snapshotOptions),
+              followNativeThread: (id) => host.followNativeThread(id),
+              respondClient: (input) => host.respondClient(input),
+            },
+            peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
+            watchSets: registry,
+            peerWatchNudge: (params) => {
+              const result = registry.handlePeerWatchNudgeChannelRequest(params);
+              host.observeRemotePeerEvent(params);
+              return result;
+            },
+          });
+          console = await startConsoleControlServer({
+            environment: env,
+            target: {
+              clientEvents: host.clientEvents,
+              handleConsoleRequest: (method, params) =>
+                (method.startsWith("codexhost/update/") ||
+                method.startsWith("codexhost/extensions/") ||
+                method.startsWith("codexhost/harness/enablement/")
+                  ? host
+                  : ([...desktops].at(-1) ?? host)
+                ).handleConsoleRequest(method, params),
+            },
+          });
+          if (remote) {
+            remoteListener = createRemoteAppServerWebSocketListener({
+              socketPath: remote.pipePath,
+              diagnosticOutput: process.stderr,
+              createSession: (streams) => sharedHostDesktop(desktopOptions, streams),
+            });
+            await remoteListener.listen();
+            await publishRemoteControlAppServerDescriptor(remote);
+          }
+          await ready("ready\n");
+          return await running;
+        } finally {
+          await availabilityCache.flush();
+          productTelemetry.close();
+          updateCoordinator?.dispose?.();
+          supervisor.close();
+          process.removeListener("SIGTERM", stop);
+          process.removeListener("SIGINT", stop);
+          stop();
+          await Promise.allSettled([channel?.close(), console?.close(), remoteListener?.close()]);
+          try {
+            await running;
+            await Promise.allSettled([...desktopRuns]);
+          } finally {
+            owner.output.end();
+            await official.close();
+          }
+        }
+      },
+    });
+  } finally {
+    prices.close();
+    await store.close();
+  }
+}

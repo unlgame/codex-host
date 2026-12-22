@@ -1,4 +1,6 @@
+import { expectedWebPaths, isWebResource, webBuildCommand } from "./web-resources.mjs";
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -13,25 +15,28 @@ import {
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { isHostChunk, validateHostChunks } from "./host-chunks.mjs";
 import { writeDistributionMetadata } from "./distribution-metadata.mjs";
 import {
   buildPreinstalledHarnessPlugins,
+  isPreinstalledHarnessPluginSharedChunk,
   preinstalledHarnessPluginPaths,
+  validatePreinstalledHarnessPluginSharedChunks,
 } from "./harness-plugins.mjs";
 import { linuxGlibcCargoArguments, stripLinuxDebugInfo } from "./linux-glibc.mjs";
+import { MACOS_SHELL_BUNDLE_PATHS, stageMacosShellBundle } from "./macos-shell-bundle.mjs";
+import {
+  NPM_PACKAGE_NAME,
+  NPM_PLATFORM_PACKAGE_NAMES,
+  npmPlatformPackageName,
+  npmTarballFileName,
+} from "./npm-artifacts.mjs";
 import { hostReleaseTarget, npmReleaseUsage, releaseTargetForHost } from "./targets.mjs";
+
+export { NPM_PACKAGE_NAME, NPM_PLATFORM_PACKAGE_NAMES, npmPlatformPackageName, npmTarballFileName };
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
 
-export const NPM_PACKAGE_NAME = "@codexhost/cli";
-export const NPM_PLATFORM_PACKAGE_NAMES = Object.freeze({
-  "macos-arm64": "@codexhost/cli-darwin-arm64",
-  "macos-x64": "@codexhost/cli-darwin-x64",
-  "windows-x64": "@codexhost/cli-win32-x64",
-  "windows-arm64": "@codexhost/cli-win32-arm64",
-  "linux-x64": "@codexhost/cli-linux-x64",
-  "linux-arm64": "@codexhost/cli-linux-arm64",
-});
 export const NPM_RUNTIME_PLATFORM_PACKAGES = Object.freeze({
   "darwin-arm64": NPM_PLATFORM_PACKAGE_NAMES["macos-arm64"],
   "darwin-x64": NPM_PLATFORM_PACKAGE_NAMES["macos-x64"],
@@ -40,14 +45,37 @@ export const NPM_RUNTIME_PLATFORM_PACKAGES = Object.freeze({
   "linux-x64": NPM_PLATFORM_PACKAGE_NAMES["linux-x64"],
   "linux-arm64": NPM_PLATFORM_PACKAGE_NAMES["linux-arm64"],
 });
+// Published packages keep the repository's minimum Node.js version but no upper
+// bound: newer host runtimes are accepted. Bundled plugins import node:sqlite,
+// which older Node.js releases do not provide.
+export function minimumNodeVersionFromEngines(range) {
+  const versions = [...String(range ?? "").matchAll(/>=\s*v?(\d+)\.(\d+)\.(\d+)/gu)].map((match) =>
+    match.slice(1, 4).map(Number),
+  );
+  if (versions.length === 0) throw new Error(`engines.node has no minimum version: ${range}`);
+  versions.sort((left, right) => left[0] - right[0] || left[1] - right[1] || left[2] - right[2]);
+  return versions[0].join(".");
+}
+
+export const NPM_MINIMUM_NODE_VERSION = minimumNodeVersionFromEngines(
+  JSON.parse(readFileSync(path.join(repositoryRoot, "package.json"), "utf8")).engines?.node,
+);
+// Node.js 23.x lacks parts of node:sqlite that bundled plugins import (the module is flagged
+// before 23.4.0 and sqlite.backup arrives in 23.8.0); the repository engines skip 23.x too.
+export const NPM_NODE_EXCLUDED_RANGE = Object.freeze({ from: "23.0.0", to: "24.0.0" });
+function compareNodeVersions(left, right) {
+  const a = left.split(".").map(Number);
+  const b = right.split(".").map(Number);
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+export const NPM_NODE_ENGINE =
+  compareNodeVersions(NPM_MINIMUM_NODE_VERSION, NPM_NODE_EXCLUDED_RANGE.from) < 0
+    ? `>=${NPM_MINIMUM_NODE_VERSION} <${NPM_NODE_EXCLUDED_RANGE.from} || >=${NPM_NODE_EXCLUDED_RANGE.to}`
+    : `>=${compareNodeVersions(NPM_MINIMUM_NODE_VERSION, NPM_NODE_EXCLUDED_RANGE.to) < 0 ? NPM_NODE_EXCLUDED_RANGE.to : NPM_MINIMUM_NODE_VERSION}`;
+export const NPM_NODE_REQUIREMENT = `Node.js ${NPM_MINIMUM_NODE_VERSION} or later, except 23.x`;
+
 export const NPM_PACKAGE_DESCRIPTION =
   "Run Pi and Claude Code as first-class external harnesses inside Codex Desktop.";
-
-export function npmPlatformPackageName(target) {
-  const packageName = NPM_PLATFORM_PACKAGE_NAMES[target.id];
-  if (!packageName) throw new Error(`unsupported npm package target: ${target.id}`);
-  return packageName;
-}
 
 const runtimeLicenses = [
   {
@@ -110,8 +138,21 @@ const runtimeLicenses = [
     source: "LICENSE",
     output: "QoderCN-Agent-SDK-LICENSE.txt",
   },
+  {
+    packageName: "@qwen-code/sdk",
+    license: "Apache-2.0",
+    source: "scripts/release/licenses/qwen-code-sdk-0.1.26-Apache-2.0.txt",
+    output: "Qwen-Code-SDK-LICENSE.txt",
+  },
   { packageName: "diff", license: "BSD-3-Clause", source: "LICENSE", output: "diff-LICENSE.txt" },
+  {
+    packageName: "entities",
+    license: "BSD-2-Clause",
+    source: "LICENSE",
+    output: "entities-LICENSE.txt",
+  },
   { packageName: "lucide", license: "ISC", source: "LICENSE", output: "lucide-LICENSE.txt" },
+  { packageName: "parse5", license: "MIT", source: "LICENSE", output: "parse5-LICENSE.txt" },
   {
     packageName: "tailwindcss",
     license: "MIT",
@@ -141,16 +182,21 @@ export function npmReleaseBuildCommands(
   platform = process.platform,
   environment = process.env,
   nodePath = process.execPath,
+  { skipJsBuild = false } = {},
 ) {
   return [
-    {
-      label: "TypeScript build",
-      ...npmReleaseCommand(["run", "build:typescript"], platform, environment, nodePath),
-    },
-    {
-      label: "Renderer build",
-      ...npmReleaseCommand(["run", "build:renderer"], platform, environment, nodePath),
-    },
+    ...(skipJsBuild
+      ? []
+      : [
+          {
+            label: "TypeScript build",
+            ...npmReleaseCommand(["run", "build:typescript"], platform, environment, nodePath),
+          },
+          {
+            label: "Renderer build",
+            ...npmReleaseCommand(["run", "build:renderer"], platform, environment, nodePath),
+          },
+        ]),
     {
       label: "Rust release build",
       command: "cargo",
@@ -166,8 +212,26 @@ export function npmReleaseBuildCommands(
         "codexhost-shim",
         "--package",
         "codexhost-updater",
+        ...(target.hostPlatform === "win32" ? ["--package", "codexhost-screenshot"] : []),
       ],
     },
+    ...(target.hostPlatform !== "linux"
+      ? [
+          {
+            label: "Desktop shell release build",
+            command: "cargo",
+            args: [
+              "build",
+              "--manifest-path",
+              "apps/desktop-shell/src-tauri/Cargo.toml",
+              "--release",
+              "--locked",
+              "--target",
+              target.rustTarget,
+            ],
+          },
+        ]
+      : []),
   ];
 }
 
@@ -228,7 +292,7 @@ export function npmPackageOs(target) {
 }
 
 export function npmPackageCpu(target) {
-  const architecture = target.packageArchitecture ?? target.installerArchitecture;
+  const architecture = target.installerArchitecture;
   if (architecture === "arm64") return ["arm64"];
   if (architecture === "x64") return ["x64"];
   throw new Error(`unsupported npm package architecture: ${architecture}`);
@@ -236,16 +300,25 @@ export function npmPackageCpu(target) {
 
 export function expectedNpmPackagePaths(target) {
   return [
+    ...expectedWebPaths(target),
     "package.json",
     "README.md",
     `bin/codexhost${target.executableSuffix}`,
     `libexec/codexhost-shim${target.executableSuffix}`,
-    ...(target.hostPlatform === "win32" ? ["libexec/codexhost-node-repl.exe"] : []),
+    ...(target.hostPlatform === "win32"
+      ? ["libexec/codexhost-node-repl.exe", "libexec/codexhost-screenshot.exe"]
+      : []),
+    ...(target.hostPlatform === "darwin"
+      ? MACOS_SHELL_BUNDLE_PATHS
+      : target.hostPlatform !== "linux"
+        ? [`libexec/codexhost-shell${target.executableSuffix}`]
+        : []),
     `libexec/codexhost-updater${target.executableSuffix}`,
     "app/codexhost-distribution.json",
     "app/console-server.mjs",
     "app/console-web.js",
     "app/desktop-controller.mjs",
+    "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
     ...preinstalledHarnessPluginPaths(),
@@ -257,13 +330,17 @@ export function expectedNpmPackagePaths(target) {
     "licenses/OpenCode-v2-Client-LICENSE.txt",
     "licenses/Qoder-Agent-SDK-LICENSE.txt",
     "licenses/QoderCN-Agent-SDK-LICENSE.txt",
+    "licenses/Qwen-Code-SDK-LICENSE.txt",
     "licenses/Cordis-LICENSE.txt",
     "licenses/Cosmokit-LICENSE.txt",
     "licenses/diff-LICENSE.txt",
+    "licenses/entities-LICENSE.txt",
     "licenses/lucide-LICENSE.txt",
+    "licenses/parse5-LICENSE.txt",
     "licenses/tailwindcss-LICENSE.txt",
     "licenses/ws-LICENSE.txt",
     "licenses/zod-LICENSE.txt",
+    "licenses/DesktopScreenshot-NOTICES.txt",
     "THIRD_PARTY_NOTICES.txt",
   ].sort();
 }
@@ -283,7 +360,7 @@ export function createNpmPackageManifest({ version, target }) {
       "THIRD_PARTY_NOTICES.txt",
     ],
     engines: {
-      node: ">=22",
+      node: NPM_NODE_ENGINE,
     },
     os: npmPackageOs(target),
     cpu: npmPackageCpu(target),
@@ -312,7 +389,27 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const version = ${JSON.stringify(version)};
+const minimumNodeVersion = ${JSON.stringify(NPM_MINIMUM_NODE_VERSION)};
+const excludedNodeRange = ${JSON.stringify(NPM_NODE_EXCLUDED_RANGE)};
 const userArguments = process.argv.slice(2);
+{
+  const compare = (left, right) => {
+    const a = left.split(".").map(Number);
+    const b = right.split(".").map(Number);
+    return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  };
+  const current = process.versions.node;
+  if (
+    compare(current, minimumNodeVersion) < 0 ||
+    (compare(current, excludedNodeRange.from) >= 0 &&
+      compare(current, excludedNodeRange.to) < 0)
+  ) {
+    console.error(
+      \`codexhost: Node.js \${current} is not supported; ${NPM_PACKAGE_NAME} requires ${NPM_NODE_REQUIREMENT}.\`,
+    );
+    process.exit(1);
+  }
+}
 const repositoryUrl = "https://github.com/BytePioneer-AI/codex-host";
 const startupTraceStartedAt = Date.now();
 function startupTrace(stage) {
@@ -489,12 +586,20 @@ const npmCliPath =
   homebrewNpmCliPath(process.execPath) ??
   pathNpmCliPath();
 if (!npmCliPath) fail("could not locate the npm CLI used to update this global installation");
+const resolvedLocale =
+  process.env.LC_ALL ??
+  process.env.LC_MESSAGES ??
+  process.env.LANG ??
+  Intl.DateTimeFormat().resolvedOptions().locale;
 const updateEnvironment = {
   ...process.env,
   CODEXHOST_NPM_NODE_PATH: process.execPath,
   CODEXHOST_NPM_CLI_PATH: path.resolve(npmCliPath),
   CODEXHOST_NPM_LAUNCHER_PATH: fileURLToPath(import.meta.url),
   CODEXHOST_NPM_PACKAGE_ROOT: packageRoot,
+  ...(resolvedLocale && !process.env.CODEXHOST_UI_LOCALE
+    ? { CODEXHOST_UI_LOCALE: resolvedLocale }
+    : {}),
 };
 // A managed SSH installation deliberately exports these variables from the
 // remote login profile so stock Codex can enter the remote Host. When this npm
@@ -504,7 +609,8 @@ const updateEnvironment = {
 const remoteSshBootstrapEnvironment = [
   "CODEX_INSTALL_DIR",
   "CODEXHOST_DATA_DIR",
-  // Retired; older remote profile blocks still export it.
+  // Strip retired CODEXHOST_DEFAULT_AGENT from legacy managed SSH login profiles;
+  // removable once managed SSH profiles are regenerated without it.
   "CODEXHOST_DEFAULT_AGENT",
   "CODEXHOST_HOST_NODE_PATH",
   "CODEXHOST_HOST_RUNTIME_PATH",
@@ -522,24 +628,47 @@ let brokerArguments = null;
 let delegationArguments = null;
 let consoleArguments = null;
 if (userArguments.length === 0) {
-  launchArguments = ["launch"];
+  launchArguments = [];
 } else if (userArguments[0] === "launch") {
   launchArguments = userArguments;
-} else if (userArguments[0] === "inspect") {
+} else if (
+  (process.platform === "win32" && userArguments.length === 1 && userArguments[0] === "--start-menu") ||
+  userArguments[0] === "inspect" ||
+  userArguments[0] === "status" ||
+  userArguments[0] === "autostart" ||
+  userArguments[0] === "shortcut" ||
+  userArguments[0] === "macos-signing" ||
+  userArguments[0] === "app" ||
+  userArguments[0] === "launch-prefs"
+) {
   launchArguments = userArguments;
+} else if (userArguments[0] === "web" || userArguments[0] === "stop") {
+  launchArguments = [userArguments[0], "--node", process.execPath, "--host-runtime", hostRuntime,
+    "--web-runtime", path.join(packageRoot, "app", "web-server.mjs"), ...userArguments.slice(1)];
+} else if (userArguments[0] === "host" && !["info", "--help", "-h", "help"].includes(userArguments[1])) {
+  if (userArguments[1] !== "ensure" && userArguments[1] !== "stop") fail("host expects info, ensure or stop");
+  launchArguments = ["host", userArguments[1], "--node", process.execPath, "--host-runtime", hostRuntime,
+    "--data", updateEnvironment.CODEXHOST_DATA_DIR || path.join(homedir(), ".codexhost"), ...userArguments.slice(2)];
 } else if (userArguments[0] === "console" || userArguments[0] === "update") {
   launchArguments = null;
   consoleArguments = userArguments.slice(1);
 } else if (userArguments[0] === "remote") {
   launchArguments = null;
-  remoteArguments = userArguments.slice(1);
+  // The packaged resources are appended after the subcommand; without one, the
+  // first injected option would be read as the subcommand. Show usage instead.
+  remoteArguments = userArguments.length > 1 ? userArguments.slice(1) : ["help"];
 } else if (userArguments[0] === "broker") {
   launchArguments = null;
   brokerArguments = userArguments.slice(1);
 } else if (
   userArguments[0] === "harness" ||
+  userArguments[0] === "host" ||
+  userArguments[0] === "project" ||
   userArguments[0] === "delegate" ||
-  userArguments[0] === "thread"
+  userArguments[0] === "thread" ||
+  userArguments[0] === "role" ||
+  userArguments[0] === "client" ||
+  userArguments[0] === "events"
 ) {
   launchArguments = null;
   delegationArguments = userArguments;
@@ -549,19 +678,33 @@ if (userArguments.length === 0) {
       "usage:",
       "  codexhost",
       "  codexhost --version",
+      "  codexhost app [--onboarding]",
+      "  codexhost launch-prefs get [--json] | set <native-shell|codex-desktop>",
       "  codexhost inspect",
+      "  codexhost web [--host address] [--port port] [--public-url url] [--trusted-proxy addresses]",
+      "  codexhost stop",
+      "  codexhost status",
+      "  codexhost autostart on|off|status",
+      "  codexhost shortcut install|remove|status [--json]",
+      "  codexhost macos-signing status|setup|remove [--app <path>] [--json]",
       "  codexhost console",
       "  codexhost update",
       "  codexhost launch [launcher options]",
-      "  codexhost remote install|start|stop|status|uninstall",
+      "  codexhost remote install|start|stop|restart|status|uninstall",
       "  codexhost broker install|status|stop|uninstall",
+      "  codexhost host ensure|stop [--data directory]",
+      "  codexhost host info [--refresh true|false]",
+      "  codexhost project list [--query text] [--refresh true|false]",
       "  codexhost delegate --help",
       "  codexhost harness inspect ...",
       "  codexhost delegate start ...",
-      "  codexhost thread send|cancel|read|wait|list ...",
+      "  codexhost thread send|cancel|read|wait|watch|watches|list|file ...",
+      "  codexhost role list|check ...",
+      "  codexhost client add|list|remove ...",
+      "  codexhost events [--after <id>] [--limit <n>] [--follow true|false]",
       "",
       "This npm package uses the current Node.js runtime and the packaged",
-      "Rust launcher/shim. Codex Desktop must already be installed.",
+      "Rust launcher/shim. Without Codex Desktop, codexhost opens Web.",
     ].join("\\n"),
   );
   process.exit(0);
@@ -587,7 +730,9 @@ if (launchArguments?.[0] === "launch") {
     }
   }
   const extras = [];
-  if (!injected.has("--node")) extras.push("--node", process.execPath);
+  if (!injected.has("--node") && process.platform !== "darwin") {
+    extras.push("--node", process.execPath);
+  }
   if (!injected.has("--shim")) extras.push("--shim", shim);
   if (!injected.has("--host-runtime")) extras.push("--host-runtime", hostRuntime);
   if (!injected.has("--desktop-controller")) {
@@ -656,7 +801,14 @@ if (consoleArguments !== null) {
   // those plugin factories; Claude Code keeps the legacy unlabelled invocation.
   // Install only registers them: the remote Host starts a broker on demand for an
   // installed Harness and the broker exits when idle.
-  const nativeBrokerHarnessIds = ["claude-code", "codebuddy", "workbuddy", "cursor-cli"];
+  const nativeBrokerHarnessIds = [
+    "claude-code",
+    "antigravity",
+    "codebuddy",
+    "workbuddy",
+    "workbuddy-cn",
+    "cursor-cli",
+  ];
   const runNativeBroker = (command) => {
     let index = 0;
     let firstFailure = 0;
@@ -742,7 +894,7 @@ if (consoleArguments !== null) {
     }
     process.exit(code ?? 1);
   });
-} else if (launchArguments?.[0] === "launch") {
+} else if (launchArguments.length === 0 || launchArguments[0] === "launch") {
   // The Launcher prints "ready" once the Desktop, Controller, and Host chain
   // are up, then detaches from the terminal to keep supervising. Windows
   // command hosts may clean up a completed command's process tree, so keep the
@@ -760,7 +912,8 @@ if (consoleArguments !== null) {
     if (finished) return;
     finished = true;
     startupTrace("Launcher finished startup with code " + code);
-    process.exit(code);
+    // Flush queued startup output without waiting for the supervising Launcher.
+    process.stdout.end((error) => process.exit(error ? code || 1 : code));
   };
   child.stdout.setEncoding("utf8");
   let ready = false;
@@ -769,14 +922,17 @@ if (consoleArguments !== null) {
   child.stdout.on("data", (chunk) => {
     if (ready) return;
     const output = launcherOutput + chunk;
-    if (output.includes(readyMarker)) {
+    const marker = output.indexOf(readyMarker);
+    if (marker !== -1) {
+      process.stdout.write(output.slice(0, marker));
       ready = true;
       launcherOutput = "";
       startupTrace("received Launcher ready");
       if (!keepLauncherForeground) finish(0);
       return;
     }
-    // Only retain the tail needed to recognize a marker split across chunks.
+    // Retain only a possible split readiness marker; forward service results unchanged.
+    process.stdout.write(output.slice(0, Math.max(0, output.length - readyMarker.length + 1)));
     launcherOutput = output.slice(1 - readyMarker.length);
   });
   child.on("error", (error) => {
@@ -785,6 +941,7 @@ if (consoleArguments !== null) {
   });
   child.on("exit", (code, signal) => {
     startupTrace(ready ? "Launcher exited after ready" : "Launcher exited before ready");
+    if (!ready) process.stdout.write(launcherOutput);
     if (signal) {
       process.kill(process.pid, signal);
       return;
@@ -834,9 +991,15 @@ codexhost
 codexhost --version
 codexhost inspect
 codexhost launch
+codexhost web
+codexhost status
+codexhost autostart on
+codexhost autostart status
+codexhost stop
 codexhost remote install
 codexhost remote start
 codexhost remote stop
+codexhost remote restart
 codexhost remote status
 codexhost remote uninstall
 codexhost broker status
@@ -844,13 +1007,35 @@ codexhost broker status
 
 The \`codexhost\` command launches the packaged Rust launcher with:
 
-- the current Node.js executable as Host Runtime
-- packaged \`host-runtime\`, Desktop Controller, Renderer, and Shim binaries
+- the current Node.js executable for Web; Host may use Desktop's bundled Node for native integration
+- packaged \`host-runtime\`, Desktop Controller, Renderer, Shim and Web resources
+
+\`codexhost\` starts background Web alongside Desktop, or opens Web when Desktop is not installed. \`codexhost web\` ensures Host and Web run in the background and opens a browser; over SSH or without a graphical session it only prints a local login link. Closing the terminal or interface does not stop the services. \`CODEXHOST_WEB_SERVICE=0\` disables Web startup alongside \`codexhost\`.
+
+Web initially listens on \`127.0.0.1:4400\`. The local Connect devices page controls LAN access and Tailscale Serve. \`codexhost web --host 0.0.0.0 --port 4500\` enables LAN access on another port; \`--host\`, \`--port\`, \`--public-url\` and \`--trusted-proxy\` are validated and saved for later starts, with an empty value clearing the option. Changes restart only Web, disconnecting Web terminals but preserving Host tasks. Port conflicts fail without killing the listener or choosing another port. LAN HTTP is unencrypted.
+
+Matching services are reused; a version or installation mismatch replaces them, interrupting Host tasks when Host is replaced. \`codexhost status\` reads Host/Web status and versions, a token-free address, the last Web failure and autostart state. \`codexhost stop\` stops managed Desktop, Web, Host, remote services, Broker and Console, without confirmation, and reports interrupted Host tasks. Session data, autostart and Serve configuration remain; independently opened Desktop is not closed. Remote services return when another computer reconnects, but interrupted tasks do not resume automatically.
+
+\`codexhost autostart on|off|status\` manages current-user login startup, off by default. Login starts Host and Web without opening an interface. Linux requires systemd user services; linger is user-managed. Running \`codexhost\` refreshes enabled autostart with the current Node and CLI paths. The computer must remain awake and connected for phone access.
+
+Office preview components download from the npm registry on first use on the Web computer; documents are not uploaded. Download failures do not affect other features and can be retried.
+
+## Uninstall or downgrade
+
+Before removing the package or switching to a version without background Web support:
+
+\`\`\`bash
+codexhost stop
+codexhost autostart off
+npm uninstall -g ${NPM_PACKAGE_NAME}
+\`\`\`
+
+Serve configuration is retained. Check \`tailscale serve status\`; if the HTTPS 443 root path still points to this Web, use \`tailscale serve --https=443 --set-path=/ off\` (substitute the actual HTTPS port). Do not remove another service's root path or omit \`--set-path=/\`. The local Connect devices page can also disable Serve while Web is running.
 
 ## Requirements
 
-- Node.js 22 or 24 (Node 20 and older are not supported)
-- Official ChatGPT/Codex Desktop for macOS, Windows, or Linux
+- ${NPM_NODE_REQUIREMENT} (other releases lack parts of the built-in \`node:sqlite\` module)
+- Official ChatGPT/Codex Desktop only when using the Desktop interface; Web works without it
 - Pi on \`PATH\` when using the Pi agent
 - Claude Code installed when using the Claude Code adapter
 
@@ -896,6 +1081,16 @@ export async function writeThirdPartyNotices(root, packageRoot) {
       "",
     );
   }
+  await copyReleaseFile(
+    path.join(root, "scripts/release/licenses/desktop-screenshot-NOTICES.txt"),
+    path.join(licensesDirectory, "DesktopScreenshot-NOTICES.txt"),
+    "desktop screenshot native dependency notices",
+  );
+  notices.push(
+    "Desktop screenshot native dependencies (Windows/macOS)",
+    "License and copyright texts: licenses/DesktopScreenshot-NOTICES.txt",
+    "",
+  );
   await writeFile(
     path.join(packageRoot, "THIRD_PARTY_NOTICES.txt"),
     `${notices.join("\n").trimEnd()}\n`,
@@ -926,13 +1121,25 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
   const files = await walkFiles(packageRoot);
   const actual = files.map((file) => file.relative).sort();
   const missing = expected.filter((relative) => !actual.includes(relative));
-  const extra = actual.filter((relative) => !expected.includes(relative));
+  const extra = actual.filter(
+    (relative) =>
+      !expected.includes(relative) &&
+      !isWebResource(relative, target) &&
+      !isHostChunk(relative) &&
+      !isPreinstalledHarnessPluginSharedChunk(relative),
+  );
   if (missing.length > 0) {
     throw new Error(`npm package is missing files: ${missing.join(", ")}`);
   }
   if (extra.length > 0) {
     throw new Error(`npm package contains non-allowlist files: ${extra.join(", ")}`);
   }
+  await validateHostChunks(packageRoot, actual);
+  await validatePreinstalledHarnessPluginSharedChunks({
+    rootDirectory: packageRoot,
+    actualFiles: actual,
+    label: "npm package",
+  });
 
   for (const file of files.filter((entry) => /\.(?:js|md|mjs|txt)$/u.test(entry.relative))) {
     const text = await readFile(file.absolute, "utf8");
@@ -942,12 +1149,18 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
         "app/console-server.mjs",
         "app/console-web.js",
         "app/desktop-controller.mjs",
+        "app/desktop-mcp-client.mjs",
         "app/renderer-extension.js",
       ].includes(file.relative)
     ) {
       forbiddenReferences.push("@anthropic-ai/", "@codexhost/adapter-claude-code");
     }
-    if (file.relative !== "package.json" && text.includes("runtime/node")) {
+    // Match the executable path, not an esbuild source label such as
+    // packages/host-runtime/node_modules/@deepseek-ai/cordis/lib/index.js.
+    if (
+      file.relative !== "package.json" &&
+      /(?:^|[^\w.-])runtime[/\\]+node(?:\.exe)?(?![\w.-])/u.test(text)
+    ) {
       throw new Error(`npm package must not embed a private Node runtime: ${file.relative}`);
     }
     if (forbiddenReferences.some((reference) => text.includes(reference))) {
@@ -1048,6 +1261,7 @@ export async function prepareNpmPackage({
   version,
   root = repositoryRoot,
   skipBuild = false,
+  skipJsBuild = false,
 }) {
   if (target.hostPlatform !== process.platform) {
     throw new Error(
@@ -1056,7 +1270,10 @@ export async function prepareNpmPackage({
   }
 
   if (!skipBuild) {
-    for (const command of npmReleaseBuildCommands(target)) await runCommand(command, root);
+    for (const command of npmReleaseBuildCommands(target, undefined, undefined, undefined, {
+      skipJsBuild,
+    }))
+      await runCommand(command, root);
   }
 
   const packageVersion = await resolveNpmPackageVersion(root, version);
@@ -1085,6 +1302,12 @@ export async function prepareNpmPackage({
       "npm Desktop tool proxy",
       true,
     );
+    await copyReleaseFile(
+      path.join(rustOutput, "codexhost-screenshot.exe"),
+      path.join(packageRoot, "libexec", "codexhost-screenshot.exe"),
+      "npm Desktop screenshot helper",
+      true,
+    );
   }
   await copyReleaseFile(
     path.join(rustOutput, `codexhost-updater${target.executableSuffix}`),
@@ -1092,6 +1315,32 @@ export async function prepareNpmPackage({
     "npm Updater",
     true,
   );
+  if (target.hostPlatform !== "linux") {
+    const shellOutput = path.join(
+      root,
+      "apps",
+      "desktop-shell",
+      "src-tauri",
+      "target",
+      target.rustTarget,
+      "release",
+    );
+    if (target.hostPlatform === "darwin") {
+      await stageMacosShellBundle({
+        sourceExecutable: path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+        iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
+        destinationRoot: packageRoot,
+        version,
+      });
+    } else {
+      await copyReleaseFile(
+        path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+        path.join(packageRoot, "libexec", `codexhost-shell${target.executableSuffix}`),
+        "npm Desktop shell",
+        true,
+      );
+    }
+  }
   if (target.hostPlatform === "linux") stripLinuxDebugInfo({ packageRoot });
 
   await runCommand(
@@ -1160,14 +1409,11 @@ export async function prepareNpmPackage({
     createNpmReadme({ version: packageVersion, target }),
     "utf8",
   );
+  await runCommand(webBuildCommand(path.join(packageRoot, "app"), target), root);
   await writeThirdPartyNotices(root, packageRoot);
   await validateNpmPackage({ packageRoot, target, root });
 
   return { version: packageVersion, outputRoot, packageRoot, target };
-}
-
-export function npmTarballFileName({ version, target }) {
-  return `codexhost-cli-${version}-${target.id}.tgz`;
 }
 
 export async function packNpmPackage({ packageRoot, outputRoot, version, target }) {

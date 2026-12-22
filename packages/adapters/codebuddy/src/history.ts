@@ -4,6 +4,7 @@ import { access, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { environmentValue } from "@codexhost/harness-discovery";
 import {
   parseHostUsageRequest,
   type HostItemSnapshot,
@@ -80,17 +81,21 @@ export function codeBuddyCanonicalCwd(cwd: string) {
 export function codeBuddyConfigRoot(
   environment: NodeJS.ProcessEnv,
   profile: CodeBuddyRuntimeProfile,
+  source?: string,
 ) {
+  const value = (name: string) =>
+    process.platform === "win32" ? environmentValue(environment, name) : environment[name];
   const configuredRoot = profile.configDirectoryEnvironmentVariables
-    .map((name) => environment[name])
+    .map((name) => value(name))
     .find((value): value is string => typeof value === "string" && value.trim().length > 0);
-  return (
+  const root =
     configuredRoot ||
     path.join(
-      environment.HOME || environment.USERPROFILE || homedir(),
+      value("HOME") || value("USERPROFILE") || homedir(),
       profile.defaultConfigDirectoryName,
-    )
-  );
+    );
+  profile.validateConfigRoot?.(root, source);
+  return root;
 }
 
 export function codeBuddyPrimaryHistoryPath(
@@ -449,33 +454,136 @@ export function pendingNativeHistoryRewind(contents: string) {
     : undefined;
 }
 
+/** CodeBuddy's cache-expired automatic compaction writes its summary as a new physical root:
+ *  `parentId` is absent while `logicalParentId` points at the last row before it. The row is an
+ *  internal compaction record, not a user prompt. */
+function isNativeCompactionSummary(row: Record<string, unknown>): boolean {
+  const data = record(row.providerData);
+  return row.type === "message" && row.role === "user" && data.isCompactInternal === true;
+}
+
 /** Follow the current native parent chain, not every branch in the append-only file. */
 export function nativeHistoryRows(contents: string) {
-  const entries = new Map<string, Record<string, unknown>>();
+  return collectNativeHistoryRows(contents, { followCompactionParent: false });
+}
+
+/** Display history additionally crosses a cache-expired compaction's logical edge so the
+ *  pre-compaction conversation remains readable. Administrative readers keep the physical
+ *  chain above so existing derived-session provenance stays valid. Only this read-only
+ *  display path tolerates a dangling parent; derivation, provenance checks and rewind
+ *  validation keep failing closed on the same input. */
+function nativeDisplayHistoryRows(contents: string) {
+  return collectNativeHistoryRows(contents, {
+    followCompactionParent: true,
+    tolerateMissingParent: true,
+  });
+}
+
+function collectNativeHistoryRows(
+  contents: string,
+  options: { followCompactionParent?: boolean; tolerateMissingParent?: boolean } = {},
+) {
+  const { followCompactionParent = false, tolerateMissingParent = false } = options;
+  const ordered: { id: string; row: Record<string, unknown>; segment: number }[] = [];
+  const forkAnchors = new Map<number, string>();
   let leaf = "";
+  let segment = 0;
   for (const row of parseRows(contents)) {
     if (row.type === "resend-fork-notice") {
       // The notice records the desired branch, but native load may ignore it.
       // Session opening restores this cursor before allowing a new prompt.
       leaf = text(row.parentId);
+      segment++;
+      forkAnchors.set(segment, leaf);
       continue;
     }
     if (!NATIVE_MESSAGE_TYPES.has(text(row.type))) continue;
     if (!text(row.id))
       throw new CodeBuddyError("protocolError", "Native message is missing its stable ID");
-    entries.set(text(row.id), row);
+    ordered.push({ id: text(row.id), row, segment });
     leaf = text(row.id);
   }
+  const entries = new Map(ordered.map(({ id, row }) => [id, row]));
+  const rowIndex = new Map(ordered.map((entry, index) => [entry.row, index]));
   const chain: Record<string, unknown>[] = [],
     seen = new Set<string>();
-  while (leaf) {
-    if (seen.has(leaf))
+  const resumeAboveGap = (cursor: string): string => {
+    // Resume only within the same fork segment: rows across a resend-fork-notice belong to
+    // a rolled-back branch and must never re-enter the active chain. The candidate also
+    // has to root cleanly inside its segment, so a broken sibling branch is not spliced in.
+    // An empty chain means the leaf itself is missing — typically a trailing
+    // resend-fork-notice whose parent is absent. Use the scan-end segment, not
+    // the last physical message, so a rolled-back branch behind that notice is
+    // not treated as the active segment.
+    const childIndex = chain.length ? rowIndex.get(chain.at(-1)!) : undefined;
+    const childSegment = childIndex !== undefined ? ordered[childIndex]!.segment : segment;
+    const segmentAnchor = forkAnchors.get(childSegment) ?? "";
+    const start = childIndex ?? ordered.length - 1;
+    const segmentOf = new Map(ordered.map((entry) => [entry.id, entry.segment]));
+    for (let i = start; i >= 0; i--) {
+      const candidate = ordered[i];
+      if (!candidate || candidate.segment !== childSegment) break;
+      if (candidate.id === cursor || seen.has(candidate.id) || !entries.has(candidate.id)) continue;
+      let probe: string | undefined = candidate.id;
+      const probed = new Set<string>();
+      while (probe && !probed.has(probe)) {
+        probed.add(probe);
+        const parentRow = entries.get(probe);
+        if (!parentRow) {
+          probe = undefined;
+          break;
+        }
+        let parentId = text(parentRow.parentId);
+        if (!parentId && followCompactionParent && isNativeCompactionSummary(parentRow))
+          parentId = text(parentRow.logicalParentId);
+        if (parentId) {
+          // A rewind branch legitimately roots at this segment's fork anchor in an earlier
+          // segment; reaching it means the candidate chain is legal, not cross-segment pollution.
+          if (parentId === segmentAnchor) break;
+          if (segmentOf.get(parentId) !== candidate.segment) {
+            probe = undefined;
+            break;
+          }
+        }
+        probe = parentId;
+      }
+      if (probe !== undefined) return candidate.id;
+    }
+    // Nothing roots cleanly inside the current segment: the fork notice re-anchored the
+    // active branch, so resuming from its parent is the one boundary crossing that is safe.
+    if (
+      segmentAnchor &&
+      entries.has(segmentAnchor) &&
+      segmentAnchor !== cursor &&
+      !seen.has(segmentAnchor)
+    )
+      return segmentAnchor;
+    return "";
+  };
+  let cursor = leaf;
+  while (cursor) {
+    const row = entries.get(cursor);
+    if (!row) {
+      if (!tolerateMissingParent)
+        throw new CodeBuddyError("protocolError", "Native history parent is missing");
+      cursor = resumeAboveGap(cursor);
+      continue;
+    }
+    if (seen.has(cursor))
       throw new CodeBuddyError("protocolError", "Native history contains a parent cycle");
-    seen.add(leaf);
-    const row = entries.get(leaf);
-    if (!row) throw new CodeBuddyError("protocolError", "Native history parent is missing");
+    seen.add(cursor);
     chain.push(row);
-    leaf = text(row.parentId);
+    cursor = text(row.parentId);
+    if (!cursor && followCompactionParent && isNativeCompactionSummary(row)) {
+      cursor = text(row.logicalParentId);
+      // A missing compaction logical parent ends the walk; never jump across fork
+      // boundaries to physically adjacent rows.
+      if (cursor && !entries.has(cursor)) {
+        if (!tolerateMissingParent)
+          throw new CodeBuddyError("protocolError", "Native compaction parent is missing");
+        cursor = "";
+      }
+    }
   }
   return chain.reverse();
 }
@@ -485,6 +593,7 @@ export function snapshotFromHistory(
   ref: NativeSessionRef,
   cwd: string,
   profile: CodeBuddyRuntimeProfile = CODEBUDDY_RUNTIME_PROFILE,
+  options: { includeCompactionHistory?: boolean } = {},
 ): HostThreadSnapshot {
   const supportsNativeCommands = nativeCommandsEnabled(profile);
   const supportsFork = capabilitiesForProfile(profile).history.fork;
@@ -520,7 +629,10 @@ export function snapshotFromHistory(
       snapshot.item.outputTruncated = Boolean(output.truncated);
     }
   };
-  const history = nativeHistoryRows(contents);
+  const includeCompactionHistory = options.includeCompactionHistory !== false;
+  const history = includeCompactionHistory
+    ? nativeDisplayHistoryRows(contents)
+    : nativeHistoryRows(contents);
   // Only manual compaction creates a command Turn. Native automatic compaction
   // also has an internal user prompt, which must not split the current user Turn.
   const manualCompactions = new Set<string>();
@@ -574,6 +686,56 @@ export function snapshotFromHistory(
       !manualCompactions.has(text(row.id))
     )
       continue;
+    // Native continuations include both internal context and real user steer messages.
+    // Only context-only wrappers and explicit meta rows are hidden; user text stays
+    // on the active Turn without changing its native identity or pending Tools.
+    if (
+      row.type === "message" &&
+      row.role === "user" &&
+      data.startsNewUserRequest === false &&
+      !localCommand &&
+      data.agent !== "compact" &&
+      !isNativeCompactionSummary(row)
+    ) {
+      const contextOnly =
+        body.trim().length > 0 &&
+        body
+          .replace(
+            /<system-reminder\b[^>]*\sdata-role=(["'])user-context\1[^>]*>[\s\S]*?<\/system-reminder>/gu,
+            "",
+          )
+          .trim().length === 0;
+      if (data.isMeta === true || contextOnly) continue;
+      if (current) {
+        if (body) current.input.push({ type: "text", text: body });
+        continue;
+      }
+    }
+    // A cache-expired automatic compaction persists its summary as an internal user row.
+    // It is not a user prompt: keep it inside the Turn it compacted and project the
+    // native evidence as a compaction Item instead of a raw <cb_summary> message.
+    if (includeCompactionHistory && isNativeCompactionSummary(row)) {
+      if (supportsNativeCommands && current) {
+        const outcome: HostItemSnapshot["outcome"] =
+          data.isCompacted === true
+            ? { status: "succeeded" }
+            : {
+                status: "failed",
+                error: nativeError(
+                  new CodeBuddyError("nativeFailure", "Native compaction did not complete"),
+                  profile,
+                ),
+              };
+        current.items.push({
+          item: {
+            type: "contextCompaction",
+            itemId: hostItemIdSchema.parse(`compact-${text(row.id)}`),
+          },
+          outcome,
+        });
+      }
+      continue;
+    }
     if (row.type === "message" && row.role === "user") {
       current = {
         nativeTurnRef: nativeTurnRefSchema.parse({
@@ -643,6 +805,10 @@ export function snapshotFromHistory(
         if (typeof row.timestamp === "number") current.completedAtMs = row.timestamp;
       }
     } else if (row.type === "function_call") {
+      // Aborted streams can persist discarded argument fragments. Keep their parent-chain
+      // nodes, but do not parse or render them as Tools that actually started.
+      if (row.status === "incomplete" && data.isPartialAborted === true && data.discard === true)
+        continue;
       let input: unknown = row.arguments;
       if (typeof input === "string") {
         try {
@@ -686,6 +852,68 @@ export function snapshotFromHistory(
         formatVersion: 1,
       });
   return { turns };
+}
+
+/** Persisted compaction Items directly attributable to one Native Turn: its own body (excluding
+ *  any trailing pre-message compaction on a later Turn's parent edge) plus any pre-message
+ *  compaction directly on this Turn's parent edge. */
+export function compactionEvidenceForTurn(
+  contents: string,
+  snapshot: HostThreadSnapshot,
+  turnKey: string,
+  beforeItems: ReadonlySet<string>,
+  profile: CodeBuddyRuntimeProfile = CODEBUDDY_RUNTIME_PROFILE,
+): HostItemSnapshot[] {
+  if (!nativeCommandsEnabled(profile)) return [];
+  const turnIndex = snapshot.turns.findIndex(
+    (turn) => turn.nativeTurnRef.nativeTurnKey === turnKey,
+  );
+  if (turnIndex < 0) return [];
+  const history = nativeDisplayHistoryRows(contents);
+  const start = history.findIndex(
+    (row) => row.type === "message" && row.role === "user" && text(row.id) === turnKey,
+  );
+  if (start < 0) return [];
+  const turnKeys = new Set(snapshot.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey));
+  const attributable = new Set<string>();
+  for (let index = start - 1; index >= 0; index -= 1) {
+    const row = history[index];
+    if (!row || !isNativeCompactionSummary(row)) break;
+    attributable.add(`compact-${text(row.id)}`);
+  }
+  let nextTurn = history.length;
+  for (let index = start + 1; index < history.length; index += 1) {
+    const row = history[index];
+    if (row?.type === "message" && row.role === "user" && turnKeys.has(text(row.id))) {
+      nextTurn = index;
+      break;
+    }
+  }
+  let bodyEnd = nextTurn - 1;
+  if (nextTurn < history.length) {
+    while (bodyEnd > start && isNativeCompactionSummary(history[bodyEnd] ?? {})) bodyEnd -= 1;
+  }
+  for (let index = start + 1; index <= bodyEnd; index += 1) {
+    const row = history[index];
+    if (!row) continue;
+    const data = record(row.providerData);
+    if (
+      isNativeCompactionSummary(row) ||
+      (row.role === "assistant" && (data.agent === "compact" || data.isCompactInternal === true))
+    ) {
+      attributable.add(`compact-${text(row.id)}`);
+    }
+  }
+  const candidates = [
+    ...(turnIndex > 0 ? (snapshot.turns[turnIndex - 1]?.items ?? []) : []),
+    ...(snapshot.turns[turnIndex]?.items ?? []),
+  ];
+  return candidates.filter(
+    ({ item }) =>
+      item.type === "contextCompaction" &&
+      !beforeItems.has(item.itemId) &&
+      attributable.has(item.itemId),
+  );
 }
 
 /** One Usage entry per model request; duplicated tool rows do not multiply spend. */
@@ -770,9 +998,19 @@ export function providerUsageRequest(
   }
 }
 
+/** Usage accounting rides the same tolerant display read as `snapshotFromHistory`: opening a
+ *  session or continuing a conversation must not fail because the history has a broken parent
+ *  link. Strict `nativeHistoryRows()` stays for derivation, provenance and rewind validation. */
+function nativeUsageHistoryRows(contents: string) {
+  return collectNativeHistoryRows(contents, {
+    followCompactionParent: true,
+    tolerateMissingParent: true,
+  });
+}
+
 export function historyUsage(contents: string): HostUsage | null {
   const requests = new Map<string, Record<string, unknown>>();
-  for (const row of nativeHistoryRows(contents)) {
+  for (const row of nativeUsageHistoryRows(contents)) {
     const data = record(row.providerData),
       usage = record(data.rawUsage);
     if (Object.keys(usage).length && text(data.messageId))

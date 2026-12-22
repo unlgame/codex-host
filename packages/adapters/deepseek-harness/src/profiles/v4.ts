@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { DeepSeekModernProfile } from "./profile.js";
-import { isRecord, parseEvent } from "./journal-format.js";
+import { isModernSessionOrigin, isRecord, parseEvent } from "./journal-format.js";
 import {
   ModernHistoryError,
   exactKeys,
@@ -97,10 +97,10 @@ export function parseV4JournalHeader(
     value.id !== expected.sessionId ||
     !isNonNegativeSafeInteger(value.createdAt) ||
     Object.hasOwn(value, "cwd") !== (expected.cwd !== undefined) ||
-    value.cwd !== expected.cwd ||
+    (value.cwd !== expected.cwd && value.cwd !== expected.canonicalCwd) ||
     typeof value.isSeeded !== "boolean" ||
     (Object.hasOwn(value, "parentSession") && typeof value.parentSession !== "string") ||
-    (Object.hasOwn(value, "origin") && value.origin !== "subagent") ||
+    (Object.hasOwn(value, "origin") && !isModernSessionOrigin(value.origin)) ||
     (Object.hasOwn(value, "delegationDepth") && !isNonNegativeSafeInteger(value.delegationDepth)) ||
     (Object.hasOwn(value, "agentPreset") && typeof value.agentPreset !== "string")
   ) {
@@ -647,6 +647,27 @@ function validateV4Event(event: ModernJournalEvent): void {
       exactKeys(data, ["turn"]);
       positiveInteger(data.turn, "workspace/changes turn");
       break;
+    // DSH 0.3.0 records Host moves of the Session directory and selected execution hosts here.
+    case "workspace-root/change":
+      // `environment` is the name 0.2.3 prereleases gave `host`; DSH still reads those logs.
+      requiredOptionalKeys(data, ["cwd"], ["host", "environment"]);
+      identifier(data.cwd, "workspace-root/change cwd");
+      for (const host of [data.host, data.environment]) {
+        if (host === undefined) continue;
+        if (!isRecord(host)) throw invalid("workspace-root/change host");
+        exactKeys(host, ["id", "cwd"]);
+        identifier(host.id, "workspace-root/change host id");
+        identifier(host.cwd, "workspace-root/change host cwd");
+      }
+      break;
+    // DSH 0.3.0 records dismissals and progress of recommendation cards; each card kind owns `data`.
+    case "action-cards/decision":
+      requiredOptionalKeys(data, ["cardId", "action", "phase"], ["data"]);
+      for (const field of ["cardId", "action", "phase"])
+        identifier(data[field], `action-cards/decision ${field}`);
+      if (data.data !== undefined && !isRecord(data.data))
+        throw invalid("action-cards/decision data");
+      break;
     case "tool/result":
       if (!isRecord(data)) throw invalid("tool/result");
       if (data.error !== undefined && (!isRecord(data.message) || data.message.isError !== true)) {
@@ -714,14 +735,25 @@ function validateV4Event(event: ModernJournalEvent): void {
           throw invalid("delivered file description");
       }
       break;
-    case "subagent/catalog":
-      requiredOptionalKeys(data, ["version", "childId", "childCreatedAt", "mode"], ["label"]);
-      // DSH 0.2.1 records executions delegated to an external agent as v2.
+    case "subagent/catalog": {
+      // DSH 0.2.2-rc.2 writes v3 for every new child, adding a name unique among its siblings.
+      const named = data.version === 3;
+      requiredOptionalKeys(
+        data,
+        ["version", "childId", "childCreatedAt", "mode", ...(named ? ["name"] : [])],
+        ["label"],
+      );
+      // v1 adds `unknown`, which the DSH v3-to-v4 Session format migration writes for a child it cannot
+      // describe; DSH 0.2.1 records executions delegated to an external agent as v2.
       if (!(
         (data.version === 0 && (data.mode === "one-shot" || data.mode === "continuable")) ||
-        (data.version === 2 && data.mode === "external")
+        (data.version === 1 &&
+          (data.mode === "one-shot" || data.mode === "continuable" || data.mode === "unknown")) ||
+        (data.version === 2 && data.mode === "external") ||
+        (named && (data.mode === "continuable" || data.mode === "external"))
       ))
         throw invalid("subagent catalog");
+      if (named && !isSubagentName(data.name)) throw invalid("subagent catalog name");
       identifier(data.childId, "subagent catalog childId");
       nonNegativeInteger(data.childCreatedAt, "subagent catalog childCreatedAt");
       if (
@@ -731,6 +763,7 @@ function validateV4Event(event: ModernJournalEvent): void {
       )
         throw invalid("subagent catalog label");
       break;
+    }
     case "team/member":
     case "team/task":
     case "team/message/queued":
@@ -787,6 +820,11 @@ function validateFeedbackCategory(value: unknown): void {
     throw invalid("feedback category");
 }
 
+/** A DSH child name: one lower-case segment of 1–32 characters, never the root's `lead`. */
+function isSubagentName(value: unknown): boolean {
+  return typeof value === "string" && /^[a-z][a-z0-9-]{0,31}$/u.test(value) && value !== "lead";
+}
+
 function validateTeamPayload(type: string, data: Record<string, unknown>): void {
   const key = type === "team/member" ? "member" : type === "team/task" ? "task" : "message";
   const value = data[key];
@@ -810,7 +848,8 @@ function validateTeamPayload(type: string, data: Record<string, unknown>): void 
     requiredOptionalKeys(
       value,
       ["id", "revision", "subject", "description", "status", "blockedBy", "writeScopes"],
-      ["ownerId"],
+      // DSH 0.2.2-rc.2 records the owner's agent path with every new assignment.
+      ["ownerId", "ownerName"],
     );
     nonNegativeInteger(value.revision, "team task revision");
     if (
@@ -820,6 +859,13 @@ function validateTeamPayload(type: string, data: Record<string, unknown>): void 
     )
       throw invalid("team task");
     if (value.ownerId !== undefined) identifier(value.ownerId, "team task ownerId");
+    if (
+      value.ownerName !== undefined &&
+      (value.ownerId === undefined ||
+        typeof value.ownerName !== "string" ||
+        value.ownerName.length === 0)
+    )
+      throw invalid("team task ownerName");
     stringArray(value.blockedBy, "team task blockedBy");
     stringArray(value.writeScopes, "team task writeScopes");
   } else {

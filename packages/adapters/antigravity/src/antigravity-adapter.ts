@@ -1,241 +1,163 @@
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, unlink } from "node:fs/promises";
-import https from "node:https";
-import os from "node:os";
+import { existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import path from "node:path";
-import readline from "node:readline";
-import type { Readable, Writable } from "node:stream";
-
+import type {
+  AvailableCommand,
+  CreateElicitationRequest,
+  CreateElicitationResponse,
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from "@agentclientprotocol/sdk";
 import {
-  unsupportedSteer,
   HarnessOutputChannel,
   sanitizeDiagnosticTail,
+  validateHostApprovalResponse,
+  validateHostQuestionResponse,
   type HarnessAdapter,
-  type HarnessError,
-  type HarnessCommandAccepted,
   type HarnessCommandCapability,
-  type HarnessCommandInvocation,
+  type HarnessError,
   type HarnessInspection,
-  type HarnessModelCatalog,
-  type HarnessModelRef,
   type HarnessOutput,
   type HarnessResult,
   type HarnessSession,
   type HarnessSessionCapabilities,
   type HarnessSessionState,
-  type HarnessUsageStatisticsCapability,
-  type InspectHarnessInput,
-  type HostAgentMessageItem,
+  type HarnessSubagentCapability,
   type HostCommand,
   type HostEvent,
-  type HostFileChange,
-  type HostItem,
+  type HostAgentMessageItem,
+  type HostInteraction,
   type HostItemOutcome,
-  type HostItemSnapshot,
-  type HostSubagentState,
   type HostThreadSnapshot,
   type HostUsage,
-  type InteractionRespondAccepted,
+  type InspectHarnessAccountInput,
+  type InspectHarnessInput,
+  type OpenSessionInput,
+  type ReadThreadSnapshotInput,
+  type TurnOutcome,
+  type TurnStartCommand,
+  type TurnStartAccepted,
+  type TurnSteerCommand,
+  type TurnSteerAccepted,
+  type TurnCancelCommand,
+  type TurnCancelAccepted,
   type InteractionRespondCommand,
+  type InteractionRespondAccepted,
   type ModelSelectCommand,
   type ModelSelectCompleted,
-  type OpenSessionInput,
-  type PermissionModeSelectCommand,
-  type PermissionModeSelectCompleted,
   type ThinkingSelectCommand,
   type ThinkingSelectCompleted,
-  type TurnCancelAccepted,
-  type TurnCancelCommand,
-  type TurnSteerAccepted,
-  type TurnSteerCommand,
-  type TurnOutcome,
-  type TurnStartAccepted,
-  type TurnStartCommand,
+  type PermissionModeSelectCommand,
+  type PermissionModeSelectCompleted,
 } from "@codexhost/harness-adapter";
 import { commandInvocation } from "@codexhost/harness-discovery";
 import {
   harnessIdSchema,
-  harnessModelRefSchema,
-  harnessThinkingOptionIdSchema,
+  harnessPermissionModeIdSchema,
+  hostInteractionIdSchema,
   hostItemIdSchema,
-  nativeCheckpointRefSchema,
-  nativeSessionRefSchema,
-  nativeTurnRefSchema,
-  type HarnessId,
-  type HarnessAccountSnapshot,
+  type HarnessCommandCatalog,
+  type HarnessModelCatalog,
+  type HarnessModelRef,
   type HarnessPermissionModeId,
   type HarnessThinkingOptionId,
-  type HostItemId,
+  type HostTurnId,
   type NativeSessionRef,
   type NativeTurnRef,
 } from "@codexhost/shared-contracts";
-
+import { AntigravityAuthController, type AntigravityAuthDependencies } from "./antigravity-auth.js";
+import { AntigravityAcpTransport } from "./acp-transport.js";
+import {
+  ANTIGRAVITY_MIN_ACP_VERSION,
+  AntigravityTransportError,
+  type AntigravityAcpAvailableModel,
+  type AntigravityAcpConfigOption,
+  type AntigravityAcpEvent,
+  type AntigravityAcpSessionOpenResult,
+  type AntigravityAcpTransportLike,
+  type AntigravityAcpTransportOptions,
+  type AntigravityPromptInputPart,
+  type AntigravityPromptResult,
+  type AntigravityPromptUsage,
+} from "./acp-types.js";
+import {
+  AntigravityToolTracker,
+  buildAcpElicitationResponse,
+  buildAcpPermissionResponse,
+  buildLiveCommandCatalog,
+  compactionItemId,
+  compactionOutcome,
+  projectAcpApprovalInteraction,
+  projectAcpQuestionInteraction,
+  projectReplayedEventsToTurns,
+} from "./acp-projection.js";
+import { AntigravitySessionUsageTracker } from "./acp-usage.js";
 import { resolveAntigravityExecutable } from "./command.js";
-import { forkAntigravitySession } from "./fork.js";
-import { AntigravityHistory, antigravityHookDirectory } from "./history.js";
+import { forkAntigravitySession, nativeConversationDbPath, validNativeSessionRef } from "./fork.js";
 import {
-  antigravityAvailableThinkingOptions,
-  antigravityModelArguments,
+  normalizeAntigravityStoredModelRef,
   parseAntigravityModels,
+  parseAntigravityAcpModelCatalog,
+  readAcpEffectiveModelState,
+  recoverAntigravityStoredThinkingOption,
+  resolveAntigravityAcpModelSelection,
+  splitAntigravityModelAndEffort,
 } from "./model-catalog.js";
+import { AntigravityWakeObserver } from "./wake-observer.js";
+import { AntigravityReplyBoundaries } from "./reply-boundaries.js";
 import {
+  readNativeGenericToolOutputSync,
+  readNativeHistory,
+  readNativeStepWatermark,
+  readNativeTurnCompactions,
+} from "./native-replay.js";
+import { normalizeAntigravityNativeTitle, readNativeSessionTitle } from "./native-title.js";
+import { observeNativeTurnCount, readNativeTurnCount } from "./native-turn-boundaries.js";
+import {
+  isTimestampInPromptWindows,
+  mergePromptWindows,
+  readPromptWindows,
+  savePromptWindows,
+  type AntigravityPromptWindow,
+} from "./prompt-windows.js";
+import {
+  ANTIGRAVITY_DEFAULT_PERMISSION_MODE_ID,
   ANTIGRAVITY_PERMISSION_MODE_CATALOG,
   decodeAntigravityPermissionModeId,
-  type AntigravityPermissionMode,
 } from "./permission-modes.js";
+import {
+  fetchAntigravityQuota,
+  probeAntigravityAcpTier,
+  projectAntigravityQuota,
+  type AntigravityQuotaReading,
+  type AntigravityQuotaSnapshot,
+} from "./quota.js";
+import { readNativeDbFingerprint } from "./native-db-fingerprint.js";
 import { rollbackAntigravityLastTurn } from "./rollback.js";
+import { AntigravitySessionImport } from "./session-import.js";
+import * as skillDiscovery from "./skill-discovery.js";
 import { ANTIGRAVITY_COMMAND_CATALOG, parseAndFormatAntigravityCommand } from "./slash-commands.js";
 import {
-  codeActionFileChange,
-  requestAntigravityTrajectorySteps,
-  type AntigravityCodeAction,
-} from "./code-action-diff.js";
-import { fetchAntigravityQuota, type AntigravityQuotaSnapshot } from "./quota.js";
-import { AntigravityQuestionBridge } from "./question-bridge.js";
-import { AntigravitySubagents } from "./subagents.js";
-import { nativeSubagentIdSchema, readSubagentTranscript } from "./subagent-transcript.js";
-import { createAntigravityUsageStatistics } from "./usage-statistics.js";
-import {
-  antigravityToolErrorMessage,
-  isAntigravityPermissionDenial,
-  isRecord,
-  parseAntigravityStreamLine,
-  type AntigravityResultEvent,
-  type AntigravityStepUpdateEvent,
-  type AntigravityStreamEvent,
-  type AntigravityUsage,
-} from "./stream-events.js";
-import {
-  completeAntigravityToolItem,
-  isAntigravityFileMutatingTool,
-  startAntigravityToolItem,
-  toolTargetFile,
-} from "./tool-projection.js";
+  AntigravitySubagents,
+  readNativeSubagentStatus,
+  readRunningNativeSubagentIds,
+} from "./subagents.js";
+import { readSubagentTranscript } from "./subagent-transcript.js";
+import { antigravityHome, createAntigravityUsageStatistics } from "./usage-statistics.js";
 
-export interface AntigravityAdapterOptions {
-  command?: string;
-  environment?: NodeJS.ProcessEnv;
-  inspectTimeoutMs?: number;
-  printTimeout?: string;
-  toolOutputLimit?: number;
-  subagentObservationTimeoutMs?: number;
-  /**
-   * How long a finished Turn's cleanup waits for its agy to report closing after signalling it.
-   * A child that keeps agy's output open must not hold later Turns' cleanup or close().
-   */
-  turnCleanupWaitMs?: number;
-}
+const harnessId = harnessIdSchema.parse("antigravity");
+const SKIP = "dangerously-skip-permissions";
+export const QUOTA_REFRESH_COOLDOWN_MS = 300_000;
+export const QUOTA_REFRESH_MAX_BACKOFF_MS = 3_600_000;
+export const DETACHED_TOOL_CALL_IDLE_TTL_MS = 10 * 60_000;
+export const EMPTY_MODEL_CATALOG_RETRY_DELAY_MS = 400;
+const QUOTA_BACKOFF_MAX_EXPONENT = 4;
+const QUOTA_SEVERE_ERROR_PATTERN = /\b(?:429|403)\b|RESOURCE_EXHAUSTED|PERMISSION_DENIED/iu;
+const COMPACTION_SYNC_DEBOUNCE_MS = 120;
 
-interface ActiveTurn {
-  command: TurnStartCommand;
-  /** Model passed to this CLI invocation, independent of later selections. */
-  model: HarnessModelRef | undefined;
-  process: ChildProcessByStdio<Writable, Readable, Readable>;
-  exited: Promise<void>;
-  questions: AntigravityQuestionBridge;
-  subagents: AntigravitySubagents;
-  logPath: string;
-  agentItem: HostAgentMessageItem | null;
-  agentText: string;
-  tools: Map<number, HostItem>;
-  completedItems: HostItemSnapshot[];
-  stderr: string;
-  cancellationRequested: boolean;
-  receivedResult: boolean;
-  /** agy's own effective permission mode, as reported by the `init` event. */
-  nativePermissionMode: string | null;
-  /** First tool denial of the Turn, kept to explain an otherwise empty result. */
-  permissionDenial: string | null;
-  latestUsage: HostUsage | null;
-  contextUsagePromise: Promise<Pick<
-    HostUsage,
-    "contextUsedTokens" | "contextWindowTokens"
-  > | null> | null;
-  /**
-   * Serializes stream handling: resolving a real edit diff needs an awaited
-   * Language Server round trip, and Items must still reach the Host in the
-   * order agy reported them.
-   */
-  queue: Promise<void>;
-  /** Applied edits already claimed by a tool step, so a repeat edit of the
-   * same file maps to the next recorded Code Action rather than the first. */
-  codeActionCursor: number;
-  fileChanges: Map<number, HostFileChange>;
-  /** First sighting of a step whose Item was deferred: agy names the tool and
-   * its parameters when the step opens, not when it ends. */
-  pendingSteps: Map<number, AntigravityStepUpdateEvent["step_update"]>;
-  httpsPort: number | null;
-}
-
-const antigravityHarnessId = harnessIdSchema.parse("antigravity");
-const DEFAULT_INSPECT_TIMEOUT_MS = 20_000;
-const DEFAULT_PRINT_TIMEOUT = "30m";
-const DEFAULT_TOOL_OUTPUT_LIMIT = 64_000;
-const DEFAULT_SUBAGENT_OBSERVATION_TIMEOUT_MS = 30_000;
-/** How long a finished Turn's agy may take to exit after its stdin closes before it is signalled. */
-const NATIVE_EXIT_GRACE_MS = 2_000;
-const DEFAULT_TURN_CLEANUP_WAIT_MS = 5_000;
-const CONTEXT_USAGE_TIMEOUT_MS = 8_000;
-const CONTEXT_USAGE_RETRY_MS = 100;
-const TRAJECTORY_TIMEOUT_MS = 2_000;
-const GEMINI_CONTEXT_WINDOW_TOKENS = 1_048_576;
-const CLAUDE_CONTEXT_WINDOW_TOKENS = 200_000;
-
-/**
- * agy names a tool and its parameters when a step opens and repeats only what
- * changed when it ends, so a step whose Item was deferred has to carry that
- * opening detail forward.
- */
-function mergePendingStep(
-  pending: AntigravityStepUpdateEvent["step_update"] | undefined,
-  step: AntigravityStepUpdateEvent["step_update"],
-): AntigravityStepUpdateEvent["step_update"] {
-  if (!pending) return step;
-  const toolName = step.tool_name ?? pending.tool_name;
-  const name = step.tool_info?.name ?? pending.tool_info?.name;
-  const parameters = step.tool_info?.parameters ?? pending.tool_info?.parameters;
-  const output = step.tool_info?.output ?? pending.tool_info?.output;
-  const error = step.tool_info?.error ?? pending.tool_info?.error;
-  return {
-    ...pending,
-    ...step,
-    ...(toolName !== undefined ? { tool_name: toolName } : {}),
-    ...(step.tool_info !== undefined || pending.tool_info !== undefined
-      ? {
-          tool_info: {
-            ...(name !== undefined ? { name } : {}),
-            ...(parameters !== undefined ? { parameters } : {}),
-            ...(output !== undefined ? { output } : {}),
-            ...(error !== undefined ? { error } : {}),
-          },
-        }
-      : {}),
-  };
-}
-
-/**
- * agy reports a tool target with the platform's own separators while its
- * trajectory reports a `file://` URI, so the two only compare after both are
- * resolved — case-insensitively where the filesystem is.
- */
-function sameFile(left: string, right: string): boolean {
-  const a = path.resolve(left);
-  const b = path.resolve(right);
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-export function resolveAntigravityContextWindow(modelId?: string, reportedWindow?: number): number {
-  if (modelId && /^claude(?:[-_.]|$)/iu.test(modelId)) {
-    return CLAUDE_CONTEXT_WINDOW_TOKENS;
-  }
-  if (!modelId || /^gemini(?:[-_.]|$)/iu.test(modelId)) {
-    return GEMINI_CONTEXT_WINDOW_TOKENS;
-  }
-  return reportedWindow && reportedWindow > 0 ? reportedWindow : GEMINI_CONTEXT_WINDOW_TOKENS;
-}
-
-const CAPABILITIES: HarnessSessionCapabilities = {
+export const antigravitySessionCapabilities: HarnessSessionCapabilities = {
   configuration: {
     selectModel: true,
     selectThinkingOption: true,
@@ -244,401 +166,1236 @@ const CAPABILITIES: HarnessSessionCapabilities = {
   },
   history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
   subagents: { observe: true, readTranscript: true },
+  autonomousTurns: { observe: true },
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+export interface AntigravityAdapterOptions {
+  command?: string;
+  environment?: NodeJS.ProcessEnv;
+  authSlotsDir?: string;
+  authDependencies?: AntigravityAuthDependencies;
+  inspectTimeoutMs?: number;
+  commandTimeoutMs?: number;
+  closeTimeoutMs?: number;
+  printTimeout?: string;
+  toolOutputLimit?: number;
+  subagentObservationTimeoutMs?: number;
+  detachedToolCallIdleTtlMs?: number;
+  turnCleanupWaitMs?: number;
+  emptyModelCatalogRetryDelayMs?: number;
+  createTransport?: (options: AntigravityAcpTransportOptions) => AntigravityAcpTransportLike;
 }
-
-function invalidState(message: string): HarnessError {
-  return { code: "invalidState", message, retryable: false };
+function findModelConfigOption(
+  configOptions: readonly AntigravityAcpConfigOption[],
+): AntigravityAcpConfigOption | undefined {
+  return configOptions.find((entry) => entry.category === "model" || entry.id === "model");
 }
-
-/** Resolves once `promise` settles or `timeoutMs` passes, whichever comes first. */
-function settledWithin(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
-    const settle = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    void promise.then(settle, settle);
-  });
-}
-
-export const ANTIGRAVITY_WORKSPACE_FILE_INSTRUCTION =
-  "[System Instruction: When creating new files in the workspace, you MUST use the write_to_file tool. When modifying existing files, use the replace_file_content tool. CRITICAL: NEVER include ArtifactMetadata when calling write_to_file for workspace files (ArtifactMetadata is strictly reserved for artifacts in the brain directory, and providing it for workspace files causes a path validation rejection). Do NOT use terminal commands (such as Set-Content, Out-File, echo, or cat) to create or write code files. For clarification, ask_question is connected to the codexhost Desktop through a Hook. Use single-choice or text questions. The Hook returns the actual user response in its reason while blocking the native auto-skip behavior; do not retry merely because the native tool reports it was blocked.]\n\n";
-
-/**
- * agy also receives the Question Hook directory as a workspace (`--add-dir`), so the Turn prompt
- * names the project directory; otherwise a terminal command can run in the Hook directory.
- */
-function antigravityWorkingDirectoryInstruction(cwd: string): string {
-  return `[System Instruction: The project working directory is ${JSON.stringify(cwd)}. Run terminal commands and resolve relative file paths in this directory unless the task requires another one.]\n\n`;
-}
-
-export function formatAntigravityTurnPrompt(text: string, cwd?: string): string {
-  if (text.startsWith("/") || text.includes("ArtifactMetadata")) {
-    return text;
-  }
-  const workingDirectory = cwd ? antigravityWorkingDirectoryInstruction(cwd) : "";
-  return `${ANTIGRAVITY_WORKSPACE_FILE_INSTRUCTION}${workingDirectory}${text}`;
-}
-
-/**
- * Headless agy answers a permission request by denying it, then reports the
- * Turn as successful with an empty response. Without this the user sees a Turn
- * that silently did nothing. The denial echoes the rejected command line, so it
- * is redacted before it leaves the Adapter.
- */
-export function permissionDeniedTurnError(nativeMode: string | null, denial: string): HarnessError {
-  const mode = nativeMode ? ` '${nativeMode}'` : "";
-  return {
-    code: "nativeFailure",
-    message:
-      `Antigravity denied a tool call under its${mode} permission mode and produced no response. ` +
-      "codexhost uses native Skip permissions and does not enforce tool permissions. " +
-      "Check Antigravity CLI diagnostics and native Hooks for the denial; Desktop approvals and Configured permissions are not supported.",
-    retryable: false,
-    diagnostic: sanitizeDiagnosticTail(denial),
-  };
-}
-
-function safeToken(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-
-function contextWindowMetadata(value: unknown): Record<string, unknown> | null {
-  if (!isRecord(value)) return null;
-  const trajectory = isRecord(value.trajectory) ? value.trajectory : value;
-  const generatorMetadata = trajectory.generatorMetadata;
-  if (!Array.isArray(generatorMetadata)) return null;
-  const first = generatorMetadata[0];
-  if (!isRecord(first) || !isRecord(first.chatModel)) return null;
-  const chatStartMetadata = first.chatModel.chatStartMetadata;
-  if (!isRecord(chatStartMetadata) || !isRecord(chatStartMetadata.contextWindowMetadata)) {
-    return null;
-  }
-  return chatStartMetadata.contextWindowMetadata;
-}
-
-/** Parses the real context counters exposed by agy's local Language Server. */
-export function parseAntigravityContextUsage(
-  value: unknown,
-  modelId?: string,
-): Pick<HostUsage, "contextUsedTokens" | "contextWindowTokens"> | null {
-  const metadata = contextWindowMetadata(value);
-  if (!metadata) return null;
-  const breakdown = isRecord(metadata.tokenBreakdown) ? metadata.tokenBreakdown : null;
-  const used = safeToken(
-    metadata.estimatedTokensUsed ??
-      metadata.estimated_tokens_used ??
-      breakdown?.totalTokens ??
-      breakdown?.total_tokens,
+function emptyModelCatalogError(): AntigravityTransportError {
+  return new AntigravityTransportError(
+    "unavailable",
+    "Antigravity did not return model configuration (upstream network or service may be temporarily unavailable)",
   );
-  const window = safeToken(metadata.maxContextTokens ?? metadata.max_context_tokens);
-  if (used === undefined) return null;
-  const contextWindowTokens = resolveAntigravityContextWindow(modelId, window);
-  return { contextUsedTokens: used, contextWindowTokens };
 }
-
-function requestAntigravityContextUsage(
-  port: number,
-  conversationId: string,
-  timeoutMs: number,
-  modelId?: string,
-): Promise<Pick<HostUsage, "contextUsedTokens" | "contextWindowTokens"> | null> {
-  return new Promise((resolve) => {
-    const request = https.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata",
-        method: "POST",
-        rejectUnauthorized: false,
-        timeout: timeoutMs,
-        headers: { "content-type": "application/json" },
-      },
-      (response) => {
-        let body = "";
-        response.setEncoding("utf8");
-        response.on("data", (chunk: string) => {
-          body += chunk;
-        });
-        response.on("end", () => {
-          if (response.statusCode !== 200) return resolve(null);
-          try {
-            resolve(parseAntigravityContextUsage(JSON.parse(body), modelId));
-          } catch {
-            resolve(null);
-          }
-        });
-      },
-    );
-    request.on("timeout", () => request.destroy());
-    request.on("error", () => resolve(null));
-    request.end(
-      JSON.stringify({
-        cascadeId: conversationId,
-        generatorMetadataOffset: 0,
-        includeMessages: false,
-      }),
-    );
+async function waitWithAbort(delayMs: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  if (delayMs <= 0) return true;
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(!signal.aborted);
+    }, delayMs);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
-
-async function antigravityHttpsPort(logPath: string): Promise<number | null> {
-  try {
-    const log = await readFile(logPath, "utf8");
-    const match = log.match(
-      /Language server listening on random port at (\d+) for HTTPS \(gRPC\)/iu,
-    );
-    const port = match ? Number(match[1]) : Number.NaN;
-    return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : null;
-  } catch {
-    return null;
-  }
+function ok<T>(value: T): HarnessResult<T> {
+  return { ok: true, value };
 }
-
-async function pollAntigravityContextUsage(
-  logPath: string,
-  conversationId: string,
-  modelId?: string,
-  isDone?: () => boolean,
-): Promise<Pick<HostUsage, "contextUsedTokens" | "contextWindowTokens"> | null> {
-  const deadline = Date.now() + CONTEXT_USAGE_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const port = await antigravityHttpsPort(logPath);
-    if (port !== null) {
-      const usage = await requestAntigravityContextUsage(
-        port,
-        conversationId,
-        CONTEXT_USAGE_RETRY_MS,
-        modelId,
-      );
-      if (usage) return usage;
-    }
-    if (isDone?.()) break;
-    await new Promise<void>((resolve) => setTimeout(resolve, CONTEXT_USAGE_RETRY_MS));
-  }
-  return null;
+function err(code: HarnessError["code"], message: string, retryable = false): HarnessResult<never> {
+  return { ok: false, error: { code, message, retryable } };
 }
-
-/**
- * Host usage from one agy usage object. A step's usage describes one model request, whose prompt
- * estimates the context in use; agy reports that prompt as `input_tokens` plus the separate
- * `cache_read_tokens`. A result's usage sums every request of the native Conversation, so it
- * carries context only when agy names it.
- */
-function hostUsage(
-  value: AntigravityUsage | undefined,
-  modelId: string | undefined,
-  scope: "request" | "conversation",
-): HostUsage | null {
-  if (!value) return null;
-  const inputTokens = safeToken(value.input_tokens);
-  const outputTokens = safeToken(value.output_tokens);
-  const reasoningOutputTokens = safeToken(value.thinking_tokens);
-  const totalTokens = safeToken(value.total_tokens);
-  const requestPromptTokens =
-    scope === "request" && inputTokens !== undefined
-      ? inputTokens + (safeToken(value.cache_read_tokens) ?? 0)
-      : undefined;
-  const contextUsedTokens =
-    safeToken(value.context_used_tokens ?? value.estimated_tokens_used) ?? requestPromptTokens;
-  const rawWindow = safeToken(value.context_window_tokens ?? value.max_context_tokens);
-  const contextWindowTokens =
-    contextUsedTokens !== undefined || rawWindow !== undefined
-      ? resolveAntigravityContextWindow(modelId, rawWindow)
-      : undefined;
-  const usage: HostUsage = {
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
-    ...(totalTokens !== undefined ? { totalTokens } : {}),
-    ...(contextUsedTokens !== undefined &&
-    contextWindowTokens !== undefined &&
-    contextWindowTokens > 0
-      ? { contextUsedTokens, contextWindowTokens }
-      : {}),
-  };
-  return Object.keys(usage).length > 0 ? usage : null;
-}
-
-function normalizedProcessError(
-  detail: string,
-  fallback: string,
-  exposeDetail = false,
-): HarnessError {
-  const nativeDetail = detail.trim();
-  // stderr can echo the invoked command line, so retain its existing redacted
-  // diagnostic tail. A structured result.error is shown verbatim below.
-  const diagnostic = sanitizeDiagnosticTail(nativeDetail);
-  if (/sign[ -]?in|authenticat|credential|login/iu.test(nativeDetail)) {
+export function normalizeAntigravityError(error: unknown): HarnessError {
+  if (error instanceof AntigravityTransportError)
     return {
-      code: "authenticationRequired",
-      message: exposeDetail ? nativeDetail || fallback : diagnostic || fallback,
-      retryable: false,
+      code: error.toHarnessErrorCode(),
+      message: sanitizeDiagnosticTail(error.message),
+      retryable: error.retryable,
+      ...(error.diagnostic ? { diagnostic: sanitizeDiagnosticTail(error.diagnostic) } : {}),
     };
-  }
+  const message = sanitizeDiagnosticTail(error instanceof Error ? error.message : String(error));
+  const code = (error as NodeJS.ErrnoException)?.code;
   return {
-    code: "nativeFailure",
-    message: exposeDetail && nativeDetail ? `${fallback}: ${nativeDetail}` : fallback,
-    // These native rejections need a changed precondition or a quota reset;
-    // immediately replaying a Turn (and its tools) cannot resolve them.
-    retryable: !/User location is not supported for the API use|Individual quota reached/iu.test(
-      nativeDetail,
-    ),
-    ...(diagnostic ? { stderrTail: diagnostic.slice(-4_000) } : {}),
+    code:
+      code === "ENOENT"
+        ? "notInstalled"
+        : /authenticat|sign.?in|login|credential/iu.test(message)
+          ? "authenticationRequired"
+          : "nativeFailure",
+    message,
+    retryable: false,
   };
 }
-
-async function runBuffered(
+function runCli(
   executable: string,
-  arguments_: string[],
+  args: readonly string[],
   cwd: string,
   environment: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string }> {
-  const invocation = commandInvocation(executable, arguments_, environment);
-  return await new Promise((resolve, reject) => {
+  timeout: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const invocation = commandInvocation(executable, [...args], environment);
+  return new Promise((resolve, reject) => {
+    execFile(
+      invocation.command,
+      invocation.arguments,
+      {
+        cwd,
+        env: environment,
+        timeout,
+        signal,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (error, stdout) => (error ? reject(error) : resolve(stdout)),
+    );
+  });
+}
+function runQuotaCli(
+  executable: string,
+  args: readonly string[],
+  cwd: string,
+  environment: NodeJS.ProcessEnv,
+  timeout: number,
+  signal: AbortSignal,
+  onStderr?: (stderr: string) => void,
+): Promise<string> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  const invocation = commandInvocation(executable, [...args], environment);
+  return new Promise((resolve, reject) => {
     const child = spawn(invocation.command, invocation.arguments, {
       cwd,
       env: environment,
-      ...(signal ? { signal, killSignal: "SIGKILL" as const } : {}),
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-      stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const maxBytes = 4 * 1024 * 1024;
+    const maxStderrChars = 64 * 1024;
+    const finish = (done: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (stderr) onStderr?.(stderr);
+      done();
+    };
+    const onAbort = () => {
+      child.kill("SIGKILL");
+      finish(() => reject(signal.reason ?? new Error("Aborted")));
+    };
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(`Antigravity CLI timed out after ${timeoutMs} ms`));
-    }, timeoutMs);
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
+      child.kill("SIGKILL");
+      finish(() => reject(new Error("Antigravity quota command timed out")));
+    }, timeout);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+    child.on("error", (error) => {
+      finish(() => reject(error));
     });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve({ stdout, stderr });
-      else reject(new Error(stderr.trim() || `Antigravity CLI exited with code ${String(code)}`));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (settled || stderr.length >= maxStderrChars) return;
+      stderr += chunk.slice(0, maxStderrChars - stderr.length);
+    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (settled) return;
+      stdout += chunk;
+      if (Buffer.byteLength(stdout, "utf8") > maxBytes) {
+        child.kill("SIGKILL");
+        finish(() => reject(new Error("Antigravity quota output exceeded 4 MiB")));
+        return;
+      }
+      if (stdout.includes("\n") && stdout.includes('"command_result"')) {
+        for (const line of stdout.split(/\r?\n/u).slice(0, -1)) {
+          if (line.includes('"command_result"')) {
+            const exitTimer = setTimeout(() => {
+              child.kill("SIGKILL");
+            }, 2_000);
+            exitTimer.unref?.();
+            child.once("close", () => clearTimeout(exitTimer));
+            child.unref();
+            finish(() => resolve(stdout));
+            return;
+          }
+        }
+      }
+    });
+    child.on("close", (code) => {
+      if (code === 0) finish(() => resolve(stdout));
+      else finish(() => reject(new Error(`Antigravity quota exited with code ${code ?? "null"}`)));
     });
   });
 }
-
-class AntigravitySession implements HarnessSession {
-  readonly harnessId: HarnessId = antigravityHarnessId;
-  readonly capabilities = CAPABILITIES;
-  readonly commands: HarnessCommandCapability;
-  readonly initialUsage: HostUsage | null = null;
-  readonly outputs: AsyncIterable<HarnessOutput>;
+interface RequestedConfiguration {
+  model?: HarnessModelRef | undefined;
+  thinkingOptionId?: HarnessThinkingOptionId | undefined;
+  permissionModeId?: HarnessPermissionModeId | undefined;
+}
+interface SessionOptions extends RequestedConfiguration {
+  cwd: string;
+  environment: NodeJS.ProcessEnv;
+  nativeRef?: NativeSessionRef;
+  unattended: boolean;
+  adapter: AntigravityAdapterOptions;
+  knownCatalog?: () => HarnessModelCatalog | undefined;
+  quota: SessionQuota;
+  liveAccount?: () => Promise<string | undefined>;
+  onClosed(session: AntigravitySession): void;
+}
+/** The Adapter's account-wide quota cache, projected for one Session's Model. */
+interface SessionQuota {
+  read(modelId: string | undefined): AntigravityQuotaSnapshot | null;
+  refresh(options?: { activeTurn?: boolean }): void;
+}
+interface DetachedToolCallActivity {
+  detachedAtMs: number;
+  lastUpdatedAtMs: number;
+}
+type AntigravityToolEvent = Extract<AntigravityAcpEvent, { type: "tool.call" | "tool.update" }>;
+interface PendingSubagentLookup {
+  event: AntigravityToolEvent;
+  timer: ReturnType<typeof setTimeout>;
+}
+const SUBAGENT_NATIVE_LOOKUP_RETRY_DELAYS_MS = [50, 150, 350, 750] as const;
+interface ActiveTurn {
+  turnId: HostTurnId;
+  cancelled: boolean;
+  ended: boolean;
+  promptPhase: "notSubmitted" | "submitted" | "returned";
+  readonly accounting: AbortController;
+  submittedAtMs?: number;
+  lastSubmittedAtMs?: number;
+  expectedInputs?: number;
+  returnedAtMs?: number;
+  steered?: boolean;
+  promptChain?: Promise<AntigravityPromptResult>[];
+  firstOutputAtMs?: number;
+  hasToolCalls?: boolean;
+  dbPath?: string;
+  compactionAfterStep?: number;
+  compactionDbFingerprint?: string | undefined;
+  compactionWork?: Promise<void> | undefined;
+  compactionDirty?: boolean | undefined;
+  compactionForce?: boolean | undefined;
+  compactionTimer?: ReturnType<typeof setTimeout> | undefined;
+  compactionLastSyncAtMs?: number | undefined;
+  readonly emittedCompactions: Set<number>;
+  tracker?: AntigravityToolTracker;
+  pendingSubagentLookups?: Map<string, PendingSubagentLookup>;
+  detachedToolCallIds: Map<string, DetachedToolCallActivity>;
+  replyBoundaries?: AntigravityReplyBoundaries;
+  readonly replyItems: HostAgentMessageItem[];
+  readonly openReplies: Set<HostAgentMessageItem>;
+  replyCursor: number;
+  nativeReplyCursor: number;
+  textItem?:
+    | HostAgentMessageItem
+    | {
+        type: "reasoning";
+        itemId: ReturnType<typeof hostItemIdSchema.parse>;
+        text: string;
+      }
+    | undefined;
+}
+interface PendingInteraction {
+  owner: ActiveTurn;
+  toolCallId?: string;
+  interaction: HostInteraction;
+  respond(
+    command: InteractionRespondCommand,
+  ): RequestPermissionResponse | CreateElicitationResponse;
+  resolve(value: RequestPermissionResponse | CreateElicitationResponse): void;
+  cancelValue: RequestPermissionResponse | CreateElicitationResponse;
+}
+export class AntigravitySession implements HarnessSession {
+  readonly harnessId = harnessId;
+  readonly capabilities: HarnessSessionCapabilities = ((session: AntigravitySession) => ({
+    ...antigravitySessionCapabilities,
+    nativeAutoTitle: true,
+    // Read live: agy acp (>= 1.5.0) accepts concurrent session/prompt steering only while
+    // a prompt is submitted and not yet cancelled or responded.
+    get steer(): boolean {
+      return session.#canSteer();
+    },
+  }))(this);
   readonly #channel = new HarnessOutputChannel<HarnessOutput>();
-  readonly #cwd: string;
-  readonly #environment: NodeJS.ProcessEnv;
-  readonly #executable: string;
-  readonly #onClosed: () => void;
-  readonly #printTimeout: string;
-  readonly #toolOutputLimit: number;
-  readonly #subagentObservationTimeoutMs: number;
-  readonly #turnCleanupWaitMs: number;
-  readonly #history: AntigravityHistory;
-  readonly #subagentObservers = new Set<AntigravitySubagents>();
-  #active: ActiveTurn | null = null;
-  #preparingQuestions: Promise<AntigravityQuestionBridge> | null = null;
-  #questionCleanup: Promise<void> = Promise.resolve();
+  readonly outputs = this.#channel.outputs;
+  readonly #options: SessionOptions;
+  readonly #subagents: AntigravitySubagents;
+  #state: HarnessSessionState = {};
+  #requested: RequestedConfiguration;
+  #explicitThinkingRequested = false;
+  #transport: AntigravityAcpTransportLike | undefined;
+  #startupCleanup: "released" | "uncertain" | undefined;
+  #opening: Promise<void> | undefined;
+  #transportAccount: string | undefined;
+  #availableModels: AntigravityAcpAvailableModel[] = [];
+  #configOptions: AntigravityAcpConfigOption[] = [];
+  #catalog: HarnessModelCatalog | undefined;
+  #commands: HarnessCommandCatalog = ANTIGRAVITY_COMMAND_CATALOG;
+  #commandsGeneration = 0;
+  #commandsReadyGeneration = 0;
+  readonly #commandsStateWaiters = new Set<() => void>();
+  // Null means a raw count increase alone cannot identify the next prompt.
+  #confirmedCount: number | null = null;
+  #lastTurnCompletedAtMs: number | undefined;
+  readonly #confirmedCheckpoints = new Set<string>();
+  #active: ActiveTurn | undefined;
+  #wakes: AntigravityWakeObserver | undefined;
+  #postPromptWake = false;
+  // Intervals during which a prompt chain was in flight on ACP; wakes started inside
+  // any window streamed into that user Turn and must not be split or republished.
+  #promptWindows: AntigravityPromptWindow[] = [];
+  #unsavedPromptWindows: AntigravityPromptWindow[] = [];
+  #promptWindowWrites: Promise<void> = Promise.resolve();
+  #toolOwners = new Map<string, ActiveTurn>();
+  #settledToolCallIds = new Set<string>();
+  #pending = new Map<string, PendingInteraction>();
+  #usage: AntigravitySessionUsageTracker | undefined;
+  #usageWork: Promise<void> | undefined;
+  #usageDirty = false;
+  #usageRetry: ReturnType<typeof setTimeout> | undefined;
+  #usageTurnId: HostTurnId | undefined;
+  #lastUsageKey: string | undefined;
+  #lastUsageComplete: boolean | undefined;
+  #lastUsageTurnId: HostTurnId | undefined;
+  #abort = new AbortController();
   #closed = false;
-  #model: HarnessModelRef | undefined;
-  #nativeRef: NativeSessionRef | undefined;
-  /** The last result's `response`: agy carries earlier Turns' replies in it. */
-  #lastResultResponse = "";
-  #permissionMode: AntigravityPermissionMode;
-  #thinkingOptionId: HarnessThinkingOptionId | undefined;
-  readonly #catalog: HarnessModelCatalog | undefined;
+  #faulted = false;
+  #closing: Promise<void> | undefined;
+  #configurationQueue: Promise<void> | undefined;
+  #historyOperation = false;
+  #creditsModelId: string | undefined;
+  // A native title must never reach the Host before the first session.state.changed
+  // commits the new Session's nativeRef; #pendingTitle holds it until then.
+  #statePublished = false;
+  #pendingTitle: string | undefined;
+  #publishedTitle: string | undefined;
+  #titleReadWork: Promise<void> | undefined;
 
-  constructor(input: {
-    catalog?: HarnessModelCatalog;
-    cwd: string;
-    environment: NodeJS.ProcessEnv;
-    executable: string;
-    model?: HarnessModelRef;
-    nativeRef?: NativeSessionRef;
-    history: AntigravityHistory;
-    permissionMode: AntigravityPermissionMode;
-    printTimeout: string;
-    thinkingOptionId?: HarnessThinkingOptionId;
-    toolOutputLimit: number;
-    subagentObservationTimeoutMs: number;
-    turnCleanupWaitMs: number;
-    onClosed(): void;
-  }) {
-    this.#catalog = input.catalog;
-    this.#cwd = input.cwd;
-    this.#environment = input.environment;
-    this.#executable = input.executable;
-    this.#history = input.history;
-    this.#model = input.model ?? input.history.model;
-    this.#nativeRef = input.nativeRef;
-    this.#permissionMode = input.permissionMode;
-    this.#printTimeout = input.printTimeout;
-    this.#thinkingOptionId = input.thinkingOptionId ?? input.history.thinkingOptionId;
-    this.#toolOutputLimit = input.toolOutputLimit;
-    this.#subagentObservationTimeoutMs = input.subagentObservationTimeoutMs;
-    this.#turnCleanupWaitMs = input.turnCleanupWaitMs;
-    this.#onClosed = input.onClosed;
-    this.initialState = this.#state();
-    this.outputs = this.#channel.outputs;
-    this.commands = {
-      list: async () => ({ ok: true, value: ANTIGRAVITY_COMMAND_CATALOG }),
-      execute: (command) => this.#executeHarnessCommand(command),
+  constructor(options: SessionOptions) {
+    this.#options = options;
+    if (options.nativeRef) this.#state = { nativeRef: options.nativeRef };
+    this.#requested = {
+      model: options.model,
+      thinkingOptionId: options.thinkingOptionId,
+      permissionModeId: options.permissionModeId,
     };
+    this.#creditsModelId = options.model?.id;
+    this.#subagents = new AntigravitySubagents({
+      parentId: () => this.nativeRef?.nativeSessionId,
+      cwd: options.cwd,
+      home: antigravityHome(options.environment),
+      outputLimit: options.adapter.toolOutputLimit ?? 64_000,
+      observationTimeoutMs: options.adapter.subagentObservationTimeoutMs ?? 30_000,
+      emit: (event) => this.#emit(event),
+    });
+    if (options.nativeRef) void this.#refreshStoredTitle(options.nativeRef.nativeSessionId);
   }
-
+  get initialState(): HarnessSessionState {
+    return { ...this.#state };
+  }
+  modelCatalog(): HarnessModelCatalog | undefined {
+    return this.#catalog;
+  }
+  get initialUsage(): HostUsage | null {
+    return this.#usage?.currentUsage() ?? null;
+  }
   get nativeRef(): NativeSessionRef | undefined {
-    return this.#nativeRef;
+    return this.#state.nativeRef;
   }
-
-  get model(): HarnessModelRef | undefined {
-    return this.#model;
+  get failedStartupReleased(): boolean {
+    return this.#startupCleanup === "released";
   }
-
-  get thinkingOptionId(): HarnessThinkingOptionId | undefined {
-    return this.#thinkingOptionId;
+  #hasPendingInteractionForTool(owner: ActiveTurn, toolCallId: string): boolean {
+    for (const pending of this.#pending.values()) {
+      if (pending.owner === owner && pending.toolCallId === toolCallId) return true;
+    }
+    return false;
   }
-
-  get permissionMode(): AntigravityPermissionMode {
-    return this.#permissionMode;
+  /**
+   * Read-only staleness check for idle-release gating: silent detached tools past TTL stop
+   * blocking idle eviction, without synthesizing fake cancellations or dropping #toolOwners while
+   * the Session stays alive.
+   */
+  #hasActiveDetachedWork(now = Date.now()): boolean {
+    const ttlMs = this.#options.adapter.detachedToolCallIdleTtlMs ?? DETACHED_TOOL_CALL_IDLE_TTL_MS;
+    for (const turn of new Set(this.#toolOwners.values())) {
+      for (const [toolCallId, entry] of turn.detachedToolCallIds) {
+        if (this.#hasPendingInteractionForTool(turn, toolCallId)) return true;
+        if (now - entry.lastUpdatedAtMs < ttlMs) return true;
+      }
+    }
+    return false;
   }
-
-  get history(): AntigravityHistory {
-    return this.#history;
-  }
-
   get isActive(): boolean {
     return (
-      this.#active !== null ||
-      this.#preparingQuestions !== null ||
-      [...this.#subagentObservers].some((observer) => observer.running)
+      !!this.#active ||
+      !!this.#opening ||
+      !!this.#configurationQueue ||
+      this.#subagents.running ||
+      this.#pending.size > 0 ||
+      this.#hasActiveDetachedWork()
     );
   }
-
-  subagentState(id: string): HostSubagentState | undefined {
-    for (const observer of [...this.#subagentObservers].reverse()) {
-      const state = observer.state(id);
-      if (state) return state;
+  hasBackgroundWork(): boolean {
+    return (
+      this.#subagents.running ||
+      !!this.#wakes?.observing ||
+      this.#pending.size > 0 ||
+      this.#hasActiveDetachedWork()
+    );
+  }
+  currentPromptWindows(): AntigravityPromptWindow[] {
+    const turn = this.#active;
+    const activeWindow =
+      turn?.promptPhase === "submitted" &&
+      turn.submittedAtMs !== undefined &&
+      turn.returnedAtMs === undefined
+        ? [{ submittedAtMs: turn.submittedAtMs, returnedAtMs: Number.POSITIVE_INFINITY }]
+        : undefined;
+    return mergePromptWindows(this.#promptWindows, activeWindow);
+  }
+  async #readPersistedPromptWindows(nativeSessionId: string): Promise<AntigravityPromptWindow[]> {
+    try {
+      return await readPromptWindows(nativeSessionId, this.#options.environment);
+    } catch {
+      // Prompt windows are auxiliary replay metadata; degrade to unmerged wakes instead of failing open/history.
+      return [];
     }
-    return historySubagentState(this.#history, id);
+  }
+  async #preparePromptWindows(nativeSessionId: string): Promise<() => AntigravityPromptWindow[]> {
+    const persisted = await this.#readPersistedPromptWindows(nativeSessionId);
+    return () => mergePromptWindows(persisted, this.currentPromptWindows());
+  }
+  #recordPromptWindow(turn: ActiveTurn, nativeSessionId: string): boolean {
+    if (turn.returnedAtMs !== undefined || turn.submittedAtMs === undefined) return false;
+    const returnedAtMs = Math.max(Date.now(), turn.lastSubmittedAtMs ?? turn.submittedAtMs);
+    turn.returnedAtMs = returnedAtMs;
+    const window = { submittedAtMs: turn.submittedAtMs, returnedAtMs };
+    this.#promptWindows.push(window);
+    this.#unsavedPromptWindows.push(window);
+    void this.#flushPromptWindows(nativeSessionId);
+    return true;
+  }
+  #flushPromptWindows(
+    nativeSessionId: string,
+    options?: { propagateError?: boolean },
+  ): Promise<void> {
+    const attempt = this.#promptWindowWrites.then(async () => {
+      const batch = mergePromptWindows(this.#unsavedPromptWindows);
+      if (!batch.length) return;
+      await savePromptWindows(nativeSessionId, batch, this.#options.environment);
+      const saved = new Set(batch.map((entry) => `${entry.submittedAtMs}:${entry.returnedAtMs}`));
+      this.#unsavedPromptWindows = this.#unsavedPromptWindows.filter(
+        (entry) => !saved.has(`${entry.submittedAtMs}:${entry.returnedAtMs}`),
+      );
+    });
+    // Keep the shared queue healthy across transient write failures; callers like close() can still observe failure.
+    this.#promptWindowWrites = attempt.catch(() => undefined);
+    return options?.propagateError ? attempt : this.#promptWindowWrites;
+  }
+  activeForkTurnIndex(checkpointId: string, home: string): number | undefined {
+    if (
+      this.#active?.promptPhase === "submitted" &&
+      this.#confirmedCount !== null &&
+      !this.#opening &&
+      !this.#configurationQueue &&
+      !this.#subagents.running &&
+      !this.#historyOperation &&
+      !this.#closed &&
+      !this.#faulted &&
+      home === antigravityHome(this.#options.environment) &&
+      this.#confirmedCheckpoints.has(checkpointId)
+    )
+      return this.#confirmedCount;
+  }
+  reserveHistoryOperation(): (() => void) | null {
+    if (
+      this.isActive ||
+      this.#wakes?.observing ||
+      this.#historyOperation ||
+      this.#closed ||
+      this.#faulted
+    )
+      return null;
+    this.#historyOperation = true;
+    return () => {
+      this.#historyOperation = false;
+    };
+  }
+  #emit(event: HostEvent): void {
+    this.#channel.emit({ kind: "event", event });
+  }
+  #publishState(): void {
+    this.#emit({ type: "session.state.changed", state: { ...this.#state } });
+    if (this.#state.nativeRef) {
+      this.#statePublished = true;
+      const pendingTitle = this.#pendingTitle;
+      this.#pendingTitle = undefined;
+      if (pendingTitle !== undefined) this.#publishTitle(pendingTitle);
+    }
+    const modelId = this.#state.effectiveModel?.id ?? this.#requested.model?.id;
+    if (modelId !== this.#creditsModelId) {
+      this.#creditsModelId = modelId;
+      this.#emit({ type: "session.accountCredits.changed" });
+    }
+  }
+  #publishTitle(raw: unknown): void {
+    if (this.#closed || this.#faulted) return;
+    const title = normalizeAntigravityNativeTitle(raw);
+    if (!title || title === this.#publishedTitle) return;
+    // A created Session has no nativeRef until the first session.state.changed,
+    // so an early title waits for that commit; a resumed Session is already ready.
+    if (!this.#statePublished && !this.#options.nativeRef) {
+      this.#pendingTitle = title;
+      return;
+    }
+    this.#publishedTitle = title;
+    this.#pendingTitle = undefined;
+    this.#emit({ type: "session.title.changed", title });
+  }
+  async #refreshStoredTitle(nativeSessionId: string): Promise<void> {
+    if (this.#closed || this.#faulted || this.#publishedTitle || this.#titleReadWork) return;
+    const work = (async () => {
+      const title = await readNativeSessionTitle(
+        nativeSessionId,
+        antigravityHome(this.#options.environment),
+        this.#abort.signal,
+      );
+      // A realtime session_info_update wins; a stored title only fills the gap.
+      if (title && !this.#publishedTitle) this.#publishTitle(title);
+    })().finally(() => {
+      if (this.#titleReadWork === work) this.#titleReadWork = undefined;
+    });
+    this.#titleReadWork = work;
+    await work;
+  }
+  get hasActiveTurn(): boolean {
+    return this.#active !== undefined;
+  }
+  /** Leads with the quota group that bills this Session's current Model. */
+  readAccountCredits(): Promise<AntigravityQuotaSnapshot | null> {
+    if (this.#closed) return Promise.resolve(null);
+    this.#options.quota.refresh({ activeTurn: this.#active !== undefined });
+    return Promise.resolve(this.#options.quota.read(this.#creditsModelId));
   }
 
-  readonly initialState: HarnessSessionState;
-
+  #newTransport(skipPermissions: boolean): AntigravityAcpTransportLike {
+    const options: AntigravityAcpTransportOptions = {
+      cwd: this.#options.cwd,
+      ...(this.#options.adapter.command ? { command: this.#options.adapter.command } : {}),
+      environment: this.#options.environment,
+      skipPermissions,
+      ...(this.#options.adapter.commandTimeoutMs !== undefined
+        ? { commandTimeoutMs: this.#options.adapter.commandTimeoutMs }
+        : {}),
+      ...(this.#options.adapter.closeTimeoutMs !== undefined
+        ? { closeTimeoutMs: this.#options.adapter.closeTimeoutMs }
+        : {}),
+      onFault: (error) => {
+        if (this.#transport === transport) this.handleTransportFault(error);
+      },
+    };
+    const transport =
+      this.#options.adapter.createTransport?.(options) ?? new AntigravityAcpTransport(options);
+    return transport;
+  }
+  async initialize(): Promise<void> {
+    if (this.#transport && !this.#opening) return;
+    if (this.#opening) return this.#opening;
+    this.#opening = this.#open().finally(() => {
+      this.#opening = undefined;
+    });
+    return this.#opening;
+  }
+  async #open(): Promise<void> {
+    const delayMs = Math.max(
+      0,
+      this.#options.adapter.emptyModelCatalogRetryDelayMs ?? EMPTY_MODEL_CATALOG_RETRY_DELAY_MS,
+    );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const outcome = await this.#openOnce();
+      if (outcome === "ready" || this.#closed || this.#faulted) return;
+      if (attempt === 0) {
+        const waited = await waitWithAbort(delayMs, this.#abort.signal);
+        if (!waited || this.#closed || this.#faulted) return;
+        continue;
+      }
+      throw emptyModelCatalogError();
+    }
+  }
+  async #releaseFailedStartupTransport(transport: AntigravityAcpTransportLike): Promise<void> {
+    const released = await transport.close().then(
+      () => true,
+      () => false,
+    );
+    if (this.#transport === transport) {
+      if (!released) this.#startupCleanup = "uncertain";
+      else if (!this.nativeRef && !this.#options.nativeRef && this.#startupCleanup !== "uncertain")
+        this.#startupCleanup = "released";
+      this.#transport = undefined;
+      this.#catalog = undefined;
+      this.#availableModels = [];
+      this.#configOptions = [];
+      this.#resetCommandCatalog();
+    }
+  }
+  async #openOnce(): Promise<"ready" | "emptyModelCatalog"> {
+    if (this.#startupCleanup === "released") this.#startupCleanup = undefined;
+    const skip = this.#options.unattended || this.#requested.permissionModeId === SKIP;
+    const transport = this.#newTransport(skip);
+    this.#transport = transport;
+    this.#transportAccount = undefined;
+    void this.#options.liveAccount?.().then((account) => {
+      if (this.#transport === transport) this.#transportAccount = account;
+    });
+    const previousState = this.#state;
+    try {
+      await transport.initialize();
+      if (this.#closed || this.#faulted) {
+        await transport.close();
+        return "ready";
+      }
+      const ref = this.nativeRef ?? this.#options.nativeRef;
+      const { opened } = await transport.openSession({
+        kind: ref ? "resume" : "create",
+        ...(ref ? { sessionId: ref.nativeSessionId } : {}),
+        cwd: this.#options.cwd,
+      });
+      if (ref && opened.sessionId !== ref.nativeSessionId)
+        throw new AntigravityTransportError(
+          "protocolError",
+          "Antigravity resumed a different native Session",
+        );
+      if (this.#closed || this.#faulted) {
+        await transport.close();
+        return "ready";
+      }
+      if (
+        !validNativeSessionRef(
+          { harnessId, nativeSessionId: opened.sessionId, formatVersion: 1 },
+          harnessId,
+        )
+      )
+        throw new AntigravityTransportError(
+          "protocolError",
+          "Antigravity returned an invalid native Session ID",
+        );
+      const modelOption = findModelConfigOption(opened.configOptions ?? []);
+      if (modelOption ? modelOption.options.length === 0 : Boolean(this.#requested.model)) {
+        await this.#releaseFailedStartupTransport(transport);
+        return "emptyModelCatalog";
+      }
+      this.#applyOpened(opened, skip);
+      // A transport rebuild is not proof that a previously unconfirmed write settled.
+      if (!this.#wakes) {
+        this.#confirmedCount = await readNativeTurnCount(
+          nativeConversationDbPath(opened.sessionId, antigravityHome(this.#options.environment)),
+        ).catch((error: NodeJS.ErrnoException) => (!ref && error.code === "ENOENT" ? 0 : null));
+      }
+      this.#initializeUsage(opened.sessionId);
+      if (!this.#wakes) {
+        const home = antigravityHome(this.#options.environment);
+        const persistedWindows = ref
+          ? await this.#readPersistedPromptWindows(opened.sessionId)
+          : [];
+        if (this.#closed || this.#faulted) return "ready";
+        if (persistedWindows.length)
+          this.#promptWindows = mergePromptWindows(persistedWindows, this.#promptWindows);
+        const cursor = ref
+          ? await readNativeHistory(opened.sessionId, home, {
+              promptWindows: () => this.currentPromptWindows(),
+            }).then(
+              (value) => value.wakeWatermark,
+              () => -1,
+            )
+          : -1;
+        if (this.#closed || this.#faulted) return "ready";
+        this.#wakes = new AntigravityWakeObserver({
+          nativeSessionId: opened.sessionId,
+          cwd: this.#options.cwd,
+          home,
+          cursor,
+          outputLimit: this.#options.adapter.toolOutputLimit,
+          canPublish: () => this.#active?.promptPhase !== "returned",
+          promptWindows: () => this.#preparePromptWindows(opened.sessionId),
+          streamedIntoPrompt: (startedAtMs) =>
+            isTimestampInPromptWindows(startedAtMs, this.currentPromptWindows()),
+          publish: (snapshot) => this.#emit({ type: "turn.autonomous.completed", snapshot }),
+        });
+      }
+      transport.setSessionEventHandler((event) => {
+        if (this.#transport === transport && !this.#closed && !this.#faulted)
+          this.#sessionEvent(event);
+      });
+      transport.setSessionInteractionHandler({
+        onPermission: (request) => this.#sessionPermission(request),
+        onElicitation: (request) => this.#sessionQuestion(request),
+      });
+      if (this.#requested.model) {
+        const applied = await this.#setModelConfig(
+          this.#requested.model.id,
+          this.#requested.thinkingOptionId,
+        );
+        if (!applied.bakedInThinking) {
+          if (this.#requested.thinkingOptionId) {
+            if (this.#explicitThinkingRequested) {
+              await this.#setConfig("thinking", this.#requested.thinkingOptionId);
+            } else {
+              const desiredThinking = this.#resolveThinkingChoice(this.#requested.thinkingOptionId);
+              if (desiredThinking) {
+                await this.#setConfig("thinking", desiredThinking);
+              }
+            }
+          } else if (applied.impliedThinking) {
+            await this.#setConfig("thinking", applied.impliedThinking);
+          } else {
+            const desiredThinking = this.#resolveThinkingChoice();
+            if (desiredThinking) {
+              await this.#setConfig("thinking", desiredThinking);
+            }
+          }
+        } else if (
+          this.#explicitThinkingRequested &&
+          this.#requested.thinkingOptionId &&
+          this.#state.effectiveThinkingOptionId !== this.#requested.thinkingOptionId
+        ) {
+          throw new AntigravityTransportError(
+            "unsupported",
+            `Antigravity does not offer thinking=${this.#requested.thinkingOptionId}`,
+          );
+        }
+      } else if (this.#requested.thinkingOptionId) {
+        if (this.#explicitThinkingRequested) {
+          await this.#setConfig("thinking", this.#requested.thinkingOptionId);
+        } else if (this.#hasConfigChoice("thinking", this.#requested.thinkingOptionId)) {
+          await this.#setConfig("thinking", this.#requested.thinkingOptionId);
+        }
+      }
+      this.#explicitThinkingRequested = false;
+      if (!skip && this.#requested.permissionModeId) {
+        await transport.setMode(this.#requested.permissionModeId);
+        this.#state.effectivePermissionModeId = this.#requested.permissionModeId;
+        this.#setLocatorPermissionMode(this.#requested.permissionModeId);
+      }
+      if (!this.#configurationQueue) this.#publishState();
+      if (ref) {
+        const runningIds = await readRunningNativeSubagentIds(
+          antigravityHome(this.#options.environment),
+          opened.sessionId,
+        );
+        if (this.#closed || this.#faulted) return "ready";
+        for (const id of runningIds) {
+          const existing = this.#subagents.state(id);
+          this.#subagents.track(id, {
+            item: {
+              type: "subagentDelegation",
+              itemId: hostItemIdSchema.parse(`resume-${id}`),
+              operation: "spawn",
+              subagents: [
+                {
+                  subagentId: id,
+                  nativeSubagentId: id,
+                  description: existing?.description ?? "Antigravity Subagent",
+                  ...(existing?.role ? { role: existing.role } : {}),
+                  ...(existing?.model ? { model: existing.model } : {}),
+                  ...(existing?.reasoningEffort
+                    ? { reasoningEffort: existing.reasoningEffort }
+                    : {}),
+                  background: existing?.background ?? true,
+                  status: "running",
+                },
+              ],
+            },
+            outcome: { status: "succeeded" },
+          });
+          if (existing?.status !== "running") {
+            this.#emit({
+              type: "subagent.state.changed",
+              nativeSubagentId: id,
+              status: "running",
+            });
+          }
+        }
+      }
+      return "ready";
+    } catch (error) {
+      this.#state = previousState;
+      await this.#releaseFailedStartupTransport(transport);
+      throw error;
+    }
+  }
+  #initializeUsage(nativeSessionId: string): void {
+    if (this.#usage) return;
+    this.#usage = new AntigravitySessionUsageTracker({
+      nativeSessionId,
+      homedir: antigravityHome(this.#options.environment),
+      expectedInitialTurns: this.#confirmedCount ?? 0,
+      ...(this.#state.effectiveModel ? { activeModel: this.#state.effectiveModel.id } : {}),
+    });
+    this.#trackUsageWork(this.#replayUsage());
+  }
+  #syncUsageModel(emitChange: boolean): void {
+    const tracker = this.#usage;
+    if (!tracker) return;
+    const previous = tracker.currentUsage();
+    const next = tracker.setActiveModel(this.#state.effectiveModel?.id);
+    if (
+      emitChange &&
+      next &&
+      (next.contextWindowTokens !== previous?.contextWindowTokens ||
+        next.contextUsagePercent !== previous?.contextUsagePercent)
+    ) {
+      this.#emit({ type: "session.usage.changed", usage: next });
+    }
+  }
+  #setLocatorPermissionMode(permissionModeId: string): void {
+    const ref = this.#state.nativeRef;
+    if (!ref) return;
+    const locator =
+      ref.locator && typeof ref.locator === "object" && !Array.isArray(ref.locator)
+        ? ref.locator
+        : {};
+    this.#state = {
+      ...this.#state,
+      nativeRef: { ...ref, locator: { ...locator, permissionModeId } },
+    };
+  }
+  #applyOpened(opened: AntigravityAcpSessionOpenResult, skip: boolean): void {
+    this.#availableModels = opened.models?.availableModels
+      ? [...opened.models.availableModels]
+      : [];
+    this.#configOptions = opened.configOptions ?? [];
+    this.#catalog =
+      this.#availableModels.length || this.#configOptions.some((entry) => entry.id === "model")
+        ? parseAntigravityAcpModelCatalog(this.#availableModels, this.#configOptions)
+        : undefined;
+    const savedLocator = this.#options.nativeRef?.locator;
+    const locator = {
+      ...(savedLocator && typeof savedLocator === "object" && !Array.isArray(savedLocator)
+        ? savedLocator
+        : {}),
+      executionPolicy: this.#options.unattended ? "unattended-full-access" : "default",
+      permissionModeId: skip ? SKIP : (opened.modes?.currentModeId ?? "default"),
+    };
+    const effective = readAcpEffectiveModelState(
+      this.#configOptions,
+      this.#catalog,
+      this.#availableModels,
+    );
+    if (!effective.effectiveModel && opened.models?.currentModelId) {
+      const current = splitAntigravityModelAndEffort(opened.models.currentModelId);
+      effective.effectiveModel = current.modelRef;
+      if (current.effort) effective.effectiveThinkingOptionId = current.effort;
+    }
+    this.#state = {
+      nativeRef: { harnessId, nativeSessionId: opened.sessionId, formatVersion: 1, locator },
+      ...effective,
+      effectivePermissionModeId: harnessPermissionModeIdSchema.parse(
+        skip ? SKIP : (opened.modes?.currentModeId ?? "default"),
+      ),
+    };
+    this.#syncUsageModel(false);
+  }
+  #applyConfig(config: AntigravityAcpConfigOption[]): void {
+    this.#configOptions = config;
+    if (this.#availableModels.length || config.some((entry) => entry.id === "model")) {
+      try {
+        this.#catalog = parseAntigravityAcpModelCatalog(this.#availableModels, config);
+      } catch {
+        // Keep previous catalog when partial test fixtures omit model options.
+      }
+    }
+    const { nativeRef, effectivePermissionModeId } = this.#state;
+    this.#state = {
+      ...(nativeRef ? { nativeRef } : {}),
+      ...(effectivePermissionModeId ? { effectivePermissionModeId } : {}),
+      ...readAcpEffectiveModelState(config, this.#catalog, this.#availableModels),
+    };
+    this.#syncUsageModel(true);
+  }
+  #findConfigOption(category: "model" | "thinking"): AntigravityAcpConfigOption | undefined {
+    if (category === "model") return findModelConfigOption(this.#configOptions);
+    return this.#configOptions.find(
+      (entry) =>
+        entry.category === category || entry.id === category || entry.id === "thought_level",
+    );
+  }
+  #hasConfigChoice(category: "model" | "thinking", value: string): boolean {
+    const option = this.#findConfigOption(category);
+    return !!option?.options.some((choice) => choice.value === value);
+  }
+  #resolveThinkingChoice(preferred?: string): string | undefined {
+    if (preferred && this.#hasConfigChoice("thinking", preferred)) return preferred;
+    if (!this.#state.effectiveThinkingOptionId) {
+      return this.#findConfigOption("thinking")?.options.at(-1)?.value;
+    }
+    return undefined;
+  }
+  async #setModelConfig(
+    requestedModelId: string,
+    requestedThinking?: HarnessThinkingOptionId,
+  ): Promise<{ impliedThinking?: HarnessThinkingOptionId; bakedInThinking: boolean }> {
+    const option = this.#findConfigOption("model");
+    if (!option || option.options.length === 0) {
+      throw emptyModelCatalogError();
+    }
+    const resolved = resolveAntigravityAcpModelSelection(
+      option.options,
+      this.#availableModels,
+      requestedModelId,
+      requestedThinking,
+    );
+    if (!resolved) {
+      throw new AntigravityTransportError(
+        "unsupported",
+        `Antigravity does not offer model=${requestedModelId}`,
+      );
+    }
+    await this.#setConfig("model", resolved.targetValue);
+    return {
+      ...(resolved.impliedThinking ? { impliedThinking: resolved.impliedThinking } : {}),
+      bakedInThinking: resolved.bakedInThinking,
+    };
+  }
+  async #setConfig(category: "model" | "thinking", value: string): Promise<void> {
+    const option = this.#findConfigOption(category);
+    if (!option || !option.options.some((choice) => choice.value === value))
+      throw new AntigravityTransportError(
+        "unsupported",
+        `Antigravity does not offer ${category}=${value}`,
+      );
+    const transport = this.#transport;
+    if (!transport)
+      throw new AntigravityTransportError("unavailable", "Native Session is not connected");
+    const confirmed = await transport.setConfigOption(option.id, value);
+    if (confirmed.find((entry) => entry.id === option.id)?.currentValue !== value)
+      throw new AntigravityTransportError(
+        "protocolError",
+        `Antigravity did not confirm ${category} selection`,
+      );
+    this.#applyConfig(confirmed);
+  }
+  /**
+   * Single `#toolOwners` gate shared by the foreground prompt callback and the background Session
+   * handler. Returns true when the event belongs to a recorded owner (or to an already settled tool)
+   * and must not be claimed by `current`. Detached tools of an ended Turn keep their owner while the
+   * Session lives, so late updates settle on the original Turn instead of a newer foreground Turn.
+   */
+  #routeOwnedToolEvent(
+    event: Extract<AntigravityAcpEvent, { type: "tool.call" | "tool.update" }>,
+    current?: ActiveTurn,
+  ): boolean {
+    const owner = this.#toolOwners.get(event.toolCallId);
+    if (owner) {
+      if (owner === current && !owner.ended) return false;
+      // A repeated tool.call cannot claim an ended owner's ID; updates follow their owner.
+      if (!owner.cancelled && (event.type === "tool.update" || !owner.ended)) {
+        this.#handleToolEvent(owner, event);
+      }
+      return true;
+    }
+    // Late updates for an already-settled tool must never bleed into another Turn.
+    return event.type === "tool.update" && this.#settledToolCallIds.has(event.toolCallId);
+  }
+  #sessionEvent(event: AntigravityAcpEvent): void {
+    if (event.type === "tool.call" || event.type === "tool.update") {
+      if (this.#routeOwnedToolEvent(event)) return;
+      if (event.type === "tool.call") this.#settledToolCallIds.delete(event.toolCallId);
+    }
+    if (
+      ((event.type === "agent.text" || event.type === "agent.thought") && event.text.trim()) ||
+      event.type === "tool.call" ||
+      event.type === "tool.update"
+    ) {
+      if (this.#opening || this.#historyOperation || this.#active?.cancelled) return;
+      // The response boundary can precede completion of user Turn accounting.
+      if (this.#active?.promptPhase === "returned") this.#postPromptWake = true;
+      else if (this.#active?.promptPhase !== "submitted") this.#wakes?.observe();
+      return;
+    }
+    switch (event.type) {
+      case "config.update":
+        // During open or selection, only the ACP responses confirm configuration.
+        // A notification may contain an intermediate snapshot.
+        if (!this.#opening && !this.#configurationQueue) {
+          this.#applyConfig(event.configOptions);
+          this.#publishState();
+        }
+        break;
+      case "mode.update":
+        if (!this.#transport?.skipPermissions) {
+          this.#state.effectivePermissionModeId = harnessPermissionModeIdSchema.parse(
+            event.currentModeId,
+          );
+          this.#setLocatorPermissionMode(event.currentModeId);
+          if (!this.#opening && !this.#configurationQueue) this.#publishState();
+        }
+        break;
+      case "commands.update": {
+        const generation = ++this.#commandsGeneration;
+        const transport = this.#transport;
+        this.#notifyCommandsChanged();
+        void this.#buildLiveCommands(event.commands, generation, transport);
+        break;
+      }
+      case "usage.context": {
+        const usage = this.#usage?.recordContextWindow(event.used, event.size);
+        if (usage) this.#emit({ type: "session.usage.changed", usage });
+        if (this.#active?.promptPhase === "submitted") {
+          void this.refreshUsage();
+          this.#scheduleTurnCompactionSync(this.#active);
+          this.#scheduleUsageRetry();
+        }
+        break;
+      }
+      case "session.info":
+        this.#publishTitle(event.title);
+        break;
+    }
+  }
+  async #replayUsage(): Promise<void> {
+    const tracker = this.#usage;
+    if (!tracker) return;
+    try {
+      const history = await tracker.replayHistoricalRequests(this.#abort.signal);
+      if (this.#closed || this.#faulted) return;
+      for (const request of history.requests) this.#emit({ type: "usage.request", request });
+      this.#lastUsageComplete = history.complete;
+      this.#lastUsageKey = JSON.stringify(history.usage);
+      this.#lastUsageTurnId = undefined;
+      this.#emit({ type: "usage.history", complete: history.complete });
+      this.#emit({ type: "session.usage.changed", usage: history.usage });
+    } catch {
+      if (!this.#closed && !this.#faulted) {
+        this.#lastUsageComplete = false;
+        this.#emit({ type: "usage.history", complete: false });
+      }
+    }
+  }
+  async refreshUsage(): Promise<void> {
+    if (this.#usageWork) {
+      this.#usageDirty = true;
+      await this.#usageWork;
+    } else await this.#trackUsageWork(this.#collectUsage());
+  }
+  #trackUsageWork(work: Promise<void>): Promise<void> {
+    const drain = async () => {
+      try {
+        await work;
+        while (this.#usageWork === tracked && this.#usageDirty) {
+          this.#usageDirty = false;
+          await this.#collectUsage();
+        }
+      } finally {
+        if (this.#usageWork === tracked) this.#usageWork = undefined;
+      }
+    };
+    const tracked = drain();
+    this.#usageWork = tracked;
+    return tracked;
+  }
+  #scheduleUsageRetry(remaining = 2): void {
+    if (this.#usageRetry || this.#abort.signal.aborted) return;
+    this.#usageRetry = setTimeout(() => {
+      this.#usageRetry = undefined;
+      void this.refreshUsage().then(() => {
+        if (remaining > 1) this.#scheduleUsageRetry(remaining - 1);
+      });
+    }, 150);
+    this.#usageRetry.unref();
+  }
+  async #collectUsage(final?: {
+    turn: ActiveTurn;
+    completedAtMs: number;
+    usage?: AntigravityPromptUsage;
+  }): Promise<void> {
+    const tracker = this.#usage;
+    if (!tracker || this.#closed || this.#faulted) return;
+    if (final && !this.#isCurrent(final.turn)) return;
+    try {
+      const update = await tracker.collectNewTranscriptRequests({
+        signal: this.#abort.signal,
+        ...(final && {
+          completedAtMs: final.completedAtMs,
+          ...(final.turn.firstOutputAtMs === undefined || final.turn.steered
+            ? {}
+            : { firstOutputAtMs: final.turn.firstOutputAtMs }),
+          ...(final.turn.hasToolCalls && { hasToolCalls: true }),
+          ...(final.usage && { promptUsage: final.usage }),
+        }),
+      });
+      const recorded = final ? tracker.recordTurnPromptUsage(final) : update;
+      if (this.#closed || this.#faulted) return;
+      for (const request of update.requests) this.#emit({ type: "usage.request", request });
+      const usageKey = JSON.stringify(recorded.usage);
+      const changed =
+        final !== undefined ||
+        update.requests.length > 0 ||
+        update.timings.length > 0 ||
+        this.#lastUsageComplete !== recorded.complete ||
+        this.#lastUsageKey !== usageKey ||
+        this.#lastUsageTurnId !== this.#usageTurnId;
+      if (changed) {
+        this.#lastUsageComplete = recorded.complete;
+        this.#lastUsageKey = usageKey;
+        this.#lastUsageTurnId = this.#usageTurnId;
+        this.#emit({ type: "usage.history", complete: recorded.complete });
+        this.#emit({
+          type: "session.usage.changed",
+          usage: recorded.usage,
+          ...(this.#usageTurnId && { observedForTurnId: this.#usageTurnId }),
+        });
+      }
+      for (const { turnId, ...timing } of update.timings)
+        if (turnId) this.#emit({ type: "usage.request.timing", turnId, timing });
+    } catch {
+      if (!this.#closed && !this.#faulted) {
+        this.#lastUsageComplete = false;
+        this.#emit({ type: "usage.history", complete: false });
+      }
+    }
+  }
+  #notifyCommandsChanged(): void {
+    for (const wake of this.#commandsStateWaiters) wake();
+    this.#commandsStateWaiters.clear();
+  }
+  #resetCommandCatalog(): void {
+    this.#commandsGeneration++;
+    this.#commandsReadyGeneration = this.#commandsGeneration;
+    this.#commands = ANTIGRAVITY_COMMAND_CATALOG;
+    this.#notifyCommandsChanged();
+  }
+  async #buildLiveCommands(
+    commands: readonly AvailableCommand[],
+    generation: number,
+    transport: AntigravityAcpTransportLike | undefined,
+  ): Promise<void> {
+    let discoveredSkills: skillDiscovery.DiscoveredAntigravitySkills = new Map();
+    try {
+      discoveredSkills = await skillDiscovery.discoverAntigravitySkills({
+        cwd: this.#options.cwd,
+        home: antigravityHome(this.#options.environment),
+      });
+    } catch {
+      discoveredSkills = new Map();
+    }
+    if (
+      this.#commandsGeneration !== generation ||
+      this.#transport !== transport ||
+      this.#closed ||
+      this.#faulted
+    ) {
+      return;
+    }
+    this.#commands = {
+      ...buildLiveCommandCatalog(commands, { discoveredSkills }),
+      source: "live",
+    };
+    this.#commandsReadyGeneration = generation;
+    this.#notifyCommandsChanged();
+  }
+  async #resolveCommandCatalog(): Promise<HarnessCommandCatalog> {
+    while (
+      this.#commandsReadyGeneration !== this.#commandsGeneration &&
+      !this.#closed &&
+      !this.#faulted
+    ) {
+      await new Promise<void>((resolve) => {
+        this.#commandsStateWaiters.add(resolve);
+      });
+    }
+    return this.#transport && !this.#closed && !this.#faulted
+      ? this.#commands
+      : ANTIGRAVITY_COMMAND_CATALOG;
+  }
+  get commands(): HarnessCommandCapability {
+    return {
+      staticCatalog: ANTIGRAVITY_COMMAND_CATALOG,
+      list: async () => {
+        if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+        const catalog = await this.#resolveCommandCatalog();
+        if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+        return ok(catalog);
+      },
+      execute: async (invocation) => {
+        const formatted = parseAndFormatAntigravityCommand(invocation);
+        let prompt: string;
+        if (formatted.ok) prompt = formatted.value.prompt;
+        else {
+          if (formatted.error.code !== "unsupported") return formatted;
+          const catalog = await this.#resolveCommandCatalog();
+          const descriptor = catalog.commands.find(
+            (command) =>
+              command.id === invocation.commandId || command.invocation === invocation.commandId,
+          );
+          if (!descriptor) return formatted;
+          const args = invocation.arguments ?? {};
+          if (
+            Object.keys(args).some((key) => key !== "text") ||
+            (args.text !== undefined && typeof args.text !== "string")
+          )
+            return err("invalidRequest", "Command accepts only a text argument");
+          prompt = `${descriptor.invocation}${typeof args.text === "string" && args.text.trim() ? ` ${args.text.trim()}` : ""}`;
+        }
+        return this.#startTurn({
+          type: "turn.start",
+          turnId: invocation.turnId,
+          input: [{ type: "text", text: prompt }],
+        });
+      },
+    };
+  }
   async readSnapshot(): Promise<HarnessResult<HostThreadSnapshot>> {
-    if (this.#closed) return { ok: false, error: invalidState("Antigravity Session is closed") };
-    return { ok: true, value: { turns: this.#history.snapshot(), state: this.#state() } };
+    if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+    const nativeRef = this.nativeRef;
+    if (!nativeRef) return ok({ turns: [], state: { ...this.#state } });
+    const { nativeSessionId } = nativeRef;
+    try {
+      const promptWindows = await this.#preparePromptWindows(nativeSessionId);
+      const { events, eventTimestamps, turnCount } = await readNativeHistory(
+        nativeSessionId,
+        antigravityHome(this.#options.environment),
+        { promptWindows },
+      );
+      if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+      const turns = projectReplayedEventsToTurns({
+        nativeSessionId,
+        cwd: this.#options.cwd,
+        events,
+        eventTimestamps,
+        ...(this.#options.adapter.toolOutputLimit !== undefined
+          ? { outputLimit: this.#options.adapter.toolOutputLimit }
+          : {}),
+      });
+      if (!this.#transport && !this.#wakes) {
+        this.#confirmedCount = turnCount;
+        this.#initializeUsage(nativeSessionId);
+      }
+      return ok({ turns, ...(this.#transport ? { state: { ...this.#state } } : {}) });
+    } catch {
+      if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+      return err("nativeFailure", "Antigravity history unavailable");
+    }
   }
 
   execute(command: TurnStartCommand): Promise<HarnessResult<TurnStartAccepted>>;
@@ -659,1236 +1416,1876 @@ class AntigravitySession implements HarnessSession {
       | TurnCancelAccepted
       | InteractionRespondAccepted
       | ModelSelectCompleted
-      | ThinkingSelectCompleted
-      | PermissionModeSelectCompleted
     >
   > {
-    if (this.#closed) return { ok: false, error: invalidState("Antigravity Session is closed") };
-    if (command.type === "turn.cancel") return this.#cancel(command);
-    // Headless stream-json runs each stdin message as its own Turn; steering exists only in the TUI.
-    if (command.type === "turn.steer") return unsupportedSteer("Antigravity");
-    if (command.type === "model.select") return this.#selectModel(command);
-    if (command.type === "permissionMode.select") return this.#selectPermissionMode(command);
-    if (command.type === "thinking.select") return this.#selectThinking(command);
-    if (command.type === "interaction.respond") {
-      return (
-        this.#active?.questions.respond(command) ?? {
-          ok: false,
-          error: invalidState("Antigravity Question is not active"),
+    if (command.type === "turn.start") return this.#startTurn(command);
+    if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+    try {
+      switch (command.type) {
+        case "turn.steer":
+          return this.#steerTurn(command);
+        case "turn.cancel": {
+          const turn = this.#active;
+          if (!turn || turn.turnId !== command.turnId)
+            return err("invalidRequest", "Turn is not active");
+          if (!turn.cancelled) {
+            turn.cancelled = true;
+            turn.accounting.abort();
+            this.#closeInteractions("cancelled", turn);
+            try {
+              if (turn.promptPhase === "submitted") await this.#transport?.cancel();
+            } catch (error) {
+              this.handleTransportFault(
+                new AntigravityTransportError(
+                  "unavailable",
+                  "Native cancellation could not be confirmed",
+                  { cause: error },
+                ),
+              );
+              return { ok: false, error: normalizeAntigravityError(error) };
+            }
+          }
+          return ok({ cancellationRequested: true });
         }
-      );
-    }
-    if (this.isActive) {
-      return {
-        ok: false,
-        error: {
-          code: "sessionBusy",
-          message: "Antigravity Turn is already running",
-          retryable: true,
-        },
-      };
-    }
-    const text = command.input
-      .map(({ text: part }) => part)
-      .join("\n")
-      .trim();
-    if (!text) {
-      return {
-        ok: false,
-        error: { code: "invalidRequest", message: "Antigravity Turn is empty", retryable: false },
-      };
-    }
-
-    let questions: AntigravityQuestionBridge;
-    const hookDirectory = antigravityHookDirectory(this.#environment);
-    // The Thread's Hook directory outlives each Turn, while the previous Turn's agy may still be
-    // exiting and its bridge closing; the next bridge rewrites the directory after that cleanup,
-    // which is itself bounded. A private per-Turn directory is shared with no one.
-    const previousTurn = hookDirectory ? this.#questionCleanup : Promise.resolve();
-    this.#preparingQuestions = previousTurn.then(() =>
-      AntigravityQuestionBridge.create({
-        ...(hookDirectory ? { directory: hookDirectory } : {}),
-        turnId: command.turnId,
-        nativeSessionId: () =>
-          this.#active?.command === command && !this.#active.cancellationRequested
-            ? this.#nativeRef?.nativeSessionId
-            : undefined,
-        schedule: (action) => {
-          if (this.#active?.command === command) this.#enqueue(this.#active, action);
-          else action();
-        },
-        emit: (output) => {
-          const active = this.#active;
-          if (!active || active.command !== command) return;
-          if (output.kind === "event" && output.event.type === "item.started" && active.agentItem) {
-            this.#completeItem(active, active.agentItem, { status: "succeeded" });
-            active.agentItem = null;
-            active.agentText = "";
-          }
-          if (output.kind === "event" && output.event.type === "item.completed") {
-            active.completedItems.push(output.event.snapshot);
-          }
-          this.#channel.emit(output);
-        },
-      }),
-    );
-    try {
-      questions = await this.#preparingQuestions;
-    } catch (error) {
-      return {
-        ok: false,
-        error: {
-          code: "nativeFailure",
-          message: `Question bridge setup failed: ${errorMessage(error)}`,
-          retryable: true,
-        },
-      };
-    } finally {
-      this.#preparingQuestions = null;
-    }
-    if (this.#closed) {
-      await questions.dispose();
-      return { ok: false, error: invalidState("Antigravity Session is closed") };
-    }
-    const environment = { ...this.#environment, ...questions.environment };
-    const logPath = path.join(os.tmpdir(), `codexhost-antigravity-${randomUUID()}.log`);
-    const arguments_ = [
-      "--input-format",
-      "stream-json",
-      "--output-format",
-      "stream-json",
-      "--print-timeout",
-      this.#printTimeout,
-    ];
-    if (this.#nativeRef) arguments_.unshift("--conversation", this.#nativeRef.nativeSessionId);
-    arguments_.push(...antigravityModelArguments(this.#model, this.#thinkingOptionId));
-    arguments_.push("--dangerously-skip-permissions");
-    arguments_.push("--add-dir", this.#cwd);
-    arguments_.push("--add-dir", questions.directory);
-    arguments_.push("--log-file", logPath);
-    const invocation = commandInvocation(this.#executable, arguments_, environment);
-    let child: ChildProcessByStdio<Writable, Readable, Readable>;
-    try {
-      child = spawn(invocation.command, invocation.arguments, {
-        cwd: this.#cwd,
-        env: environment,
-        windowsHide: true,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-    } catch (error) {
-      await questions.dispose();
-      return {
-        ok: false,
-        error: { code: "nativeFailure", message: errorMessage(error), retryable: true },
-      };
-    }
-    const active: ActiveTurn = {
-      command,
-      model: this.#model,
-      process: child,
-      exited: new Promise<void>((resolve) => child.once("close", () => resolve())),
-      questions,
-      subagents: new AntigravitySubagents({
-        turnId: command.turnId,
-        parentId: () => this.#nativeRef?.nativeSessionId,
-        port: () => this.#languageServerPort(active),
-        cwd: this.#cwd,
-        outputLimit: this.#toolOutputLimit,
-        observationTimeoutMs: this.#subagentObservationTimeoutMs,
-        initialStates: this.#history
-          .snapshot()
-          .flatMap((turn) =>
-            turn.items.flatMap(({ item }) =>
-              item.type === "subagentDelegation" ? item.subagents : [],
-            ),
-          ),
-        emit: (event) => {
-          if (event.type === "subagent.state.changed") {
-            const state = active.subagents.state(event.nativeSubagentId);
-            if (state) this.#history.updateSubagent(state);
-          }
-          this.#event(event);
-        },
-        complete: (snapshot) => active.completedItems.push(snapshot),
-        schedule: (work) => this.#enqueue(active, work),
-      }),
-      logPath,
-      agentItem: null,
-      agentText: "",
-      tools: new Map(),
-      completedItems: [],
-      stderr: "",
-      cancellationRequested: false,
-      receivedResult: false,
-      nativePermissionMode: null,
-      permissionDenial: null,
-      latestUsage: null,
-      contextUsagePromise: null,
-      queue: Promise.resolve(),
-      codeActionCursor: 0,
-      fileChanges: new Map(),
-      pendingSteps: new Map(),
-      httpsPort: null,
-    };
-    this.#active = active;
-    this.#subagentObservers.add(active.subagents);
-    child.stdin.on("error", () => undefined);
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      active.stderr = (active.stderr + chunk).slice(-8_000);
-    });
-    const lines = readline.createInterface({ input: child.stdout });
-    lines.on("line", (line) => {
-      const event = parseAntigravityStreamLine(line);
-      if (event) this.#enqueue(active, () => this.#handleEvent(active, event));
-      else if (line.trim()) active.stderr = (active.stderr + `\n${line}`).slice(-8_000);
-    });
-    child.once("error", (error) => {
-      this.#enqueue(active, () => {
-        if (this.#active !== active) return;
-        this.#completeTurn(active, {
-          status: "failed",
-          error: { code: "nativeFailure", message: error.message, retryable: true },
-        });
-      });
-    });
-    child.once("close", (code) => {
-      this.#enqueue(active, () => {
-        void unlink(active.logPath).catch(() => undefined);
-        if (active.subagents.running) void active.subagents.cancel();
-        else active.subagents.stop();
-        if (this.#active !== active || active.receivedResult) return;
-        if (active.cancellationRequested) {
-          this.#completeTurn(active, { status: "cancelled", reason: "Cancelled by user" });
-        } else {
-          this.#completeTurn(active, {
-            status: "failed",
-            error: normalizedProcessError(
-              active.stderr,
-              `Antigravity CLI exited before a result event (code ${String(code)})`,
-            ),
-          });
-        }
-      });
-    });
-    try {
-      const turnPrompt = formatAntigravityTurnPrompt(text, this.#cwd);
-      if (child.stdin.writable) {
-        child.stdin.write(
-          `${JSON.stringify({ event: "user", message: { content: turnPrompt } })}\n`,
-          () => undefined,
-        );
+        case "interaction.respond":
+          return this.#respond(command);
+        default:
+          return await this.#select(command);
       }
     } catch (error) {
-      child.kill();
-      this.#completeTurn(active, {
-        status: "failed",
-        error: { code: "nativeFailure", message: errorMessage(error), retryable: true },
-      });
-      return {
-        ok: false,
-        error: { code: "nativeFailure", message: errorMessage(error), retryable: true },
-      };
+      return { ok: false, error: normalizeAntigravityError(error) };
     }
-    this.#event({ type: "turn.started", turnId: command.turnId });
-    return { ok: true, value: { turnId: command.turnId } };
   }
-
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
-    const preparing = await this.#preparingQuestions?.catch(() => undefined);
-    await preparing?.dispose();
-    if (this.#active) {
-      const active = this.#active;
-      active.cancellationRequested = true;
-      await active.subagents.cancel();
-      active.process.kill();
-      this.#completeTurn(active, { status: "cancelled", reason: "Session closed" });
-    }
-    await Promise.all([...this.#subagentObservers].map((observer) => observer.cancel()));
-    await this.#questionCleanup;
-    await this.#history.flush().catch(() => undefined);
-    this.#channel.end();
-    this.#onClosed();
-  }
-
-  /**
-   * Runs stream work one item at a time. Resolving a real edit patch needs an
-   * awaited Language Server call, and Codex Desktop renders Items in arrival
-   * order, so nothing may overtake a step that is still resolving.
-   */
-  #enqueue(active: ActiveTurn, work: () => Promise<void> | void): void {
-    active.queue = active.queue.then(work).catch((error: unknown) => {
-      if (this.#active !== active) return;
-      this.#completeTurn(active, {
-        status: "failed",
-        error: { code: "nativeFailure", message: errorMessage(error), retryable: true },
-      });
+  async #enqueueConfiguration<T>(run: () => Promise<T>): Promise<T> {
+    const previous = this.#configurationQueue;
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
     });
-  }
-
-  async #handleEvent(active: ActiveTurn, event: AntigravityStreamEvent): Promise<void> {
-    if (this.#active !== active) return;
-    if (event.event === "init") {
-      active.nativePermissionMode = event.init?.permission_mode ?? null;
-      if (this.#nativeRef && this.#nativeRef.nativeSessionId !== event.conversation_id) {
-        this.#completeTurn(active, {
-          status: "failed",
-          error: {
-            code: "sessionNotFound",
-            message: "Antigravity resumed a different Conversation",
-            retryable: false,
-          },
-        });
-        active.process.kill();
-        return;
-      }
-      this.#nativeRef = nativeSessionRefSchema.parse({
-        harnessId: this.harnessId,
-        nativeSessionId: event.conversation_id,
-        formatVersion: 1,
-      });
-      this.#history.bindNativeSession(event.conversation_id);
-      this.#event({ type: "session.state.changed", state: this.#state() });
-      this.#ensureContextUsage(active, event.conversation_id);
-      return;
-    }
-    if (event.event === "step_update") {
-      if (event.step_update.conversation_id !== this.#nativeRef?.nativeSessionId) return;
-      await this.#handleStep(active, event.step_update);
-      const usage = hostUsage(event.step_update.usage, active.model?.id, "request");
-      if (usage) this.#publishUsage(active, usage);
-      this.#ensureContextUsage(active, event.step_update.conversation_id);
-      return;
-    }
-    if (event.event !== "result") return;
-    active.receivedResult = true;
-    await this.#handleResult(active, event);
-  }
-
-  async #handleResult(active: ActiveTurn, event: AntigravityResultEvent): Promise<void> {
-    if (this.#active !== active) return;
-    const resultConversationId = event.result.conversation_id.trim();
-    if (
-      resultConversationId &&
-      this.#nativeRef &&
-      resultConversationId !== this.#nativeRef.nativeSessionId
-    ) {
-      this.#completeTurn(active, {
-        status: "failed",
-        error: {
-          code: "protocolError",
-          message: "Antigravity returned a result for a different Conversation",
-          retryable: false,
-        },
-      });
-      return;
-    }
-    const usage = hostUsage(event.result.usage, active.model?.id, "conversation");
-    if (usage) this.#publishUsage(active, usage);
-    this.#ensureContextUsage(active, event.result.conversation_id);
-    if (active.contextUsagePromise) {
-      const contextUsage = await active.contextUsagePromise;
-      if (contextUsage) this.#publishUsage(active, contextUsage);
-    }
-    await active.subagents.refresh();
-    if (this.#active !== active) return;
-    const convId = resultConversationId || this.#nativeRef?.nativeSessionId || "";
-
-    if (!this.#nativeRef && convId) {
-      this.#nativeRef = nativeSessionRefSchema.parse({
-        harnessId: this.harnessId,
-        nativeSessionId: convId,
-        formatVersion: 1,
-      });
-      this.#history.bindNativeSession(convId);
-      this.#event({ type: "session.state.changed", state: this.#state() });
-    }
-    const response = event.result.response ?? "";
-    // agy's result.response also carries earlier Turns' replies, so only the
-    // text after the previous result's response is this Turn's own reply.
-    const turnReply = response.startsWith(this.#lastResultResponse)
-      ? response.slice(this.#lastResultResponse.length)
-      : response;
-    const repliedThisTurn = Boolean(active.agentItem) || turnReply.trim() !== "";
-    if (response) this.#lastResultResponse = response;
-    if (turnReply.trim() !== "") this.#appendOrSyncAgentText(active, turnReply, false);
-    const safeTurnId =
-      event.result.num_turns !== undefined && event.result.num_turns !== null
-        ? `turn:${event.result.num_turns}`
-        : `turn:${this.#history.snapshot().length + 1}`;
-    const safeSessionId = convId || this.#nativeRef?.nativeSessionId || "unknown-session";
-
-    const nativeTurnRef = nativeTurnRefSchema.parse({
-      harnessId: this.harnessId,
-      nativeSessionId: safeSessionId,
-      nativeTurnKey: safeTurnId,
-      formatVersion: 1,
-    });
-    const checkpoint = nativeCheckpointRefSchema.parse({
-      harnessId: this.harnessId,
-      nativeSessionId: safeSessionId,
-      checkpointId: safeTurnId,
-      formatVersion: 1,
-    });
-    if (active.cancellationRequested) {
-      this.#completeTurn(
-        active,
-        { status: "cancelled", reason: "Cancelled by user", checkpoint },
-        nativeTurnRef,
-      );
-    } else if (event.result.status === "SUCCESS") {
-      if (active.permissionDenial !== null && !active.agentItem) {
-        this.#completeTurn(
-          active,
-          {
-            status: "failed",
-            error: permissionDeniedTurnError(active.nativePermissionMode, active.permissionDenial),
-            checkpoint,
-          },
-          nativeTurnRef,
-        );
-      } else {
-        this.#completeTurn(active, { status: "succeeded", checkpoint }, nativeTurnRef);
-      }
-    } else {
-      const nativeError = event.result.error?.trim();
-      const errorDetail = nativeError || active.stderr;
-      const error = normalizedProcessError(
-        errorDetail,
-        `Antigravity Turn ended with status ${event.result.status}`,
-        nativeError !== undefined,
-      );
-      if (repliedThisTurn && nativeError && this.#reportedEarlier(error)) {
-        // agy keeps a Conversation's first failure and repeats it in the result
-        // of every later Turn, even when that Turn answered without error. A
-        // Turn that replied and only repeats an error an earlier Turn of this
-        // Conversation already reported did not fail.
-        this.#completeTurn(active, { status: "succeeded", checkpoint }, nativeTurnRef);
-      } else {
-        this.#completeTurn(active, { status: "failed", error, checkpoint }, nativeTurnRef);
-      }
-    }
-  }
-
-  #reportedEarlier(error: HarnessError): boolean {
-    return this.#history
-      .snapshot()
-      .some(
-        ({ outcome }) =>
-          outcome.status === "failed" &&
-          outcome.error.code === error.code &&
-          outcome.error.message === error.message,
-      );
-  }
-
-  #publishUsage(active: ActiveTurn, usage: HostUsage): void {
-    active.latestUsage = { ...(active.latestUsage ?? {}), ...usage };
-    this.#event({
-      type: "session.usage.changed",
-      usage: active.latestUsage,
-      observedForTurnId: active.command.turnId,
-    });
-  }
-
-  #ensureContextUsage(active: ActiveTurn, conversationId: string): void {
-    if (active.contextUsagePromise) return;
-    active.contextUsagePromise = pollAntigravityContextUsage(
-      active.logPath,
-      conversationId,
-      active.model?.id,
-      () =>
-        active.receivedResult || active.cancellationRequested || active.process.exitCode !== null,
-    );
-  }
-
-  async #handleStep(
-    active: ActiveTurn,
-    step: AntigravityStepUpdateEvent["step_update"],
-  ): Promise<void> {
-    if (step.step_type === "subagent") {
-      if (active.agentItem) {
-        this.#completeItem(active, active.agentItem, { status: "succeeded" });
-        active.agentItem = null;
-        active.agentText = "";
-      }
-      if (active.subagents.handle(step)) return;
-      step = { ...step, step_type: "tool" };
-    }
-    if (step.step_type === "agent_response") {
-      if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
-        this.#appendOrSyncAgentText(active, step.text_delta, true);
-        return;
-      }
-      const fullOrDelta =
-        step.text ??
-        (typeof step.content === "string" ? step.content : undefined) ??
-        (typeof step.message === "string" ? step.message : undefined);
-      if (typeof fullOrDelta === "string" && fullOrDelta.length > 0) {
-        this.#appendOrSyncAgentText(active, fullOrDelta, false);
-        return;
-      }
-      return;
-    }
-    if (step.step_type !== "tool") return;
-    if (active.agentItem) {
-      this.#completeItem(active, active.agentItem, { status: "succeeded" });
-      active.agentItem = null;
-      active.agentText = "";
-    }
-    const merged = mergePendingStep(active.pendingSteps.get(step.step_index), step);
-    let item = active.tools.get(step.step_index);
-    if (!item) {
-      const started = await this.#startToolItem(active, merged);
-      if (!started) {
-        active.pendingSteps.set(step.step_index, merged);
-        return;
-      }
-      active.pendingSteps.delete(step.step_index);
-      item = started;
-      active.tools.set(step.step_index, item);
-      this.#event({ type: "item.started", turnId: active.command.turnId, item });
-    }
-    if (merged.state !== "DONE" && merged.state !== "ERROR") return;
-    const toolError = antigravityToolErrorMessage(merged.tool_info?.error);
-    if (toolError !== null && active.permissionDenial === null) {
-      if (isAntigravityPermissionDenial(toolError)) active.permissionDenial = toolError;
-    }
-    const completed = completeAntigravityToolItem(item, merged, this.#toolOutputLimit, this.#cwd);
-    active.tools.delete(step.step_index);
-    const toolName =
-      merged.tool_name ??
-      merged.tool_info?.name ??
-      (item.type === "toolExecution" ? item.toolName : item.type);
-    const itemOutcome: HostItemOutcome =
-      merged.state === "ERROR"
-        ? {
-            status: "failed",
-            error: {
-              code: "nativeFailure",
-              message: toolError
-                ? `Antigravity tool '${toolName}' failed: ${toolError}`
-                : `Antigravity tool '${toolName}' failed`,
-              retryable: false,
-            },
-          }
-        : { status: "succeeded" };
-    this.#completeItem(active, completed, itemOutcome);
-  }
-
-  /**
-   * A file-mutating step only becomes a File Change Item once its patch is
-   * known. agy publishes the step before the Language Server has recorded the
-   * applied edit, so an unresolved step stays uncarded until its terminal
-   * update rather than showing an empty patch.
-   */
-  async #startToolItem(
-    active: ActiveTurn,
-    step: AntigravityStepUpdateEvent["step_update"],
-  ): Promise<HostItem | null> {
-    const toolName = step.tool_name ?? step.tool_info?.name ?? "antigravity.tool";
-    if (isAntigravityFileMutatingTool(toolName)) {
-      const change = await this.#claimFileChange(active, step, toolName);
-      if (change) {
-        return { type: "fileChange", itemId: this.#newItemId(), changes: [change] };
-      }
-      if (step.state !== "DONE" && step.state !== "ERROR") return null;
-    }
-    return startAntigravityToolItem(this.#newItemId(), step, this.#cwd);
-  }
-
-  async #claimFileChange(
-    active: ActiveTurn,
-    step: AntigravityStepUpdateEvent["step_update"],
-    toolName: string,
-  ): Promise<HostFileChange | null> {
-    const claimed = active.fileChanges.get(step.step_index);
-    if (claimed) return claimed;
-    const target = toolTargetFile(toolName, step.tool_info?.parameters);
-    if (!target) return null;
-    const port = await this.#languageServerPort(active);
-    if (port === null) return null;
-    const actions = await requestAntigravityTrajectorySteps(
-      port,
-      step.conversation_id,
-      TRAJECTORY_TIMEOUT_MS,
-    );
-    const index = actions.findIndex(
-      (action, at) => at >= active.codeActionCursor && sameFile(action.absolutePath, target),
-    );
-    const action: AntigravityCodeAction | undefined = index === -1 ? undefined : actions[index];
-    if (!action) return null;
-    const change = codeActionFileChange(action, this.#cwd);
-    if (!change) return null;
-    active.codeActionCursor = index + 1;
-    active.fileChanges.set(step.step_index, change);
-    return change;
-  }
-
-  async #languageServerPort(active: ActiveTurn): Promise<number | null> {
-    if (active.httpsPort !== null) return active.httpsPort;
-    const port = await antigravityHttpsPort(active.logPath);
-    if (port !== null) active.httpsPort = port;
-    return port;
-  }
-
-  #appendOrSyncAgentText(active: ActiveTurn, text: string, isExplicitDelta: boolean): void {
-    if (!text) return;
-    if (isExplicitDelta || !active.agentItem) {
-      this.#appendAgentText(active, text);
-      return;
-    }
-    if (
-      text === active.agentText ||
-      active.agentText.startsWith(text) ||
-      active.agentText.trim() === text.trim() ||
-      active.agentText.endsWith(text) ||
-      active.agentText.includes(text.trim())
-    ) {
-      return;
-    }
-    if (text.startsWith(active.agentText)) {
-      const delta = text.slice(active.agentText.length);
-      if (delta.length > 0) this.#appendAgentText(active, delta);
-      return;
-    }
-    this.#appendAgentText(active, text);
-  }
-
-  #appendAgentText(active: ActiveTurn, text: string): void {
-    if (!active.agentItem) {
-      active.agentItem = { type: "agentMessage", itemId: this.#newItemId(), text };
-      active.agentText = text;
-      this.#event({ type: "item.started", turnId: active.command.turnId, item: active.agentItem });
-      return;
-    }
-    active.agentText += text;
-    active.agentItem = { ...active.agentItem, text: active.agentText };
-    this.#event({
-      type: "item.updated",
-      turnId: active.command.turnId,
-      itemId: active.agentItem.itemId,
-      update: { type: "text.append", text },
-    });
-  }
-
-  #completeTurn(active: ActiveTurn, outcome: TurnOutcome, nativeTurnRef?: NativeTurnRef): void {
-    if (this.#active !== active) return;
-    active.questions.stop();
-    this.#questionCleanup = this.#questionCleanup
-      .then(async () => {
-        if (outcome.status !== "succeeded") await active.subagents.cancel();
-        await active.subagents.settled;
-        if (active.process.stdin.writable) active.process.stdin.end();
-        const timer = setTimeout(() => active.process.kill(), NATIVE_EXIT_GRACE_MS);
-        // A child that keeps agy's output open can delay `close` indefinitely, and later Turns'
-        // cleanup and close() queue behind this one.
-        await settledWithin(active.exited, NATIVE_EXIT_GRACE_MS + this.#turnCleanupWaitMs);
-        clearTimeout(timer);
-        await active.questions.dispose();
-        this.#subagentObservers.delete(active.subagents);
-      })
-      .catch(() => undefined);
-    this.#active = null;
-    const itemOutcome: HostItemOutcome =
-      outcome.status === "failed"
-        ? { status: "failed", error: outcome.error }
-        : outcome.status === "cancelled"
-          ? { status: "cancelled", ...(outcome.reason ? { reason: outcome.reason } : {}) }
-          : { status: "succeeded" };
-    active.subagents.finish(itemOutcome);
-    if (active.agentItem) this.#completeItem(active, active.agentItem, itemOutcome);
-    // A step whose patch never resolved still ran, so an interrupted Turn
-    // reports it as a Tool Execution rather than dropping it silently.
-    for (const step of active.pendingSteps.values()) {
-      const item = startAntigravityToolItem(this.#newItemId(), step, this.#cwd);
-      this.#event({ type: "item.started", turnId: active.command.turnId, item });
-      this.#completeItem(active, item, itemOutcome);
-    }
-    active.pendingSteps.clear();
-    for (const item of active.tools.values()) this.#completeItem(active, item, itemOutcome);
-    active.tools.clear();
-    if (nativeTurnRef) {
-      this.#history.append({
-        nativeTurnRef,
-        ...(outcome.checkpoint ? { checkpoint: outcome.checkpoint } : {}),
-        turnInput: active.command.input,
-        items: active.completedItems.map((snapshot) => ({
-          ...snapshot,
-          item: active.subagents.snapshot(snapshot.item),
-        })),
-        outcome:
-          outcome.status === "failed"
-            ? { status: "failed", error: outcome.error }
-            : outcome.status === "cancelled"
-              ? { status: "cancelled", ...(outcome.reason ? { reason: outcome.reason } : {}) }
-              : { status: "succeeded" },
-        ...(this.#model ? { model: this.#model } : {}),
-      });
-    }
-    this.#event({
-      type: "turn.completed",
-      turnId: active.command.turnId,
-      outcome,
-      ...(nativeTurnRef ? { nativeTurnRef } : {}),
-    });
-  }
-
-  #completeItem(active: ActiveTurn, item: HostItem, outcome: HostItemOutcome): void {
-    const snapshot = { item, outcome } satisfies HostItemSnapshot;
-    active.completedItems.push(snapshot);
-    this.#event({ type: "item.completed", turnId: active.command.turnId, snapshot });
-  }
-
-  async #executeHarnessCommand(
-    command: HarnessCommandInvocation,
-  ): Promise<HarnessResult<HarnessCommandAccepted>> {
-    if (this.#closed) {
-      return { ok: false, error: invalidState("Antigravity Session is closed") };
-    }
-    if (this.isActive) {
-      return {
-        ok: false,
-        error: {
-          code: "sessionBusy",
-          message: "Antigravity Turn is already running",
-          retryable: true,
-        },
-      };
-    }
-    const formatted = parseAndFormatAntigravityCommand(command);
-    if (!formatted.ok) {
-      return formatted;
-    }
-    const started = await this.execute({
-      type: "turn.start",
-      turnId: command.turnId,
-      input: [{ type: "text", text: formatted.value.prompt }],
-    });
-    if (!started.ok) {
-      return started;
-    }
-    return { ok: true, value: { turnId: command.turnId } };
-  }
-
-  async #cancel(command: TurnCancelCommand): Promise<HarnessResult<TurnCancelAccepted>> {
-    if (!this.#active || this.#active.command.turnId !== command.turnId) {
-      return {
-        ok: false,
-        error: {
-          code: "invalidState",
-          message: "Antigravity Turn is not active",
-          retryable: false,
-        },
-      };
-    }
-    const active = this.#active;
-    active.cancellationRequested = true;
-    active.questions.stop();
-    await active.subagents.cancel();
-    active.process.kill();
-    return { ok: true, value: { cancellationRequested: true } };
-  }
-
-  #selectModel(command: ModelSelectCommand): HarnessResult<ModelSelectCompleted> {
-    this.#model = harnessModelRefSchema.parse(command.model);
-    // Efforts are per-Model, so a Model that does not accept the retained
-    // option must drop it rather than pass a combination the CLI rejects.
-    const available = antigravityAvailableThinkingOptions(this.#catalog, this.#model);
-    if (this.#thinkingOptionId && !available?.some(({ id }) => id === this.#thinkingOptionId)) {
-      this.#thinkingOptionId = undefined;
-    }
-    this.#history.setSelection(this.#model, this.#thinkingOptionId);
-    this.#event({ type: "session.state.changed", state: this.#state() });
-    return { ok: true, value: { completed: true } };
-  }
-
-  #selectThinking(command: ThinkingSelectCommand): HarnessResult<ThinkingSelectCompleted> {
-    const requested = harnessThinkingOptionIdSchema.safeParse(command.thinkingOptionId);
-    if (!requested.success) {
-      return {
-        ok: false,
-        error: {
-          code: "invalidRequest",
-          message: "Antigravity Thinking option is not a valid identifier",
-          retryable: false,
-        },
-      };
-    }
-    const available = antigravityAvailableThinkingOptions(this.#catalog, this.#model);
-    if (!available?.some(({ id }) => id === requested.data)) {
-      return {
-        ok: false,
-        error: {
-          code: "invalidRequest",
-          message: `Antigravity Model does not accept effort "${requested.data}"`,
-          retryable: false,
-        },
-      };
-    }
-    this.#thinkingOptionId = requested.data;
-    this.#history.setSelection(this.#model, this.#thinkingOptionId);
-    this.#event({ type: "session.state.changed", state: this.#state() });
-    return { ok: true, value: { completed: true } };
-  }
-
-  #selectPermissionMode(
-    command: PermissionModeSelectCommand,
-  ): HarnessResult<PermissionModeSelectCompleted> {
-    if (this.isActive) {
-      return {
-        ok: false,
-        error: { code: "sessionBusy", message: "Turn is active", retryable: true },
-      };
-    }
+    const tail = previous ? previous.then(() => current) : current;
+    // Install the barrier synchronously, including when a cold open is already in flight.
+    this.#configurationQueue = tail;
+    if (previous) await previous;
+    const before = this.#state;
+    let succeeded = false;
     try {
-      this.#permissionMode = decodeAntigravityPermissionModeId(command.permissionModeId);
-    } catch (error) {
-      return {
-        ok: false,
-        error: { code: "invalidRequest", message: errorMessage(error), retryable: false },
-      };
-    }
-    this.#event({ type: "session.state.changed", state: this.#state() });
-    return { ok: true, value: { completed: true } };
-  }
-
-  #state(): HarnessSessionState {
-    const availableThinkingOptions = antigravityAvailableThinkingOptions(
-      this.#catalog,
-      this.#model,
-    );
-    return {
-      ...(this.#nativeRef ? { nativeRef: this.#nativeRef } : {}),
-      ...(this.#model ? { effectiveModel: this.#model } : {}),
-      ...(this.#thinkingOptionId ? { effectiveThinkingOptionId: this.#thinkingOptionId } : {}),
-      ...(availableThinkingOptions ? { availableThinkingOptions } : {}),
-      effectivePermissionModeId: ANTIGRAVITY_PERMISSION_MODE_CATALOG.modes.find(
-        ({ id }) => id === this.#permissionMode,
-      )?.id as HarnessPermissionModeId,
-    };
-  }
-
-  #event(event: HostEvent): void {
-    this.#channel.emit({ kind: "event", event });
-  }
-
-  #newItemId(): HostItemId {
-    return hostItemIdSchema.parse(randomUUID());
-  }
-}
-
-function historySubagentState(
-  history: AntigravityHistory,
-  id: string,
-): HostSubagentState | undefined {
-  for (const turn of history.snapshot().reverse()) {
-    for (const { item } of [...turn.items].reverse()) {
-      if (item.type !== "subagentDelegation") continue;
-      const state = item.subagents.find((child) => child.nativeSubagentId === id);
-      if (state) return state;
-    }
-  }
-  return undefined;
-}
-
-export class AntigravityAdapter implements HarnessAdapter {
-  readonly commandCatalog = ANTIGRAVITY_COMMAND_CATALOG;
-  readonly harnessId: HarnessId = antigravityHarnessId;
-  readonly usageStatistics: HarnessUsageStatisticsCapability;
-  readonly subagents = {
-    readSnapshot: async (input: {
-      parent: NativeSessionRef;
-      nativeSubagentId: string;
-      cwd: string;
-    }): Promise<HarnessResult<HostThreadSnapshot>> => {
-      if (
-        this.#closed ||
-        input.parent.harnessId !== this.harnessId ||
-        !nativeSubagentIdSchema.safeParse(input.nativeSubagentId).success
-      ) {
-        return { ok: false, error: invalidState("Invalid Antigravity Subagent reference") };
-      }
-      const session = this.#findSession(input.parent.nativeSessionId);
-      const history =
-        session?.history ??
-        (await AntigravityHistory.findByNativeSessionId(
-          this.#environment,
-          input.parent.nativeSessionId,
-        ));
-      const state =
-        session?.subagentState(input.nativeSubagentId) ??
-        (history ? historySubagentState(history, input.nativeSubagentId) : undefined);
-      if (!state) {
-        return {
-          ok: false,
-          error: invalidState("Subagent does not belong to this parent Session"),
-        };
-      }
-      return readSubagentTranscript({
-        parentId: input.parent.nativeSessionId,
-        childId: input.nativeSubagentId,
-        status: state.status,
-        cwd: input.cwd,
-        outputLimit: this.#toolOutputLimit,
-      });
-    },
-  };
-  readonly #command: string | undefined;
-  readonly #environment: NodeJS.ProcessEnv;
-  readonly #inspectTimeoutMs: number;
-  readonly #inspectionCache = new Map<string, Extract<HarnessInspection, { status: "ready" }>>();
-  readonly #inspectionInFlight = new Map<string, Promise<HarnessInspection>>();
-  readonly #printTimeout: string;
-  readonly #sessions = new Set<AntigravitySession>();
-  readonly #toolOutputLimit: number;
-  readonly #subagentObservationTimeoutMs: number;
-  readonly #turnCleanupWaitMs: number;
-  #closed = false;
-  #quota: AntigravityQuotaSnapshot | null = null;
-  #quotaCwd: string | null = null;
-  #quotaRefresh: Promise<AntigravityQuotaSnapshot | null> | null = null;
-  readonly #quotaAbort = new AbortController();
-
-  constructor(options: AntigravityAdapterOptions = {}) {
-    this.#command = options.command;
-    this.#environment = options.environment ?? process.env;
-    this.usageStatistics = createAntigravityUsageStatistics(this.#environment);
-    this.#inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_INSPECT_TIMEOUT_MS;
-    this.#printTimeout = options.printTimeout ?? DEFAULT_PRINT_TIMEOUT;
-    this.#toolOutputLimit = options.toolOutputLimit ?? DEFAULT_TOOL_OUTPUT_LIMIT;
-    const subagentObservationTimeoutMs =
-      options.subagentObservationTimeoutMs ?? DEFAULT_SUBAGENT_OBSERVATION_TIMEOUT_MS;
-    if (!Number.isFinite(subagentObservationTimeoutMs) || subagentObservationTimeoutMs <= 0) {
-      throw new RangeError("subagentObservationTimeoutMs must be a finite positive number");
-    }
-    this.#subagentObservationTimeoutMs = subagentObservationTimeoutMs;
-    const turnCleanupWaitMs = options.turnCleanupWaitMs ?? DEFAULT_TURN_CLEANUP_WAIT_MS;
-    if (!Number.isFinite(turnCleanupWaitMs) || turnCleanupWaitMs < 0) {
-      throw new RangeError("turnCleanupWaitMs must be a finite non-negative number");
-    }
-    this.#turnCleanupWaitMs = turnCleanupWaitMs;
-  }
-
-  async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
-    if (this.#closed) {
-      return { status: "unavailable", error: invalidState("Antigravity Adapter is closed") };
-    }
-    const cwd = path.resolve(input.cwd ?? process.cwd());
-    const inFlight = this.#inspectionInFlight.get(cwd);
-    if (inFlight) return inFlight;
-    if (!input.refresh) {
-      const cached = this.#inspectionCache.get(cwd);
-      if (cached) return cached;
-    }
-
-    const inspection = this.#inspectCwd(cwd).then((result) => {
-      if (result.status === "ready") {
-        this.#inspectionCache.set(cwd, result);
-        this.#quotaCwd = cwd;
-        void this.refreshCredits().catch(() => undefined);
-      }
+      const result = await run();
+      succeeded = true;
       return result;
-    });
-    this.#inspectionInFlight.set(cwd, inspection);
-    return inspection.finally(() => {
-      if (this.#inspectionInFlight.get(cwd) === inspection) {
-        this.#inspectionInFlight.delete(cwd);
+    } finally {
+      if (
+        (this.#transport || succeeded) &&
+        !this.#closed &&
+        !this.#faulted &&
+        this.#state !== before
+      ) {
+        this.#publishState();
       }
-    });
-  }
-
-  async #inspectCwd(cwd: string): Promise<HarnessInspection> {
-    const executable = resolveAntigravityExecutable({
-      ...(this.#command ? { command: this.#command } : {}),
-      environment: this.#environment,
-    });
-    if (!executable) {
-      return {
-        status: "notInstalled",
-        error: {
-          code: "notInstalled",
-          message: "Antigravity CLI (agy) is not installed",
-          retryable: false,
-        },
-      };
+      if (this.#configurationQueue === tail) this.#configurationQueue = undefined;
+      release();
     }
+  }
+  #startTurn(command: TurnStartCommand): HarnessResult<TurnStartAccepted> {
+    if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+    if (this.#active || this.#configurationQueue || this.#historyOperation)
+      return err("sessionBusy", "Session is busy", true);
+    if (
+      !command.turnId ||
+      !command.input.length ||
+      !command.input.some((part) => typeof part.text === "string" && part.text.trim())
+    )
+      return err("invalidRequest", "Prompt and Turn ID must not be empty");
     try {
-      const { stdout } = await runBuffered(
-        executable,
-        ["models"],
-        cwd,
-        this.#environment,
-        this.#inspectTimeoutMs,
-      );
-      return {
-        status: "ready",
-        catalog: parseAntigravityModels(stdout),
-        permissionModes: ANTIGRAVITY_PERMISSION_MODE_CATALOG,
-        capabilities: CAPABILITIES,
+      this.#postPromptWake = false;
+      const turn: ActiveTurn = {
+        turnId: command.turnId,
+        cancelled: false,
+        ended: false,
+        promptPhase: "notSubmitted",
+        accounting: new AbortController(),
+        detachedToolCallIds: new Map(),
+        emittedCompactions: new Set(),
+        replyItems: [],
+        openReplies: new Set(),
+        replyCursor: 0,
+        nativeReplyCursor: 0,
       };
+      this.#active = turn;
+      this.#emit({ type: "turn.started", turnId: turn.turnId });
+      void this.#runTurn(turn, command);
+      return ok({ turnId: command.turnId });
     } catch (error) {
-      const message = errorMessage(error);
-      const normalized = normalizedProcessError(message, message);
-      return {
-        status: "error",
-        error: { ...normalized, stage: "model-catalog" },
-      };
+      return { ok: false, error: normalizeAntigravityError(error) };
     }
   }
-
-  async inspectAccount(): Promise<HarnessAccountSnapshot | null> {
-    // The native /usage command resolves authentication itself. Never fall back
-    // to the last quota observation when authentication has changed or failed.
-    const snapshot = await this.refreshCredits();
-    if (!snapshot) return null;
-    return {
-      credits: {
-        ...(snapshot.label ? { label: snapshot.label } : {}),
-        ...(snapshot.scope ? { scope: snapshot.scope } : {}),
-        usedPercent: snapshot.usedPercent,
-        periodType: snapshot.periodType,
-        ...(snapshot.resetsAt ? { resetsAt: snapshot.resetsAt } : {}),
-        ...(snapshot.productUsage ? { productUsage: [...snapshot.productUsage] } : {}),
-      },
-    };
+  #canSteer(): boolean {
+    const turn = this.#active;
+    return (
+      !this.#closed &&
+      !this.#faulted &&
+      !!this.#transport &&
+      !this.#transport.isClosed &&
+      !!turn &&
+      !turn.ended &&
+      !turn.cancelled &&
+      turn.promptPhase === "submitted" &&
+      !!turn.promptChain
+    );
   }
-
-  /** Public account telemetry cache; never attributes quota to historical Thread spend. */
-  credits(): AntigravityQuotaSnapshot | null {
-    return this.#quota;
+  #steerTurn(command: TurnSteerCommand): HarnessResult<TurnSteerAccepted> {
+    if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+    if (
+      !command.turnId ||
+      !command.input.length ||
+      !command.input.some((part) => typeof part.text === "string" && part.text.trim())
+    )
+      return err("invalidRequest", "Prompt and Turn ID must not be empty");
+    const turn = this.#active;
+    const transport = this.#transport;
+    if (
+      !this.#canSteer() ||
+      !turn ||
+      !transport ||
+      !turn.promptChain ||
+      turn.turnId !== command.turnId
+    )
+      return err("invalidState", "Antigravity steer target is not accepting input");
+    try {
+      const steerSubmittedAtMs = Date.now();
+      const parts = promptParts(command);
+      const steered = transport.steer(parts);
+      // Absorb eager rejections until #runTurn drains the chain in order.
+      void steered.catch(() => undefined);
+      this.#closeInteractions("cancelled", turn);
+      this.#syncReplyBoundaries(turn);
+      this.#completeText(turn, { status: "succeeded" }, true);
+      turn.steered = true;
+      turn.lastSubmittedAtMs = steerSubmittedAtMs;
+      turn.expectedInputs = (turn.expectedInputs ?? 0) + 1;
+      turn.promptChain.push(steered);
+      return ok({ accepted: true });
+    } catch (error) {
+      return err("invalidState", normalizeAntigravityError(error).message);
+    }
   }
-
-  refreshCredits(): Promise<AntigravityQuotaSnapshot | null> {
-    if (this.#quotaRefresh) return this.#quotaRefresh;
-    this.#quotaRefresh = this.#loadQuota().finally(() => {
-      this.#quotaRefresh = null;
-    });
-    return this.#quotaRefresh;
+  #knownCatalog(): HarnessModelCatalog | undefined {
+    return this.#catalog ?? this.#options.knownCatalog?.();
   }
-
-  async #loadQuota(): Promise<AntigravityQuotaSnapshot | null> {
-    if (this.#closed) return null;
-    const executable = resolveAntigravityExecutable({
-      ...(this.#command ? { command: this.#command } : {}),
-      environment: this.#environment,
-    });
-    if (!executable) return null;
-    const cwd = this.#quotaCwd ?? process.cwd();
-    const snapshot = await fetchAntigravityQuota(async (arguments_) => {
-      const { stdout } = await runBuffered(
-        executable,
-        [...arguments_],
-        cwd,
-        this.#environment,
-        Math.min(this.#inspectTimeoutMs, 10_000),
-        this.#quotaAbort.signal,
-      );
-      return stdout;
-    });
-    if (snapshot) this.#quota = snapshot;
-    return snapshot;
-  }
-
-  #findSession(nativeSessionId: string): AntigravitySession | undefined {
-    for (const session of this.#sessions) {
-      if (session.nativeRef?.nativeSessionId === nativeSessionId) {
-        return session;
+  #matchKnownModel(
+    catalog: HarnessModelCatalog,
+    modelId: string,
+  ):
+    | {
+        model: HarnessModelCatalog["models"][number];
+        impliedThinking?: HarnessThinkingOptionId;
+      }
+    | undefined {
+    const exact = catalog.models.find((entry) => entry.ref.id === modelId);
+    if (exact) return { model: exact };
+    const split = splitAntigravityModelAndEffort(modelId);
+    if (split.effort) {
+      const base = catalog.models.find((entry) => entry.ref.id === split.modelRef.id);
+      if (
+        base &&
+        (!base.supportedThinkingOptionIds || base.supportedThinkingOptionIds.includes(split.effort))
+      ) {
+        return { model: base, impliedThinking: split.effort };
       }
     }
     return undefined;
   }
-
-  async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
-    if (this.#closed) return { ok: false, error: invalidState("Antigravity Adapter is closed") };
-    let permissionMode: AntigravityPermissionMode = "dangerously-skip-permissions";
-    if (input.kind !== "fork" && input.permissionModeId) {
+  async #select(
+    command: ModelSelectCommand | ThinkingSelectCommand | PermissionModeSelectCommand,
+  ): Promise<HarnessResult<ModelSelectCompleted>> {
+    if (this.#historyOperation)
+      return err("sessionBusy", "Configuration or history is changing", true);
+    if (command.type === "permissionMode.select") {
       try {
-        permissionMode = decodeAntigravityPermissionModeId(input.permissionModeId);
-      } catch (error) {
-        return {
-          ok: false,
-          error: { code: "invalidRequest", message: errorMessage(error), retryable: false },
+        decodeAntigravityPermissionModeId(command.permissionModeId);
+      } catch {
+        return err("invalidRequest", "Unknown Antigravity Permission Mode");
+      }
+      if (this.#options.unattended && command.permissionModeId !== SKIP)
+        return err("invalidRequest", "Unattended execution requires Skip permissions");
+    }
+    return this.#enqueueConfiguration(async () => {
+      if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+      if (this.#historyOperation)
+        return err("sessionBusy", "Configuration or history is changing", true);
+      if (this.#opening) {
+        try {
+          await this.#opening;
+        } catch (error) {
+          if (!(
+            command.type === "model.select" &&
+            error instanceof AntigravityTransportError &&
+            error.kind === "unsupported"
+          ))
+            throw error;
+        }
+        if (this.#closed || this.#faulted) return err("invalidState", "Session is closed");
+      }
+      if (!this.#transport) {
+        const knownCatalog = this.#knownCatalog();
+        if (knownCatalog && knownCatalog.models.length > 0) {
+          if (command.type === "permissionMode.select") {
+            this.#requested.permissionModeId = command.permissionModeId;
+            this.#state = {
+              ...this.#state,
+              effectivePermissionModeId: command.permissionModeId,
+            };
+            this.#setLocatorPermissionMode(command.permissionModeId);
+            return ok({ completed: true });
+          }
+          if (command.type === "model.select") {
+            const matched = this.#matchKnownModel(knownCatalog, command.model.id);
+            if (!matched) {
+              return err("unsupported", `Antigravity does not offer model=${command.model.id}`);
+            }
+            const modelChanged = command.model.id !== this.#requested.model?.id;
+            this.#requested.model = command.model;
+            if (matched.impliedThinking) {
+              this.#requested.thinkingOptionId = matched.impliedThinking;
+              this.#explicitThinkingRequested = true;
+            } else if (modelChanged) {
+              this.#requested.thinkingOptionId = undefined;
+              this.#explicitThinkingRequested = false;
+            }
+            const supportedIds = matched.model.supportedThinkingOptionIds;
+            const availableThinkingOptions = supportedIds
+              ? knownCatalog.thinkingOptions.filter((opt) => supportedIds.includes(opt.id))
+              : undefined;
+            const nextState: HarnessSessionState = {
+              ...this.#state,
+              effectiveModel: matched.model.ref,
+              ...(availableThinkingOptions ? { availableThinkingOptions } : {}),
+            };
+            if (!availableThinkingOptions) {
+              delete nextState.availableThinkingOptions;
+            }
+            if (matched.impliedThinking) {
+              nextState.effectiveThinkingOptionId = matched.impliedThinking;
+            } else if (modelChanged) {
+              delete nextState.effectiveThinkingOptionId;
+            }
+            this.#state = nextState;
+            return ok({ completed: true });
+          }
+          const targetModelId =
+            this.#requested.model?.id ??
+            this.#state.effectiveModel?.id ??
+            knownCatalog.defaultModel?.id;
+          const targetModel = targetModelId
+            ? this.#matchKnownModel(knownCatalog, targetModelId)?.model
+            : undefined;
+          if (!targetModelId || targetModel) {
+            const allowedThinkingIds =
+              targetModel?.supportedThinkingOptionIds ??
+              knownCatalog.thinkingOptions.map((option) => option.id);
+            if (!allowedThinkingIds.includes(command.thinkingOptionId)) {
+              return err(
+                "unsupported",
+                `Antigravity does not offer thinking=${command.thinkingOptionId}`,
+              );
+            }
+            this.#requested.thinkingOptionId = command.thinkingOptionId;
+            this.#explicitThinkingRequested = true;
+            this.#state = {
+              ...this.#state,
+              effectiveThinkingOptionId: command.thinkingOptionId,
+            };
+            return ok({ completed: true });
+          }
+        }
+        // Without a known catalog (or when the current Model is not in it), open live ACP and
+        // validate against the native catalog instead of reporting an unverified option as effective.
+        const previousModel = this.#requested.model;
+        const previousThinkingOptionId = this.#requested.thinkingOptionId;
+        const previousExplicitThinking = this.#explicitThinkingRequested;
+        const previousPermissionMode = this.#requested.permissionModeId;
+        if (command.type === "model.select") {
+          this.#requested.model = command.model;
+          if (command.model.id !== previousModel?.id) {
+            this.#requested.thinkingOptionId = undefined;
+            this.#explicitThinkingRequested = false;
+          }
+        } else if (command.type === "thinking.select") {
+          this.#requested.thinkingOptionId = undefined;
+          this.#explicitThinkingRequested = false;
+        } else {
+          this.#requested.permissionModeId = command.permissionModeId;
+        }
+        try {
+          await this.initialize();
+        } catch (error) {
+          this.#requested.model = previousModel;
+          this.#requested.thinkingOptionId = previousThinkingOptionId;
+          this.#explicitThinkingRequested = previousExplicitThinking;
+          this.#requested.permissionModeId = previousPermissionMode;
+          throw error;
+        }
+        if (!this.#transport || this.#closed || this.#faulted) {
+          return err("invalidState", "Native Session is not connected");
+        }
+        if (command.type === "model.select" || command.type === "permissionMode.select") {
+          if (command.type === "model.select") {
+            this.#requested.model = this.#state.effectiveModel;
+            this.#requested.thinkingOptionId = this.#state.effectiveThinkingOptionId;
+          }
+          return ok({ completed: true });
+        }
+      }
+      const transport = this.#transport;
+      if (!transport || this.#closed || this.#faulted)
+        return err("invalidState", "Native Session is not connected");
+      if (command.type === "model.select") {
+        const applied = await this.#setModelConfig(command.model.id);
+        try {
+          if (!applied.bakedInThinking) {
+            if (applied.impliedThinking) {
+              await this.#setConfig("thinking", applied.impliedThinking);
+            } else {
+              const desiredThinking = this.#resolveThinkingChoice();
+              if (desiredThinking) {
+                await this.#setConfig("thinking", desiredThinking);
+              }
+            }
+          }
+        } finally {
+          this.#requested.model = this.#state.effectiveModel;
+          this.#requested.thinkingOptionId = this.#state.effectiveThinkingOptionId;
+        }
+      } else if (command.type === "thinking.select") {
+        await this.#setConfig("thinking", command.thinkingOptionId);
+        this.#requested.thinkingOptionId = this.#state.effectiveThinkingOptionId;
+      } else {
+        const nextSkip = command.permissionModeId === SKIP;
+        if (nextSkip !== transport.skipPermissions) {
+          if (this.#active || this.hasBackgroundWork())
+            return err("sessionBusy", "Changing Skip permissions requires an idle Session", true);
+          const old = transport;
+          const previous = this.#requested.permissionModeId;
+          this.#requested = {
+            model: this.#state.effectiveModel,
+            thinkingOptionId: this.#state.effectiveThinkingOptionId,
+            permissionModeId: command.permissionModeId,
+          };
+          await this.#retireTransport(old);
+          try {
+            await this.initialize();
+          } catch (error) {
+            this.#requested.permissionModeId = previous;
+            try {
+              await this.initialize();
+            } catch {
+              this.handleTransportFault(
+                new AntigravityTransportError(
+                  "unavailable",
+                  "Cannot restore Session after Permission Mode change",
+                ),
+              );
+            }
+            throw error;
+          }
+        } else if (!nextSkip) {
+          await transport.setMode(command.permissionModeId);
+          this.#state.effectivePermissionModeId = command.permissionModeId;
+          this.#setLocatorPermissionMode(command.permissionModeId);
+          this.#requested.permissionModeId = command.permissionModeId;
+        }
+      }
+      return ok({ completed: true });
+    });
+  }
+  async #retireTransport(old: AntigravityAcpTransportLike): Promise<void> {
+    old.setSessionEventHandler(null);
+    old.setSessionInteractionHandler(null);
+    await old.close();
+    this.#transport = undefined;
+    this.#resetCommandCatalog();
+  }
+  /** `agy acp` reads the Keyring only at spawn, so an account switched outside CodexHost needs a new process. */
+  async #recycleTransportIfAccountChanged(): Promise<void> {
+    const transport = this.#transport;
+    const spawnedAs = this.#transportAccount;
+    if (!transport || !spawnedAs || this.#opening || this.#configurationQueue) return;
+    if (this.hasBackgroundWork()) return;
+    const live = await this.#options.liveAccount?.();
+    if (!live || live === spawnedAs || this.#transport !== transport) return;
+    await this.#retireTransport(transport);
+  }
+  async #runTurn(turn: ActiveTurn, command: TurnStartCommand): Promise<void> {
+    let outcome: TurnOutcome;
+    let nativeTurnRef: NativeTurnRef | undefined;
+    let confirmedCheckpoint: string | undefined;
+    let mayWriteInput = true;
+    try {
+      await this.#recycleTransportIfAccountChanged();
+      await this.initialize();
+      await this.#usageWork;
+      await this.#wakes?.flush();
+      if (!this.#isCurrent(turn)) return;
+      if (turn.cancelled) {
+        this.#finish(turn, { status: "cancelled" });
+        return;
+      }
+      const ref = this.nativeRef;
+      if (!ref)
+        throw new AntigravityTransportError("unavailable", "Native Session is not connected");
+      const home = antigravityHome(this.#options.environment);
+      const file = nativeConversationDbPath(ref.nativeSessionId, home);
+      const parts = promptParts(command);
+      const part = parts[0];
+      mayWriteInput =
+        parts.length !== 1 ||
+        part?.type !== "text" ||
+        !/^\/(?:compact|help)(?:\s|$)/u.test(part.text.trimStart());
+      while (this.#configurationQueue && !turn.cancelled && this.#isCurrent(turn)) {
+        await this.#configurationQueue;
+      }
+      if (!this.#isCurrent(turn)) return;
+      if (turn.cancelled) {
+        this.#finish(turn, { status: "cancelled" });
+        return;
+      }
+      const transport = this.#transport;
+      if (!transport)
+        throw new AntigravityTransportError("unavailable", "Native Session is not connected");
+      turn.tracker = new AntigravityToolTracker({
+        turnId: turn.turnId,
+        cwd: this.#options.cwd,
+        ...(this.#options.adapter.toolOutputLimit !== undefined
+          ? { outputLimit: this.#options.adapter.toolOutputLimit }
+          : {}),
+        parentConfiguration: {
+          ...(this.#state.effectiveModel ? { model: this.#state.effectiveModel.id } : {}),
+          ...(this.#state.effectiveThinkingOptionId
+            ? { reasoningEffort: this.#state.effectiveThinkingOptionId }
+            : {}),
+        },
+        emit: (event) => {
+          if (this.#isCurrent(turn) || turn.detachedToolCallIds.size > 0) {
+            if (event.type === "item.started" && this.#isCurrent(turn)) {
+              this.#syncReplyBoundaries(turn);
+              this.#completeText(turn, { status: "succeeded" }, true);
+            }
+            this.#emit(event);
+          }
+        },
+        onSubagentSpawned: (id, item) => this.#subagents.track(id, item),
+        readNativeToolOutput: (toolCallId) =>
+          turn.dbPath
+            ? readNativeGenericToolOutputSync(
+                turn.dbPath,
+                toolCallId,
+                turn.compactionAfterStep ?? -1,
+              )
+            : undefined,
+      });
+      const before = this.#confirmedCount;
+      turn.dbPath = file;
+      turn.compactionAfterStep = await readNativeStepWatermark(file);
+      if (!this.#isCurrent(turn)) return;
+      turn.replyBoundaries = new AntigravityReplyBoundaries(
+        file,
+        turn.compactionAfterStep,
+        this.#options.cwd,
+      );
+      turn.submittedAtMs = Date.now();
+      turn.lastSubmittedAtMs = turn.submittedAtMs;
+      turn.expectedInputs = mayWriteInput ? 1 : 0;
+      const submittedAtMs = turn.submittedAtMs;
+      this.#usage?.beginTurn(submittedAtMs, turn.turnId);
+      this.#usageTurnId = turn.turnId;
+      turn.promptPhase = "submitted";
+      const recordPromptWindow = () => {
+        void this.#recordPromptWindow(turn, ref.nativeSessionId);
+      };
+      // Keep the wire response time: later output is idle, not part of this Turn.
+      const responded = () => {
+        if (turn.promptPhase === "returned") return;
+        turn.promptPhase = "returned";
+        recordPromptWindow();
+      };
+      const initialPrompt = transport.prompt(parts, {
+        onResponse: responded,
+        onEvent: (event) => {
+          if (event.type === "agent.text" || event.type === "agent.thought") {
+            if (!this.#isCurrent(turn) || turn.cancelled) return;
+            turn.firstOutputAtMs ??= Date.now();
+            this.#appendText(
+              turn,
+              event.type === "agent.text" ? "agentMessage" : "reasoning",
+              event.text,
+            );
+          } else if (event.type === "tool.call" || event.type === "tool.update") {
+            if (this.#routeOwnedToolEvent(event, turn)) return;
+            if (!this.#isCurrent(turn) || turn.cancelled) return;
+            turn.hasToolCalls = true;
+            turn.firstOutputAtMs ??= Date.now();
+            this.#handleToolEvent(turn, event);
+          } else {
+            if (!this.#isCurrent(turn) || turn.cancelled) return;
+            this.#sessionEvent(event);
+          }
+        },
+        onPermission: (request) => {
+          const owner = this.#toolOwners.get(request.toolCall.toolCallId);
+          if (owner && owner !== turn) return this.#permission(owner, request);
+          if (!owner && this.#settledToolCallIds.has(request.toolCall.toolCallId)) {
+            return Promise.resolve({ outcome: { outcome: "cancelled" } });
+          }
+          turn.hasToolCalls = true;
+          return this.#permission(turn, request);
+        },
+        onElicitation: (request) => {
+          if ("toolCallId" in request && typeof request.toolCallId === "string") {
+            const owner = this.#toolOwners.get(request.toolCallId);
+            if (owner && owner !== turn) return this.#question(owner, request);
+            if (!owner && this.#settledToolCallIds.has(request.toolCallId)) {
+              return Promise.resolve({ action: "cancel" });
+            }
+          }
+          turn.hasToolCalls = true;
+          return this.#question(turn, request);
+        },
+      });
+      void initialPrompt.catch(() => undefined);
+      turn.promptChain = [initialPrompt];
+      let result: AntigravityPromptResult | undefined;
+      let combinedUsage: AntigravityPromptUsage | undefined;
+      let latestError: unknown;
+      let hasLatestError = false;
+      try {
+        for (let index = 0; index < turn.promptChain.length; index++) {
+          const nextPrompt = turn.promptChain[index];
+          if (!nextPrompt) continue;
+          try {
+            const settled = await nextPrompt;
+            result = settled;
+            combinedUsage = mergePromptUsage(combinedUsage, settled.usage);
+            hasLatestError = false;
+          } catch (error) {
+            latestError = error;
+            hasLatestError = true;
+          }
+        }
+      } finally {
+        responded();
+      }
+      if (hasLatestError || !result) throw latestError;
+      if (turn.steered) mayWriteInput = true;
+      const previousCompletedAtMs = this.#lastTurnCompletedAtMs;
+      const completedAtMs = Date.now();
+      this.#lastTurnCompletedAtMs = Math.max(previousCompletedAtMs ?? 0, completedAtMs);
+      if (!this.#isCurrent(turn)) return;
+      outcome =
+        turn.cancelled || result.stopReason === "cancelled"
+          ? { status: "cancelled" }
+          : result.stopReason === "refusal"
+            ? {
+                status: "failed",
+                error: {
+                  code: "nativeFailure",
+                  message: "Antigravity refused the prompt",
+                  retryable: false,
+                },
+              }
+            : { status: "succeeded" };
+      const confirmedCount = mayWriteInput
+        ? await observeNativeTurnCount(
+            file,
+            before,
+            submittedAtMs,
+            completedAtMs,
+            outcome.status === "succeeded",
+            AbortSignal.any([turn.accounting.signal, this.#abort.signal]),
+            {
+              expectedInputs: turn.expectedInputs ?? 1,
+              latestSubmittedAtMs: turn.lastSubmittedAtMs ?? submittedAtMs,
+              ...(previousCompletedAtMs !== undefined ? { previousCompletedAtMs } : {}),
+            },
+          )
+        : null;
+      if (!this.#isCurrent(turn)) return;
+      if (confirmedCount !== null) {
+        const key = `turn-${confirmedCount - 1}`;
+        nativeTurnRef = {
+          harnessId,
+          nativeSessionId: ref.nativeSessionId,
+          formatVersion: 1,
+          nativeTurnKey: key,
         };
+        outcome = { ...outcome, checkpoint: { ...ref, checkpointId: key } };
+        this.#confirmedCount = confirmedCount;
+        confirmedCheckpoint = key;
+      }
+      await this.#trackUsageWork(
+        Promise.resolve(this.#usageWork).then(() =>
+          this.#collectUsage({
+            turn,
+            completedAtMs,
+            ...(combinedUsage && { usage: combinedUsage }),
+          }),
+        ),
+      );
+      await this.#syncTurnCompactions(turn, true);
+      this.#scheduleUsageRetry();
+    } catch (error) {
+      if (
+        error instanceof AntigravityTransportError &&
+        (error.kind === "processExited" ||
+          error.kind === "protocolError" ||
+          this.#transport?.isClosed)
+      ) {
+        this.handleTransportFault(error);
+      }
+      outcome = turn.cancelled
+        ? { status: "cancelled" }
+        : { status: "failed", error: normalizeAntigravityError(error) };
+    } finally {
+      this.#usage?.endTurn();
+      await this.#promptWindowWrites;
+    }
+    if (turn.cancelled && outcome.status === "succeeded")
+      outcome = { ...outcome, status: "cancelled" };
+    if (this.#isCurrent(turn)) {
+      if (mayWriteInput && turn.promptPhase !== "notSubmitted" && !nativeTurnRef)
+        this.#confirmedCount = null;
+      if (turn.cancelled)
+        outcome = {
+          status: "cancelled",
+          ...(outcome.checkpoint && { checkpoint: outcome.checkpoint }),
+        };
+      if (confirmedCheckpoint && outcome.checkpoint)
+        this.#confirmedCheckpoints.add(confirmedCheckpoint);
+      this.#finish(turn, outcome, nativeTurnRef, {
+        preservePendingIdentity: mayWriteInput,
+      });
+    }
+  }
+  #isCurrent(turn: ActiveTurn): boolean {
+    return this.#active === turn && !turn.ended;
+  }
+  #markToolSettled(toolCallId: string): void {
+    this.#settledToolCallIds.delete(toolCallId);
+    this.#settledToolCallIds.add(toolCallId);
+    if (this.#settledToolCallIds.size > 256) {
+      const oldest = this.#settledToolCallIds.values().next().value;
+      if (oldest !== undefined) this.#settledToolCallIds.delete(oldest);
+    }
+  }
+  #handleToolEvent(turn: ActiveTurn, event: AntigravityToolEvent): void {
+    if (
+      !event.toolCallId ||
+      !turn.tracker ||
+      turn.cancelled ||
+      (turn.ended && !turn.detachedToolCallIds.has(event.toolCallId))
+    )
+      return;
+    this.#settledToolCallIds.delete(event.toolCallId);
+    this.#toolOwners.set(event.toolCallId, turn);
+    turn.hasToolCalls = true;
+    const pendingLookup = turn.pendingSubagentLookups?.get(event.toolCallId);
+    if (pendingLookup) {
+      clearTimeout(pendingLookup.timer);
+      turn.pendingSubagentLookups?.delete(event.toolCallId);
+    }
+    if (event.status === "completed" || event.status === "failed")
+      this.#closeInteractions("cancelled", turn, false, event.toolCallId);
+    if (turn.dbPath && turn.tracker.needsNativeSubagentLookup(event)) {
+      const nativeOutput = readNativeGenericToolOutputSync(
+        turn.dbPath,
+        event.toolCallId,
+        turn.compactionAfterStep ?? -1,
+      );
+      if (nativeOutput) {
+        this.#settleToolEvent(turn, { ...event, rawOutput: nativeOutput });
+        return;
+      }
+      if (!turn.ended && existsSync(turn.dbPath)) {
+        this.#deferSubagentToolCompletion(turn, event, 0);
+        return;
       }
     }
-    if (!input.cwd) {
-      return {
-        ok: false,
-        error: { code: "invalidRequest", message: "Antigravity requires cwd", retryable: false },
-      };
+    this.#settleToolEvent(turn, event);
+  }
+  #settleToolEvent(turn: ActiveTurn, event: AntigravityToolEvent): void {
+    if (!turn.tracker || turn.cancelled) return;
+    turn.tracker.handleToolEvent(event);
+    if (event.status === "completed" || event.status === "failed") {
+      turn.detachedToolCallIds.delete(event.toolCallId);
+      this.#toolOwners.delete(event.toolCallId);
+      this.#markToolSettled(event.toolCallId);
+    } else {
+      const detached = turn.detachedToolCallIds.get(event.toolCallId);
+      if (detached) {
+        detached.lastUpdatedAtMs = Date.now();
+      }
     }
-    const executable = resolveAntigravityExecutable({
-      ...(this.#command ? { command: this.#command } : {}),
+  }
+  #deferSubagentToolCompletion(
+    turn: ActiveTurn,
+    event: AntigravityToolEvent,
+    attempt: number,
+  ): void {
+    const delayMs = SUBAGENT_NATIVE_LOOKUP_RETRY_DELAYS_MS[attempt];
+    if (delayMs === undefined) {
+      this.#settleToolEvent(turn, event);
+      return;
+    }
+    const pending = (turn.pendingSubagentLookups ??= new Map());
+    const timer = setTimeout(() => {
+      pending.delete(event.toolCallId);
+      if (turn.cancelled || turn.ended || !turn.tracker) return;
+      const nativeOutput = turn.dbPath
+        ? readNativeGenericToolOutputSync(
+            turn.dbPath,
+            event.toolCallId,
+            turn.compactionAfterStep ?? -1,
+          )
+        : undefined;
+      if (nativeOutput) {
+        this.#settleToolEvent(turn, { ...event, rawOutput: nativeOutput });
+        return;
+      }
+      this.#deferSubagentToolCompletion(turn, event, attempt + 1);
+    }, delayMs);
+    timer.unref?.();
+    pending.set(event.toolCallId, { event, timer });
+  }
+  #flushPendingSubagentLookups(turn: ActiveTurn, settle: boolean): void {
+    const pending = turn.pendingSubagentLookups;
+    if (!pending?.size) return;
+    const entries = [...pending.values()];
+    pending.clear();
+    for (const { event, timer } of entries) {
+      clearTimeout(timer);
+      if (!settle || !turn.tracker || turn.cancelled) continue;
+      const nativeOutput = turn.dbPath
+        ? readNativeGenericToolOutputSync(
+            turn.dbPath,
+            event.toolCallId,
+            turn.compactionAfterStep ?? -1,
+          )
+        : undefined;
+      this.#settleToolEvent(turn, nativeOutput ? { ...event, rawOutput: nativeOutput } : event);
+    }
+  }
+  #appendText(turn: ActiveTurn, type: "agentMessage" | "reasoning", text: string): void {
+    if (!text) return;
+    this.#syncReplyBoundaries(turn);
+    let item = turn.textItem;
+    if (item?.type !== type) {
+      this.#completeText(turn, { status: "succeeded" }, true);
+      item = undefined;
+    }
+    if (!item) {
+      const itemId = hostItemIdSchema.parse(randomUUID());
+      item =
+        type === "agentMessage"
+          ? { type: "agentMessage", itemId, text: "" }
+          : { type: "reasoning", itemId, text: "" };
+      turn.textItem = item;
+      if (item.type === "agentMessage") {
+        turn.replyItems.push(item);
+        turn.openReplies.add(item);
+      }
+      this.#emit({ type: "item.started", turnId: turn.turnId, item: { ...item } });
+    }
+    item.text += text;
+    this.#emit({
+      type: "item.updated",
+      turnId: turn.turnId,
+      itemId: item.itemId,
+      update: { type: "text.append", text },
+    });
+  }
+  #completeText(turn: ActiveTurn, outcome: HostItemOutcome, deferReplies = false): void {
+    // Intermediate boundaries can precede native confirmation. Defer nonempty replies;
+    // empty placeholders can settle now so they do not block later boundary matching.
+    for (const item of turn.openReplies) {
+      if (deferReplies && item.text.trim()) continue;
+      this.#completeReply(turn, item, outcome);
+    }
+    if (turn.textItem?.type === "reasoning") {
+      this.#emit({
+        type: "item.completed",
+        turnId: turn.turnId,
+        snapshot: { item: { ...turn.textItem }, outcome },
+      });
+    }
+    turn.textItem = undefined;
+  }
+  #completeReply(turn: ActiveTurn, item: HostAgentMessageItem, outcome: HostItemOutcome): void {
+    if (!turn.openReplies.delete(item)) return;
+    this.#emit({
+      type: "item.completed",
+      turnId: turn.turnId,
+      snapshot: { item: { ...item }, outcome },
+    });
+    if (turn.textItem === item) turn.textItem = undefined;
+  }
+  #promoteReply(turn: ActiveTurn, item: HostAgentMessageItem): void {
+    if (!turn.openReplies.has(item) || item.phase !== undefined || !item.text.trim()) return;
+    item.phase = "final_answer";
+    this.#completeReply(turn, item, { status: "succeeded" });
+  }
+  #syncReplyBoundaries(turn: ActiveTurn): void {
+    if (turn.cancelled || !turn.replyBoundaries) return;
+    const messages = turn.replyBoundaries.read(this.currentPromptWindows());
+    while (turn.nativeReplyCursor < messages.length) {
+      const native = messages[turn.nativeReplyCursor];
+      const live = turn.replyItems[turn.replyCursor];
+      if (!native || !live) return;
+      if (!native.text.trim()) {
+        // A whitespace-only planner response still pairs with its live Item. Once a tool boundary
+        // completed that Item it can never match text, so stepping past it keeps later replies
+        // from merging into one Item. An Item still streaming waits for its own text.
+        if (live.text.trim() || turn.openReplies.has(live)) return;
+        turn.replyCursor++;
+        turn.nativeReplyCursor++;
+        continue;
+      }
+      if (live.text !== native.text && live.text.trim() !== native.text.trim()) {
+        // Already appended text cannot be shortened by item.completed. Preserve it until
+        // the native boundary matches; late-commit correction needs an explicit protocol operation.
+        return;
+      } else if (native.final) {
+        this.#promoteReply(turn, live);
+      } else {
+        this.#completeReply(turn, live, { status: "succeeded" });
+      }
+      turn.replyCursor++;
+      turn.nativeReplyCursor++;
+    }
+  }
+  #scheduleTurnCompactionSync(turn: ActiveTurn): void {
+    if (!this.#isCurrent(turn) || turn.cancelled || this.#abort.signal.aborted) return;
+    if (turn.compactionTimer) return;
+    const elapsed = Date.now() - (turn.compactionLastSyncAtMs ?? 0);
+    if (!turn.compactionWork && elapsed >= COMPACTION_SYNC_DEBOUNCE_MS) {
+      void this.#syncTurnCompactions(turn);
+      return;
+    }
+    const delay = turn.compactionWork
+      ? COMPACTION_SYNC_DEBOUNCE_MS
+      : Math.max(1, COMPACTION_SYNC_DEBOUNCE_MS - elapsed);
+    turn.compactionTimer = setTimeout(() => {
+      turn.compactionTimer = undefined;
+      void this.#syncTurnCompactions(turn);
+    }, delay);
+    turn.compactionTimer.unref();
+  }
+  async #syncTurnCompactions(turn: ActiveTurn, force = false): Promise<void> {
+    if (force && turn.compactionTimer) {
+      clearTimeout(turn.compactionTimer);
+      turn.compactionTimer = undefined;
+    }
+    if (turn.compactionWork) {
+      turn.compactionDirty = true;
+      if (force) turn.compactionForce = true;
+      await turn.compactionWork;
+      return;
+    }
+    const drain = async () => {
+      try {
+        await this.#runTurnCompactionSync(turn, force);
+        while (turn.compactionWork === tracked && turn.compactionDirty) {
+          const rerunForce = turn.compactionForce === true;
+          turn.compactionDirty = false;
+          turn.compactionForce = false;
+          await this.#runTurnCompactionSync(turn, rerunForce);
+        }
+      } finally {
+        if (turn.compactionWork === tracked) turn.compactionWork = undefined;
+      }
+    };
+    const tracked = drain();
+    turn.compactionWork = tracked;
+    await tracked;
+  }
+  async #runTurnCompactionSync(turn: ActiveTurn, force: boolean): Promise<void> {
+    if (
+      !this.#isCurrent(turn) ||
+      turn.cancelled ||
+      turn.dbPath === undefined ||
+      turn.compactionAfterStep === undefined
+    )
+      return;
+    turn.compactionLastSyncAtMs = Date.now();
+    const fingerprint = await readNativeDbFingerprint(turn.dbPath);
+    if (!this.#isCurrent(turn) || turn.cancelled) return;
+    if (!force && fingerprint !== null && fingerprint === turn.compactionDbFingerprint) return;
+    const compactions = await readNativeTurnCompactions(
+      turn.dbPath,
+      turn.compactionAfterStep,
+      (createdAtMs) =>
+        createdAtMs !== undefined &&
+        turn.submittedAtMs !== undefined &&
+        createdAtMs >= turn.submittedAtMs &&
+        (turn.returnedAtMs === undefined || createdAtMs <= turn.returnedAtMs),
+    );
+    if (!this.#isCurrent(turn) || turn.cancelled) return;
+    if (fingerprint !== null) turn.compactionDbFingerprint = fingerprint;
+    for (const compaction of compactions) {
+      if (turn.emittedCompactions.has(compaction.stepIndex)) continue;
+      turn.emittedCompactions.add(compaction.stepIndex);
+      this.#completeText(turn, { status: "succeeded" }, true);
+      const item = {
+        type: "contextCompaction" as const,
+        itemId: compactionItemId(compaction.stepIndex),
+      };
+      this.#emit({ type: "item.started", turnId: turn.turnId, item });
+      this.#emit({
+        type: "item.completed",
+        turnId: turn.turnId,
+        snapshot: { item, outcome: compactionOutcome(compaction) },
+      });
+    }
+  }
+  #finish(
+    turn: ActiveTurn,
+    outcome: TurnOutcome,
+    nativeTurnRef?: NativeTurnRef,
+    options?: { preservePendingIdentity?: boolean },
+  ): void {
+    if (!this.#isCurrent(turn)) return;
+    if (turn.compactionTimer) {
+      clearTimeout(turn.compactionTimer);
+      turn.compactionTimer = undefined;
+    }
+    this.#flushPendingSubagentLookups(turn, outcome.status === "succeeded");
+    if (outcome.status === "succeeded") {
+      this.#syncReplyBoundaries(turn);
+      if (
+        turn.textItem?.type === "agentMessage" &&
+        turn.textItem.phase === undefined &&
+        turn.textItem.text.trim()
+      ) {
+        turn.textItem.phase = "final_answer";
+      }
+    }
+    this.#completeText(turn, outcome);
+    const pendingToolCallIds = new Set(
+      [...this.#pending.values()]
+        .filter(
+          (pending) =>
+            pending.owner === turn &&
+            pending.interaction.type === "question" &&
+            pending.toolCallId !== undefined,
+        )
+        .map((pending) => pending.toolCallId as string),
+    );
+    const detachedIds =
+      outcome.status === "succeeded"
+        ? (turn.tracker?.detachPending(pendingToolCallIds) ?? new Set())
+        : new Set<string>();
+    const detachedAtMs = Date.now();
+    turn.detachedToolCallIds = new Map(
+      [...detachedIds].map((toolCallId) => [
+        toolCallId,
+        { detachedAtMs, lastUpdatedAtMs: detachedAtMs },
+      ]),
+    );
+    this.#closeInteractions("cancelled", turn, outcome.status === "succeeded");
+    turn.tracker?.finishPending(outcome);
+    for (const [toolCallId, owner] of this.#toolOwners) {
+      if (owner === turn && !turn.detachedToolCallIds.has(toolCallId)) {
+        this.#toolOwners.delete(toolCallId);
+        this.#markToolSettled(toolCallId);
+      }
+    }
+    turn.ended = true;
+    this.#active = undefined;
+    const hasSubstantiveOutput =
+      turn.hasToolCalls === true ||
+      turn.emittedCompactions.size > 0 ||
+      turn.replyItems.some((item) => item.text.trim().length > 0);
+    const identityPending =
+      !nativeTurnRef &&
+      outcome.status === "succeeded" &&
+      options?.preservePendingIdentity === true &&
+      hasSubstantiveOutput;
+    this.#emit({
+      type: "turn.completed",
+      turnId: turn.turnId,
+      ...(nativeTurnRef
+        ? { nativeTurnRef }
+        : identityPending
+          ? { identityPending: true as const }
+          : outcome.status === "succeeded"
+            ? { ephemeral: true as const }
+            : {}),
+      outcome,
+    });
+    if (this.#postPromptWake && !this.#closed && !this.#faulted) this.#wakes?.observe();
+    this.#postPromptWake = false;
+    // Older CLIs or unlucky timing can miss the realtime session_info_update; a
+    // successful Turn that still has no title falls back to one stored-title read.
+    if (
+      outcome.status === "succeeded" &&
+      !this.#publishedTitle &&
+      !this.#closed &&
+      !this.#faulted
+    ) {
+      const nativeSessionId = this.nativeRef?.nativeSessionId;
+      if (nativeSessionId) void this.#refreshStoredTitle(nativeSessionId);
+    }
+  }
+  #permission(
+    turn: ActiveTurn,
+    request: RequestPermissionRequest,
+  ): Promise<RequestPermissionResponse> {
+    const ref = this.nativeRef;
+    const toolCallId = request.toolCall.toolCallId;
+    if (
+      turn.cancelled ||
+      !ref ||
+      request.sessionId !== ref.nativeSessionId ||
+      !this.#isCurrent(turn)
+    )
+      return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    if (toolCallId !== undefined) {
+      const detached = turn.detachedToolCallIds.get(toolCallId);
+      if (detached) detached.lastUpdatedAtMs = Date.now();
+    }
+    const interactionId = hostInteractionIdSchema.parse(randomUUID());
+    const projected = projectAcpApprovalInteraction({
+      interactionId,
+      sessionId: ref.nativeSessionId,
+      turnId: turn.turnId,
+      cwd: this.#options.cwd,
+      request,
+    });
+    return new Promise((resolve) => {
+      this.#pending.set(interactionId, {
+        owner: turn,
+        toolCallId,
+        interaction: projected.interaction,
+        cancelValue: { outcome: { outcome: "cancelled" } },
+        resolve: (value) => resolve(value as RequestPermissionResponse),
+        respond: (command) => {
+          if (command.response.type !== "approval")
+            throw new Error("Mismatched interaction response");
+          return buildAcpPermissionResponse({
+            actionId: command.response.actionId,
+            actionToOptionId: projected.actionToOptionId,
+          });
+        },
+      });
+      this.#channel.emit({ kind: "interaction", interaction: projected.interaction });
+    });
+  }
+  #sessionPermission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    const toolCallId = request.toolCall.toolCallId;
+    const turn = typeof toolCallId === "string" ? this.#toolOwners.get(toolCallId) : undefined;
+    return turn
+      ? this.#permission(turn, request)
+      : Promise.resolve({ outcome: { outcome: "cancelled" } });
+  }
+  #question(
+    turn: ActiveTurn,
+    request: CreateElicitationRequest,
+  ): Promise<CreateElicitationResponse> {
+    const ref = this.nativeRef;
+    const toolCallId =
+      "toolCallId" in request && typeof request.toolCallId === "string"
+        ? request.toolCallId
+        : undefined;
+    if (
+      turn.cancelled ||
+      !ref ||
+      ("sessionId" in request && request.sessionId !== ref.nativeSessionId) ||
+      (!this.#isCurrent(turn) &&
+        (toolCallId === undefined || !turn.detachedToolCallIds.has(toolCallId)))
+    )
+      return Promise.resolve({ action: "cancel" });
+    if (toolCallId !== undefined) {
+      const detached = turn.detachedToolCallIds.get(toolCallId);
+      if (detached) detached.lastUpdatedAtMs = Date.now();
+    }
+    const interactionId = hostInteractionIdSchema.parse(randomUUID());
+    const itemId = toolCallId ? turn.tracker?.activeToolItemId(toolCallId) : undefined;
+    const rawInput = toolCallId ? turn.tracker?.rawToolInput(toolCallId) : undefined;
+    const rawQuestions =
+      rawInput && typeof rawInput === "object" && "questions" in rawInput
+        ? rawInput.questions
+        : rawInput;
+    const projected = projectAcpQuestionInteraction({
+      interactionId,
+      sessionId: ref.nativeSessionId,
+      turnId: turn.turnId,
+      ...(itemId ? { itemId } : {}),
+      request,
+      ...(rawQuestions !== undefined ? { rawQuestions } : {}),
+    });
+    return new Promise((resolve) => {
+      this.#pending.set(interactionId, {
+        owner: turn,
+        ...(toolCallId ? { toolCallId } : {}),
+        interaction: projected.interaction,
+        cancelValue: { action: "cancel" },
+        resolve: (value) => resolve(value as CreateElicitationResponse),
+        respond: (command) => {
+          if (command.response.type !== "question")
+            throw new Error("Mismatched interaction response");
+          return buildAcpElicitationResponse({
+            response: command.response,
+            fieldMap: projected.fieldMap,
+          });
+        },
+      });
+      this.#channel.emit({ kind: "interaction", interaction: projected.interaction });
+    });
+  }
+  #sessionQuestion(request: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+    const toolCallId =
+      "toolCallId" in request && typeof request.toolCallId === "string"
+        ? request.toolCallId
+        : undefined;
+    const turn = toolCallId ? this.#toolOwners.get(toolCallId) : undefined;
+    return turn ? this.#question(turn, request) : Promise.resolve({ action: "cancel" });
+  }
+  #respond(command: InteractionRespondCommand): HarnessResult<InteractionRespondAccepted> {
+    const pending = this.#pending.get(command.interactionId);
+    if (!pending || pending.owner.cancelled || this.#closed || this.#faulted)
+      return err("invalidState", "Interaction is no longer active");
+    const interaction = pending.interaction;
+    let error: HarnessError | null;
+    if (interaction.type === "approval" && command.response.type === "approval")
+      error = validateHostApprovalResponse(interaction, command.response);
+    else if (interaction.type === "question" && command.response.type === "question")
+      error = validateHostQuestionResponse(interaction, command.response);
+    else return err("invalidRequest", "Mismatched interaction response");
+    if (error) return { ok: false, error };
+    const value = pending.respond(command);
+    this.#pending.delete(command.interactionId);
+    if (pending.toolCallId !== undefined) {
+      const detached = pending.owner.detachedToolCallIds.get(pending.toolCallId);
+      if (detached) {
+        detached.lastUpdatedAtMs = Date.now();
+      }
+    }
+    pending.resolve(value);
+    this.#emit({
+      type: "interaction.closed",
+      interactionId: command.interactionId,
+      turnId: interaction.turnId,
+      reason: "responded",
+    });
+    return ok({ accepted: true });
+  }
+  #closeInteractions(
+    reason: "cancelled",
+    owner?: ActiveTurn,
+    preserveDetached = false,
+    toolCallId?: string,
+  ): void {
+    for (const [id, pending] of this.#pending) {
+      if (owner && pending.owner !== owner) continue;
+      if (toolCallId !== undefined && pending.toolCallId !== toolCallId) continue;
+      if (
+        preserveDetached &&
+        pending.interaction.type === "question" &&
+        pending.toolCallId !== undefined &&
+        pending.owner.detachedToolCallIds.has(pending.toolCallId)
+      )
+        continue;
+      this.#pending.delete(id);
+      pending.resolve(pending.cancelValue);
+      this.#emit({
+        type: "interaction.closed",
+        interactionId: hostInteractionIdSchema.parse(id),
+        turnId: pending.interaction.turnId,
+        reason,
+      });
+    }
+  }
+  #settleDetachedOwners(outcome: HostItemOutcome): void {
+    const owners = new Set(this.#toolOwners.values());
+    for (const owner of owners) {
+      if (owner.detachedToolCallIds.size === 0) continue;
+      owner.tracker?.finishDetached(outcome);
+      for (const toolCallId of owner.detachedToolCallIds.keys()) {
+        this.#toolOwners.delete(toolCallId);
+        this.#markToolSettled(toolCallId);
+      }
+      owner.detachedToolCallIds.clear();
+    }
+  }
+  handleTransportFault(error: AntigravityTransportError): void {
+    if (this.#closed || this.#faulted) return;
+    this.#faulted = true;
+    this.#resetCommandCatalog();
+    clearTimeout(this.#usageRetry);
+    this.#abort.abort();
+    this.#wakes?.close();
+    this.#postPromptWake = false;
+    this.#closeInteractions("cancelled");
+    const active = this.#active;
+    if (this.nativeRef) {
+      const recorded = active
+        ? this.#recordPromptWindow(active, this.nativeRef.nativeSessionId)
+        : false;
+      if (!recorded && this.#unsavedPromptWindows.length) {
+        void this.#flushPromptWindows(this.nativeRef.nativeSessionId);
+      }
+    }
+    if (active) this.#finish(active, { status: "failed", error: normalizeAntigravityError(error) });
+    this.#settleDetachedOwners({ status: "failed", error: normalizeAntigravityError(error) });
+    this.#emit({ type: "session.faulted", error: normalizeAntigravityError(error) });
+    this.#channel.end();
+    this.#subagents.stop();
+    void this.#transport?.close().catch(() => undefined);
+  }
+  close(): Promise<void> {
+    return (this.#closing ??= this.#close().catch((error) => {
+      this.#closing = undefined;
+      throw error;
+    }));
+  }
+  async #close(): Promise<void> {
+    this.#closed = true;
+    this.#resetCommandCatalog();
+    clearTimeout(this.#usageRetry);
+    this.#abort.abort();
+    this.#wakes?.close();
+    this.#postPromptWake = false;
+    this.#pendingTitle = undefined;
+    this.#closeInteractions("cancelled");
+    const active = this.#active;
+    if (active && this.nativeRef) this.#recordPromptWindow(active, this.nativeRef.nativeSessionId);
+    if (active) this.#finish(active, { status: "cancelled", reason: "Session closed" });
+    this.#settleDetachedOwners({ status: "cancelled", reason: "Session closed" });
+    this.#channel.end();
+    this.#transport?.setSessionEventHandler(null);
+    this.#transport?.setSessionInteractionHandler(null);
+    try {
+      if (active?.promptPhase === "submitted" && !active.cancelled) {
+        const cancelTimeoutMs = Math.min(this.#options.adapter.closeTimeoutMs ?? 2_000, 2_000);
+        let cancelTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          this.#transport?.cancel().catch(() => undefined) ?? Promise.resolve(),
+          new Promise<void>((resolve) => {
+            cancelTimer = setTimeout(resolve, cancelTimeoutMs);
+            cancelTimer.unref?.();
+          }),
+        ]);
+        if (cancelTimer) clearTimeout(cancelTimer);
+      }
+      await Promise.all([this.#transport?.close(), this.#subagents.close()]);
+      await this.#promptWindowWrites;
+      if (this.nativeRef && this.#unsavedPromptWindows.length) {
+        await this.#flushPromptWindows(this.nativeRef.nativeSessionId, { propagateError: true });
+      }
+    } finally {
+      this.#options.onClosed(this);
+    }
+  }
+}
+
+/** Host text input can carry inline image data URIs without changing the public text contract. */
+function promptParts(command: Pick<TurnStartCommand, "input">): AntigravityPromptInputPart[] {
+  return command.input.flatMap((part): AntigravityPromptInputPart[] => {
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=\r\n]+)$/u.exec(
+      part.text.trim(),
+    );
+    return match
+      ? [
+          {
+            type: "image",
+            mimeType: match[1] ?? "image/png",
+            data: (match[2] ?? "").replace(/\s/gu, ""),
+          },
+        ]
+      : [{ type: "text", text: part.text }];
+  });
+}
+
+function mergePromptUsage(
+  left: AntigravityPromptUsage | undefined,
+  right: AntigravityPromptUsage | undefined,
+): AntigravityPromptUsage | undefined {
+  if (!left) return right;
+  if (!right) return left;
+  const sum = (a: number | undefined, b: number | undefined): number | undefined =>
+    a !== undefined && b !== undefined ? a + b : undefined;
+  const inputTokens = sum(left.inputTokens, right.inputTokens);
+  const outputTokens = sum(left.outputTokens, right.outputTokens);
+  const cachedReadTokens = sum(left.cachedReadTokens, right.cachedReadTokens);
+  const cachedWriteTokens = sum(left.cachedWriteTokens, right.cachedWriteTokens);
+  const thoughtTokens = sum(left.thoughtTokens, right.thoughtTokens);
+  const totalTokens = sum(left.totalTokens, right.totalTokens);
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  };
+}
+
+export class AntigravityAdapter implements HarnessAdapter {
+  readonly harnessId = harnessId;
+  readonly auth: AntigravityAuthController;
+  readonly commandCatalog = ANTIGRAVITY_COMMAND_CATALOG;
+  readonly liveCommandCatalog = true;
+  readonly normalizeStoredModelRef = normalizeAntigravityStoredModelRef;
+  readonly recoverStoredThinkingOption = recoverAntigravityStoredThinkingOption;
+  readonly sessionImport: AntigravitySessionImport;
+  readonly usageStatistics: ReturnType<typeof createAntigravityUsageStatistics>;
+  readonly #environment: NodeJS.ProcessEnv;
+  readonly #sessions = new Set<AntigravitySession>();
+  readonly #recentOwnNativeSessionIds = new Map<string, number>();
+  readonly #cache = new Map<string, HarnessInspection>();
+  readonly #inflight = new Map<string, Promise<HarnessInspection>>();
+  readonly #abort = new AbortController();
+  #closed = false;
+  #quota: AntigravityQuotaReading | null = null;
+  #quotaFetchedAt = Number.NEGATIVE_INFINITY;
+  #quotaFailureCount = 0;
+  #quotaGeneration = 0;
+  #quotaRefresh: Promise<AntigravityQuotaReading | null> | undefined;
+  #quotaRefreshForce = false;
+  #quotaCwd = process.cwd();
+  #activePlan: string | undefined;
+  #planProbe: Promise<string | undefined> | undefined;
+  readonly #activeProbes = new Set<{ abort: AbortController; done: Promise<void> }>();
+  constructor(readonly options: AntigravityAdapterOptions = {}) {
+    this.#environment = options.environment ?? process.env;
+    this.auth = new AntigravityAuthController({
+      ...(options.command ? { command: options.command } : {}),
       environment: this.#environment,
+      ...(options.authSlotsDir ? { authSlotsDir: options.authSlotsDir } : {}),
+      ...(options.authDependencies ? { dependencies: options.authDependencies } : {}),
+      hasActiveTurn: () => [...this.#sessions].some((session) => session.hasActiveTurn),
+      closeIdleSessions: async () => {
+        const sessions = [...this.#sessions];
+        await Promise.all([
+          ...sessions.map((session) => session.close()),
+          this.#abortAndAwaitLiveProbes(),
+        ]);
+      },
+      ownNativeSessionIds: () => this.#ownNativeSessionIds(),
+      onAuthChanged: () => this.#invalidateAuthCaches(),
     });
-    if (!executable) {
+    this.sessionImport = new AntigravitySessionImport(this.#environment);
+    this.usageStatistics = createAntigravityUsageStatistics(this.#environment);
+  }
+  #recordOwnNativeSessionId(nativeSessionId: string | undefined): void {
+    if (!nativeSessionId) return;
+    const now = Date.now();
+    this.#recentOwnNativeSessionIds.set(nativeSessionId, now);
+    const cutoff = now - 5 * 60_000;
+    for (const [id, seenAt] of this.#recentOwnNativeSessionIds) {
+      if (seenAt < cutoff) this.#recentOwnNativeSessionIds.delete(id);
+    }
+  }
+  #ownNativeSessionIds(): Set<string> {
+    const ids = new Set<string>();
+    const cutoff = Date.now() - 5 * 60_000;
+    for (const [id, seenAt] of this.#recentOwnNativeSessionIds) {
+      if (seenAt >= cutoff) ids.add(id);
+      else this.#recentOwnNativeSessionIds.delete(id);
+    }
+    for (const session of this.#sessions) {
+      const id = session.nativeRef?.nativeSessionId;
+      if (id) ids.add(id);
+    }
+    return ids;
+  }
+  async #abortAndAwaitLiveProbes(): Promise<void> {
+    const probes = [...this.#activeProbes];
+    for (const probe of probes) {
+      probe.abort.abort();
+    }
+    await Promise.allSettled(probes.map((probe) => probe.done));
+  }
+  #invalidateAuthCaches(): void {
+    this.#cache.clear();
+    this.#inflight.clear();
+    this.#quotaGeneration += 1;
+    this.#quota = null;
+    this.#quotaFetchedAt = Number.NEGATIVE_INFINITY;
+    this.#quotaFailureCount = 0;
+    this.#quotaRefreshForce = false;
+    this.#activePlan = undefined;
+    this.#planProbe = undefined;
+    for (const probe of this.#activeProbes) {
+      probe.abort.abort();
+    }
+  }
+  #knownCatalog(cwd: string): HarnessModelCatalog | undefined {
+    const exact = this.#cache.get(`${path.resolve(cwd)}\0catalog`);
+    if (exact?.status === "ready" && exact.catalog.models.length > 0) return exact.catalog;
+    for (const [key, entry] of this.#cache) {
+      if (
+        key.endsWith("\0catalog") &&
+        entry.status === "ready" &&
+        entry.catalog.models.length > 0
+      ) {
+        return entry.catalog;
+      }
+    }
+    return undefined;
+  }
+  async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
+    if (this.#closed)
       return {
-        ok: false,
-        error: {
-          code: "notInstalled",
-          message: "Antigravity CLI is not installed",
-          retryable: false,
-        },
+        status: "unavailable",
+        error: { code: "invalidState", message: "Adapter is closed", retryable: false },
+      };
+    const cwd = path.resolve(input.cwd ?? process.cwd());
+    const key = `${cwd}\0${input.purpose ?? "catalog"}`;
+    const cached = this.#cache.get(key);
+    const inFlight = this.#inflight.get(key);
+    if (!input.refresh && cached) return cached;
+    if (!input.refresh && inFlight) return inFlight;
+    if (input.refresh) {
+      this.#cache.clear();
+      this.#inflight.clear();
+    }
+    const pending = this.#inspect(cwd, input.purpose)
+      .then((result) => {
+        if (!this.#closed && this.#inflight.get(key) === pending && result.status === "ready")
+          this.#cache.set(key, result);
+        return result;
+      })
+      .finally(() => {
+        if (this.#inflight.get(key) === pending) this.#inflight.delete(key);
+      });
+    this.#inflight.set(key, pending);
+    return pending;
+  }
+  async #inspect(cwd: string, purpose?: "availability"): Promise<HarnessInspection> {
+    try {
+      const command = resolveAntigravityExecutable({
+        ...(this.options.command ? { command: this.options.command } : {}),
+        environment: this.#environment,
+      });
+      if (!command)
+        return {
+          status: "notInstalled",
+          error: {
+            code: "notInstalled",
+            message: "Antigravity CLI (agy) is not installed",
+            retryable: false,
+          },
+        };
+      const versionOutput = await runCli(
+        command,
+        ["--version"],
+        cwd,
+        this.#environment,
+        this.options.inspectTimeoutMs ?? 20_000,
+        this.#abort.signal,
+      );
+      const version = /\b(\d+)\.(\d+)\.(\d+)\b/u.exec(versionOutput);
+      const minimum = ANTIGRAVITY_MIN_ACP_VERSION.split(".").map(Number);
+      const supported =
+        version &&
+        [1, 2, 3].reduce(
+          (comparison, index) =>
+            comparison || Math.sign(Number(version[index]) - Number(minimum[index - 1])),
+          0,
+        ) >= 0;
+      if (!supported)
+        return {
+          status: "unavailable",
+          error: {
+            code: "unsupported",
+            message: `Antigravity ACP requires agy >= ${ANTIGRAVITY_MIN_ACP_VERSION}; upgrade the CLI. Detected: ${version?.[0] ?? "unknown"}`,
+            retryable: false,
+          },
+        };
+      this.#quotaCwd = cwd;
+      const catalog =
+        purpose === "availability"
+          ? { models: [], thinkingOptions: [] }
+          : parseAntigravityModels(
+              await runCli(
+                command,
+                ["models"],
+                cwd,
+                this.#environment,
+                this.options.inspectTimeoutMs ?? 20_000,
+                this.#abort.signal,
+              ),
+            );
+      return {
+        status: "ready",
+        catalog,
+        capabilities: antigravitySessionCapabilities,
+        permissionModes: ANTIGRAVITY_PERMISSION_MODE_CATALOG,
+      };
+    } catch (error) {
+      const normalized = normalizeAntigravityError(error);
+      return {
+        status: normalized.code === "notInstalled" ? "notInstalled" : "error",
+        error: normalized,
       };
     }
-    const cwd = path.resolve(input.cwd);
-    let catalog = this.#inspectionCache.get(cwd)?.catalog;
-    if (!catalog) {
-      const inspection = await this.inspect({ cwd: input.cwd });
-      if (inspection.status === "ready") catalog = inspection.catalog;
+  }
+  async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
+    if (this.#closed) return err("invalidState", "Adapter is closed");
+    if (!input.cwd || !path.isAbsolute(input.cwd))
+      return err("invalidRequest", "cwd must be an absolute directory");
+    try {
+      if (!(await stat(input.cwd)).isDirectory())
+        return err("invalidRequest", "cwd is not a directory");
+    } catch {
+      return err("invalidRequest", "cwd is unavailable");
     }
-
-    if (input.kind === "fork") {
-      const sourceSession = this.#findSession(input.sourceRef.nativeSessionId);
-      return forkAntigravitySession({
-        harnessId: this.harnessId,
-        input,
+    if (input.kind === "fork" || input.kind === "rollbackLastTurn") {
+      const source = [...this.#sessions].find(
+        (session) => session.nativeRef?.nativeSessionId === input.sourceRef.nativeSessionId,
+      );
+      // A live fork reads only a WAL snapshot. It never reserves the writer's Session.
+      const liveSource = input.kind === "fork" && source?.isActive ? source : undefined;
+      const release = liveSource ? undefined : source?.reserveHistoryOperation();
+      if (source && !liveSource && !release)
+        return err("sessionBusy", "Source Session is busy; retry when idle", true);
+      const common = {
+        harnessId,
         adapterEnvironment: this.#environment,
-        ...(sourceSession
-          ? {
-              sourceSession: {
-                history: sourceSession.history,
-                model: sourceSession.model,
-                thinkingOptionId: sourceSession.thinkingOptionId,
-                permissionMode: sourceSession.permissionMode,
-                isActive: sourceSession.isActive,
-              },
+        ...(source ? { sourcePromptWindows: () => source.currentPromptWindows() } : {}),
+        openSession: async (resume: Extract<OpenSessionInput, { kind: "resume" }>) => {
+          const result = await this.open(resume);
+          if (!result.ok || !(result.value instanceof AntigravitySession)) return result;
+          try {
+            // Derived Sessions must confirm the target cwd and configuration before publication.
+            await result.value.initialize();
+            if (this.#closed) {
+              await result.value.close();
+              return err("invalidState", "Adapter is closed");
             }
-          : {}),
-        createSession: (params) => {
-          const session = new AntigravitySession({
-            ...(catalog ? { catalog } : {}),
-            cwd: params.cwd,
-            environment: params.environment,
-            executable,
-            history: params.history,
-            ...(params.model ? { model: params.model } : {}),
-            nativeRef: params.nativeRef,
-            permissionMode: params.permissionMode,
-            printTimeout: this.#printTimeout,
-            ...(params.thinkingOptionId ? { thinkingOptionId: params.thinkingOptionId } : {}),
-            toolOutputLimit: this.#toolOutputLimit,
-            subagentObservationTimeoutMs: this.#subagentObservationTimeoutMs,
-            turnCleanupWaitMs: this.#turnCleanupWaitMs,
-            onClosed: () => this.#sessions.delete(session),
-          });
-          this.#sessions.add(session);
-          return session;
+            return result;
+          } catch (error) {
+            await result.value.close().catch(() => undefined);
+            return { ok: false as const, error: normalizeAntigravityError(error) };
+          }
         },
-      });
-    }
-
-    if (input.kind === "rollbackLastTurn") {
-      const sourceSession = this.#findSession(input.sourceRef.nativeSessionId);
-      return rollbackAntigravityLastTurn({
-        harnessId: this.harnessId,
-        input,
-        adapterEnvironment: this.#environment,
-        ...(sourceSession
-          ? {
-              sourceSession: {
-                history: sourceSession.history,
-                model: sourceSession.model,
-                thinkingOptionId: sourceSession.thinkingOptionId,
-                permissionMode: sourceSession.permissionMode,
-                isActive: sourceSession.isActive,
-              },
-            }
-          : {}),
-        createSession: (params) => {
-          const session = new AntigravitySession({
-            ...(catalog ? { catalog } : {}),
-            cwd: params.cwd,
-            environment: params.environment,
-            executable,
-            history: params.history,
-            ...(params.model ? { model: params.model } : {}),
-            nativeRef: params.nativeRef,
-            permissionMode: params.permissionMode,
-            printTimeout: this.#printTimeout,
-            ...(params.thinkingOptionId ? { thinkingOptionId: params.thinkingOptionId } : {}),
-            toolOutputLimit: this.#toolOutputLimit,
-            subagentObservationTimeoutMs: this.#subagentObservationTimeoutMs,
-            turnCleanupWaitMs: this.#turnCleanupWaitMs,
-            onClosed: () => this.#sessions.delete(session),
-          });
-          this.#sessions.add(session);
-          return session;
-        },
-      });
-    }
-
-    let nativeRef: NativeSessionRef | undefined;
-    if (input.kind === "resume") {
-      nativeRef = nativeSessionRefSchema.parse(input.nativeRef);
-      if (nativeRef.harnessId !== this.harnessId) {
-        return {
-          ok: false,
-          error: {
-            code: "invalidRequest",
-            message: "Antigravity cannot resume another Harness Session",
-            retryable: false,
-          },
-        };
+      };
+      try {
+        return await (input.kind === "fork"
+          ? forkAntigravitySession({
+              ...common,
+              input,
+              ...(liveSource ? { sourceSession: liveSource } : {}),
+            })
+          : rollbackAntigravityLastTurn({ ...common, input }));
+      } finally {
+        release?.();
       }
     }
-    const sessionEnvironment = { ...this.#environment, ...(input.environment ?? {}) };
-    const history = await AntigravityHistory.open({
-      environment: sessionEnvironment,
-      ...(nativeRef ? { nativeSessionId: nativeRef.nativeSessionId } : {}),
-      ...(input.kind === "resume" && input.knownTurnRefs
-        ? { knownTurnRefs: input.knownTurnRefs }
-        : {}),
-    });
-    const model = (input.kind === "create" ? input.model : undefined) ?? history.model;
-    const thinkingOptionId =
-      (input.kind === "create" ? input.thinkingOptionId : undefined) ?? history.thinkingOptionId;
-    // `thread/start` reaches open() directly, so an effort the Model does not
-    // accept has to be refused here; otherwise the CLI only rejects the
-    // resulting `--effort` once the first Turn runs.
-    if (thinkingOptionId) {
-      const available = antigravityAvailableThinkingOptions(catalog, model);
-      if (!available?.some(({ id }) => id === thinkingOptionId)) {
-        return {
-          ok: false,
-          error: {
-            code: "invalidRequest",
-            message: `Antigravity Model does not accept effort "${thinkingOptionId}"`,
-            retryable: false,
-          },
-        };
+    if (input.kind === "resume" && !validNativeSessionRef(input.nativeRef, harnessId))
+      return err("invalidRequest", "Invalid Antigravity Native Session");
+    const locator = input.kind === "resume" ? input.nativeRef.locator : undefined;
+    const unattended =
+      input.kind === "create"
+        ? input.executionPolicy === "unattended-full-access"
+        : !!locator &&
+          typeof locator === "object" &&
+          !Array.isArray(locator) &&
+          locator.executionPolicy === "unattended-full-access";
+    if (unattended && input.permissionModeId && input.permissionModeId !== SKIP)
+      return err("invalidRequest", "Unattended execution requires Skip permissions");
+    if (input.permissionModeId) {
+      try {
+        decodeAntigravityPermissionModeId(input.permissionModeId);
+      } catch {
+        return err("invalidRequest", "Unknown Antigravity Permission Mode");
       }
     }
-    if (model || thinkingOptionId) history.setSelection(model, thinkingOptionId);
+    const savedSkip =
+      locator &&
+      typeof locator === "object" &&
+      !Array.isArray(locator) &&
+      locator.permissionModeId === SKIP;
     const session = new AntigravitySession({
-      ...(catalog ? { catalog } : {}),
       cwd: input.cwd,
-      environment: sessionEnvironment,
-      executable,
-      history,
-      ...(model ? { model } : {}),
-      ...(nativeRef ? { nativeRef } : {}),
-      permissionMode,
-      printTimeout: this.#printTimeout,
-      ...(thinkingOptionId ? { thinkingOptionId } : {}),
-      toolOutputLimit: this.#toolOutputLimit,
-      subagentObservationTimeoutMs: this.#subagentObservationTimeoutMs,
-      turnCleanupWaitMs: this.#turnCleanupWaitMs,
-      onClosed: () => this.#sessions.delete(session),
+      environment: { ...this.#environment, ...input.environment },
+      model: input.model,
+      thinkingOptionId: input.thinkingOptionId,
+      permissionModeId: unattended
+        ? harnessPermissionModeIdSchema.parse(SKIP)
+        : (input.permissionModeId ??
+          (input.kind === "create"
+            ? ANTIGRAVITY_DEFAULT_PERMISSION_MODE_ID
+            : savedSkip
+              ? harnessPermissionModeIdSchema.parse(SKIP)
+              : undefined)),
+      ...(input.kind === "resume" ? { nativeRef: input.nativeRef } : {}),
+      unattended,
+      adapter: this.options,
+      liveAccount: () => this.auth.liveAccountEmail(),
+      knownCatalog: () => this.#knownCatalog(input.cwd),
+      quota: {
+        read: (modelId) => (this.#quota ? projectAntigravityQuota(this.#quota, modelId) : null),
+        refresh: (options) => void this.#refreshQuota(false, options).catch(() => undefined),
+      },
+      onClosed: (closed) => {
+        this.#recordOwnNativeSessionId(closed.nativeRef?.nativeSessionId);
+        this.#sessions.delete(closed);
+      },
     });
+    if (input.kind === "resume") {
+      this.#recordOwnNativeSessionId(input.nativeRef.nativeSessionId);
+    }
     this.#sessions.add(session);
-    return { ok: true, value: session };
+    try {
+      if (this.#closed) {
+        await session.close();
+        return err("invalidState", "Adapter is closed");
+      }
+      return ok(session);
+    } catch (error) {
+      await session.close().catch(() => undefined);
+      return { ok: false, error: normalizeAntigravityError(error) };
+    }
+  }
+  async readSnapshot(input: ReadThreadSnapshotInput): Promise<HarnessResult<HostThreadSnapshot>> {
+    if (this.#closed) return err("invalidState", "Adapter is closed");
+    if (!validNativeSessionRef(input.nativeRef, harnessId)) {
+      return err("invalidRequest", "Invalid Antigravity Native Session");
+    }
+    try {
+      const environment: NodeJS.ProcessEnv = { ...this.#environment };
+      if (input.environment) {
+        for (const [key, value] of Object.entries(input.environment)) {
+          if (value !== undefined) environment[key] = value;
+        }
+      }
+      const promptWindows = await readPromptWindows(
+        input.nativeRef.nativeSessionId,
+        environment,
+      ).catch(() => []);
+      const { events, eventTimestamps } = await readNativeHistory(
+        input.nativeRef.nativeSessionId,
+        antigravityHome(environment),
+        { promptWindows },
+      );
+      const turns = projectReplayedEventsToTurns({
+        nativeSessionId: input.nativeRef.nativeSessionId,
+        cwd: input.cwd,
+        events,
+        eventTimestamps,
+        ...(this.options.toolOutputLimit !== undefined
+          ? { outputLimit: this.options.toolOutputLimit }
+          : {}),
+      });
+      return ok({ turns });
+    } catch {
+      return err("nativeFailure", "Antigravity history unavailable");
+    }
   }
 
+  readonly subagents: HarnessSubagentCapability = {
+    supportsAvailableOnly: true,
+    readStatus: async (input) => {
+      if (this.#closed) return null;
+      if (!validNativeSessionRef(input.parent, harnessId)) return null;
+      return readNativeSubagentStatus(
+        antigravityHome(this.#environment),
+        input.parent.nativeSessionId,
+        input.nativeSubagentId,
+      );
+    },
+    readSnapshot: async (input) => {
+      if (this.#closed) return err("invalidState", "Adapter is closed");
+      if (!validNativeSessionRef(input.parent, harnessId))
+        return err("invalidRequest", "Invalid parent Native Session");
+      const home = antigravityHome(this.#environment);
+      const status = await readNativeSubagentStatus(
+        home,
+        input.parent.nativeSessionId,
+        input.nativeSubagentId,
+      );
+      if (!status)
+        return err("sessionNotFound", "Native Subagent does not belong to this parent Session");
+      return readSubagentTranscript({
+        parentId: input.parent.nativeSessionId,
+        childId: input.nativeSubagentId,
+        cwd: input.cwd,
+        status,
+        outputLimit: this.options.toolOutputLimit ?? 64_000,
+        home,
+      });
+    },
+  };
+  credits(): AntigravityQuotaSnapshot | null {
+    return this.#quota ? projectAntigravityQuota(this.#quota) : null;
+  }
+  async refreshCredits(): Promise<AntigravityQuotaSnapshot | null> {
+    const activeTurn = [...this.#sessions].some((session) => session.hasActiveTurn);
+    const quota = await this.#refreshQuota(false, { activeTurn });
+    return quota ? projectAntigravityQuota(quota) : null;
+  }
+  #quotaCooldownMs(): number {
+    return Math.min(
+      QUOTA_REFRESH_MAX_BACKOFF_MS,
+      QUOTA_REFRESH_COOLDOWN_MS *
+        2 ** Math.min(this.#quotaFailureCount, QUOTA_BACKOFF_MAX_EXPONENT),
+    );
+  }
+  async #refreshQuota(
+    force = false,
+    options?: { activeTurn?: boolean },
+  ): Promise<AntigravityQuotaReading | null> {
+    if (this.#closed) return null;
+    if (!force && !this.#quotaRefresh) {
+      if (options?.activeTurn && this.#quotaFetchedAt !== Number.NEGATIVE_INFINITY) {
+        return this.#quota;
+      }
+      if (Date.now() - this.#quotaFetchedAt < this.#quotaCooldownMs()) {
+        return this.#quota;
+      }
+    }
+    if (force) this.#quotaRefreshForce = true;
+    const generation = this.#quotaGeneration;
+    const flight = (this.#quotaRefresh ??= (async () => {
+      const command = resolveAntigravityExecutable({
+        ...(this.options.command ? { command: this.options.command } : {}),
+        environment: this.#environment,
+      });
+      let severeFailure = false;
+      const quota = command
+        ? await fetchAntigravityQuota((args) =>
+            runQuotaCli(
+              command,
+              args,
+              this.#quotaCwd,
+              this.#environment,
+              this.options.inspectTimeoutMs ?? 20_000,
+              this.#abort.signal,
+              (stderr) => {
+                if (QUOTA_SEVERE_ERROR_PATTERN.test(stderr)) severeFailure = true;
+              },
+            ),
+          )
+        : null;
+      if (!this.#closed && generation === this.#quotaGeneration) {
+        if (quota) {
+          this.#quota = quota;
+          this.#quotaFailureCount = 0;
+        } else {
+          if (this.#quotaRefreshForce) this.#quota = null;
+          this.#quotaFailureCount = Math.min(
+            QUOTA_BACKOFF_MAX_EXPONENT,
+            this.#quotaFailureCount + (severeFailure ? 2 : 1),
+          );
+        }
+      }
+      return this.#closed || generation !== this.#quotaGeneration ? null : quota;
+    })().finally(() => {
+      if (!this.#closed && generation === this.#quotaGeneration) this.#quotaFetchedAt = Date.now();
+      this.#quotaRefresh = undefined;
+      this.#quotaRefreshForce = false;
+    }));
+    const quota = await flight;
+    if (this.#closed) return null;
+    if (quota) return quota;
+    return force ? null : this.#quota;
+  }
+  async #resolveActivePlan(force: boolean, persistedPlan?: string): Promise<string | undefined> {
+    if (!force && this.#activePlan) return this.#activePlan;
+    if (!force && persistedPlan) {
+      this.#activePlan = persistedPlan;
+      return persistedPlan;
+    }
+    if (this.#planProbe) return this.#planProbe;
+    const command = resolveAntigravityExecutable({
+      ...(this.options.command ? { command: this.options.command } : {}),
+      environment: this.#environment,
+    });
+    if (!command) return this.#activePlan;
+    const generation = this.#quotaGeneration;
+    const probeAbort = new AbortController();
+    const onAdapterAbort = () => probeAbort.abort();
+    if (this.#abort.signal.aborted) {
+      probeAbort.abort();
+    } else {
+      this.#abort.signal.addEventListener("abort", onAdapterAbort, { once: true });
+    }
+    const flight = probeAntigravityAcpTier(command, this.#environment, {
+      timeoutMs: Math.min(this.options.inspectTimeoutMs ?? 12_000, 12_000),
+      signal: probeAbort.signal,
+    })
+      .then((plan) => {
+        if (!this.#closed && generation === this.#quotaGeneration && plan) {
+          this.#activePlan = plan;
+          void this.auth.recordActiveSlotPlan(plan).catch(() => undefined);
+        }
+        return plan ?? this.#activePlan;
+      })
+      .catch(() => this.#activePlan)
+      .finally(() => {
+        this.#abort.signal.removeEventListener("abort", onAdapterAbort);
+        if (this.#planProbe === flight) this.#planProbe = undefined;
+      });
+    const probeEntry = {
+      abort: probeAbort,
+      done: flight.then(
+        () => undefined,
+        () => undefined,
+      ),
+    };
+    this.#activeProbes.add(probeEntry);
+    void probeEntry.done.finally(() => {
+      this.#activeProbes.delete(probeEntry);
+    });
+    this.#planProbe = flight;
+    return flight;
+  }
+  async inspectAccount(input?: InspectHarnessAccountInput) {
+    const force = input?.refresh === true;
+    const activeTurn = [...this.#sessions].some((session) => session.hasActiveTurn);
+    const [quota, activeProfile] = await Promise.all([
+      this.#refreshQuota(force, force ? undefined : { activeTurn }),
+      this.auth.readActiveSlotProfile(),
+    ]);
+    const credits = quota ? projectAntigravityQuota(quota) : null;
+    if (!credits) return null;
+    const plan = activeProfile.plan ?? this.#activePlan;
+    if (activeProfile.email && (force || !plan)) {
+      void this.#resolveActivePlan(force, activeProfile.plan).catch(() => undefined);
+    }
+    const projectedCredits = {
+      usedPercent: credits.usedPercent,
+      periodType: credits.periodType,
+      ...(credits.label ? { label: credits.label } : {}),
+      ...(credits.scope ? { scope: credits.scope } : {}),
+      ...(credits.resetsAt ? { resetsAt: credits.resetsAt } : {}),
+      ...(credits.productUsage ? { productUsage: credits.productUsage } : {}),
+    };
+    void this.auth
+      .recordActiveSlotCredits(projectedCredits, quota?.fetchedAt, plan)
+      .catch(() => undefined);
+    return {
+      ...(activeProfile.email ? { email: activeProfile.email } : {}),
+      ...(plan ? { plan } : {}),
+      credits: projectedCredits,
+    };
+  }
   async close(): Promise<void> {
-    if (this.#closed) return;
     this.#closed = true;
-    this.#inspectionCache.clear();
+    this.#abort.abort();
+    this.#cache.clear();
+    this.#inflight.clear();
+    this.#quotaGeneration += 1;
     this.#quota = null;
-    this.#quotaCwd = null;
-    this.#quotaAbort.abort();
-    await Promise.all([...this.#sessions].map((session) => session.close()));
+    this.#quotaFetchedAt = Number.NEGATIVE_INFINITY;
+    this.#quotaFailureCount = 0;
+    this.#quotaRefreshForce = false;
+    this.#activePlan = undefined;
+    this.#planProbe = undefined;
+    await Promise.resolve(this.auth.dispose?.()).catch(() => undefined);
+    await Promise.all([
+      ...[...this.#sessions].map((session) => session.close()),
+      this.#abortAndAwaitLiveProbes(),
+    ]);
+    this.#sessions.clear();
   }
 }

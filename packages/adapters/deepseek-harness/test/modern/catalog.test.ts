@@ -12,6 +12,8 @@ import {
 } from "../../src/modern/remote-connection.js";
 import type { ModernRemoteResult } from "../../src/modern/wire.js";
 
+const VERSION = "0.3.0-rc.1";
+
 function catalogValue(overrides: Readonly<Record<string, unknown>> = {}): Record<string, unknown> {
   return {
     default: { provider: "provider-1", model: "model-1", reasoningEffort: "high" },
@@ -46,6 +48,19 @@ function catalogValue(overrides: Readonly<Record<string, unknown>> = {}): Record
   };
 }
 
+/** Attach one badge to every listed Model, as DSH 0.2.2 forwards it from a model listing. */
+function catalogWithBadge(badge: unknown): Record<string, unknown> {
+  const value = catalogValue();
+  const groups = value.groups as { models: Record<string, unknown>[] }[];
+  return {
+    ...value,
+    groups: groups.map((group) => ({
+      ...group,
+      models: group.models.map((model) => ({ ...model, badge })),
+    })),
+  };
+}
+
 class FakeRemote implements ModernModelCatalogRemote {
   readonly calls: Array<{
     readonly endpoint: string;
@@ -71,11 +86,28 @@ class FakeRemote implements ModernModelCatalogRemote {
 }
 
 describe("DeepSeek Harness Modern Model catalog", () => {
-  it("calls the no-argument endpoint and preserves provider, Model, and effort order", async () => {
+  it.each([
+    ["0.2.2-rc.5", "session/modelCatalog"],
+    ["0.2.3-alpha.3", "session/modelCatalog"],
+    ["0.2.3-alpha.4", "models/catalog"],
+    ["0.3.0-rc.1", "models/catalog"],
+  ])("calls the no-argument endpoint of DSH %s", async (version, endpoint) => {
     const remote = new FakeRemote();
-    const snapshot = await loadModernModelCatalog(remote);
+    await loadModernModelCatalog(remote, version);
+    expect(remote.calls).toEqual([{ endpoint, args: {} }]);
 
-    expect(remote.calls).toEqual([{ endpoint: "session/modelCatalog", args: {} }]);
+    const failure = await loadModernModelCatalog(
+      new FakeRemote(new ModernRemoteConnectionError("unavailable", "HTTP 404")),
+      version,
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      message: `DeepSeek Harness ${endpoint} request failed: HTTP 404`,
+    });
+  });
+
+  it("preserves provider, Model, and effort order", () => {
+    const snapshot = parseModernModelCatalog(catalogValue());
+
     expect(snapshot.routableProviders).toEqual(["provider-2", "provider-1", "empty-provider"]);
     expect(snapshot.groups.map(({ id }) => id)).toEqual(["provider-2", "provider-1"]);
     expect(snapshot.catalog.models.map(({ label }) => label)).toEqual([
@@ -101,6 +133,33 @@ describe("DeepSeek Harness Modern Model catalog", () => {
 
     expect(snapshot.catalog.models).toHaveLength(2);
     expect(JSON.stringify(snapshot)).not.toContain(canary);
+  });
+
+  it.each([
+    ["a literal", { text: "New", tone: "info" }],
+    ["translations", { text: { en: "New", zh: "新" }, tone: "success" }],
+  ])("validates then discards a DSH 0.2.2 listed Model badge with %s", (_label, badge) => {
+    const plain = parseModernModelCatalog(catalogValue());
+
+    const snapshot = parseModernModelCatalog(catalogWithBadge(badge));
+
+    expect(snapshot.catalog).toEqual(plain.catalog);
+    expect(snapshot.groups[1]?.models[0]).not.toHaveProperty("badge");
+  });
+
+  it.each([
+    ["a missing tone", { text: "New" }],
+    ["an unknown tone", { text: "New", tone: "loud" }],
+    ["an extra field", { text: "New", tone: "info", icon: "star" }],
+    ["blank text", { text: " ", tone: "info" }],
+    ["translations without English", { text: { zh: "新" }, tone: "info" }],
+    ["a non-string translation", { text: { en: "New", zh: 1 }, tone: "info" }],
+    ["a string", "New"],
+    ["null", null],
+  ])("rejects a Model badge with %s", (_label, badge) => {
+    expect(() => parseModernModelCatalog(catalogWithBadge(badge))).toThrowError(
+      ModernModelCatalogError,
+    );
   });
 
   it("does not invent a Harness default when the Modern default is not routable", () => {
@@ -236,7 +295,7 @@ describe("DeepSeek Harness Modern Model catalog", () => {
     );
     Object.defineProperty(source, "cause", { enumerable: true, value: new Error(canary) });
 
-    const failure = await loadModernModelCatalog(new FakeRemote(source)).catch(
+    const failure = await loadModernModelCatalog(new FakeRemote(source), VERSION).catch(
       (error: unknown) => error,
     );
     expect(failure).toMatchObject({
@@ -257,12 +316,15 @@ describe("DeepSeek Harness Modern Model catalog", () => {
         details: { secret: canary },
       },
     });
-    const structured = await loadModernModelCatalog(remoteFailure).catch((error: unknown) => error);
+    const structured = await loadModernModelCatalog(remoteFailure, VERSION).catch(
+      (error: unknown) => error,
+    );
     expect(structured).toMatchObject({ code: "remoteError", nativeCode: "api_key=[redacted]" });
     expect(JSON.stringify(structured)).not.toContain(canary);
 
     const thrown = await loadModernModelCatalog(
       new FakeRemote(new Error(`api_key=${canary}`, { cause: new Error(canary) })),
+      VERSION,
     ).catch((error: unknown) => error);
     expect(thrown).toMatchObject({ code: "unavailable" });
     expect((thrown as Error).cause).toBeUndefined();

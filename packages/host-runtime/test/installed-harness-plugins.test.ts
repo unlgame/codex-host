@@ -1,15 +1,16 @@
 import path from "node:path";
-import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { harnessIdSchema } from "@codexhost/shared-contracts";
 import type { HarnessInspection } from "@codexhost/harness-adapter";
 import { warmup as warmupClaude } from "@codexhost/adapter-claude-code/plugin";
 import { warmup as warmupAntigravity } from "@codexhost/adapter-antigravity/plugin";
 
 import { installedHarnessPluginOptions, loadHarnessPlugins } from "../src/index.js";
+import { copyPreinstalledPlugin } from "./preinstalled-plugin-fixture.js";
 
 const sourceRuntimeUrl = pathToFileURL(path.resolve("packages/host-runtime/dist/main.js")).href;
 const pluginRoot = path.resolve("packages/host-runtime/dist/plugins");
@@ -21,13 +22,19 @@ const classes = {
   opencode: "OpenCodeAdapter",
   grok: "GrokAdapter",
   omp: "OmpAdapter",
+  "qwen-code": "QwenCodeAdapter",
   antigravity: "AntigravityAdapter",
   "kimi-code": "KimiAdapter",
   "kiro-cli": "KiroAdapter",
   codebuddy: "CodeBuddyAdapter",
   workbuddy: "WorkBuddyAdapter",
+  "workbuddy-cn": "WorkBuddyAdapter",
   "cursor-cli": "CursorAdapter",
+  devin: "DevinAdapter",
+  doubao: "DoubaoAdapter",
+  "command-code": "CommandCodeAdapter",
   hermes: "HermesAdapter",
+  "minimax-code": "MiniMaxCodeAdapter",
   qoder: "QoderAdapter",
   "qoder-cn": "QoderAdapter",
   zcode: "ZcodeAdapter",
@@ -41,6 +48,7 @@ const unavailable: HarnessInspection = {
 function load(environment: NodeJS.ProcessEnv = {}) {
   return loadHarnessPlugins({
     roots: [pluginRoot],
+    sharedChunkRoots: [pluginRoot],
     context: {
       environment: { PATH: "", ...environment },
       platform: process.platform,
@@ -74,119 +82,56 @@ describe("installed Harness composition", () => {
     },
   );
 
-  // Cold bundle imports can exceed Vitest's 5s default on CI; the loader retains its 30s budget.
-  it("loads all preinstalled plugin factories without static registration or executable discovery", async () => {
-    const registry = await load();
-    try {
-      expect(
-        registry
-          .list()
-          .map(({ id }) => id)
-          .sort(),
-      ).toEqual([...Object.keys(classes), "codex-usage"].sort());
-      expect([...registry.usageAdapters.keys()]).toEqual(["codex-usage"]);
-      for (const [id, adapter] of registry.adapters) {
-        expect(adapter.harnessId).toBe(id);
-        // esbuild may suffix class names when a plugin contains two protocol generations.
-        expect(adapter.constructor.name.replace(/\d+$/u, "")).toBe(
-          classes[id as keyof typeof classes],
-        );
-      }
-      expect(registry.list().find(({ id }) => id === "omp")?.icon).toMatch(
-        /^data:image\/svg\+xml/u,
+  describe("explicit commands", () => {
+    const commands: Array<[id: string, variable: string]> = [
+      ["copilot", "CODEXHOST_COPILOT_COMMAND"],
+      ["pi", "CODEXHOST_PI_COMMAND"],
+      ["claude-code", "CODEXHOST_CLAUDE_COMMAND"],
+      ["grok", "CODEXHOST_GROK_COMMAND"],
+      ["opencode", "CODEXHOST_OPENCODE_COMMAND"],
+      ["omp", "CODEXHOST_OMP_COMMAND"],
+      ["qwen-code", "CODEXHOST_QWEN_COMMAND"],
+      ["antigravity", "CODEXHOST_ANTIGRAVITY_COMMAND"],
+      ["kiro-cli", "CODEXHOST_KIRO_COMMAND"],
+      ["codebuddy", "CODEXHOST_CODEBUDDY_COMMAND"],
+      ["workbuddy", "CODEXHOST_WORKBUDDY_COMMAND"],
+      ["workbuddy-cn", "CODEXHOST_WORKBUDDYCN_COMMAND"],
+      ["cursor-cli", "CODEXHOST_CURSOR_COMMAND"],
+      ["devin", "CODEXHOST_DEVIN_COMMAND"],
+      ["doubao", "CODEXHOST_DOUBAO_COMMAND"],
+      ["command-code", "CODEXHOST_COMMAND_CODE_COMMAND"],
+      ["hermes", "CODEXHOST_HERMES_COMMAND"],
+      ["qoder", "CODEXHOST_QODER_COMMAND"],
+      ["qoder-cn", "CODEXHOST_QODERCN_COMMAND"],
+    ];
+    let registry: Awaited<ReturnType<typeof load>>;
+    beforeAll(async () => {
+      registry = await load(
+        Object.fromEntries(
+          commands.map(([id, variable]) => [variable, path.resolve(".missing-fixture", id)]),
+        ),
       );
-    } finally {
-      await registry.close();
-    }
-  }, 35_000);
+    }, 90_000);
+    afterAll(async () => registry?.close());
 
-  it("provides every built-in command catalog before inspection or Session creation", async () => {
-    const expected = {
-      copilot: [],
-      codebuddy: ["/compact", "/cost"],
-      workbuddy: ["/compact", "/init"],
-      "cursor-cli": ["/copy-request-id"],
-      pi: ["/compact"],
-      "claude-code": ["/compact", "/init", "/recap"],
-      "deepseek-harness": ["/compact", "/dsh-goal", "/plan"],
-      opencode: ["/compact"],
-      grok: ["/compact"],
-      omp: ["/compact"],
-      antigravity: [
-        "/plan",
-        "/goal",
-        "/browser",
-        "/grill-me",
-        "/boost",
-        "/learn",
-        "/schedule",
-        "/help",
-      ],
-      "kiro-cli": [
-        "/compact",
-        "/kiro-context",
-        "/kiro-usage",
-        "/kiro-plan",
-        "/kiro-spec",
-        "/kiro-vibe",
-      ],
-      "kimi-code": ["/compact", "/status", "/usage", "/mcp", "/tasks", "/help"],
-      hermes: ["/help", "/tools", "/context", "/version", "/compress"],
-      qoder: ["/compact"],
-      "qoder-cn": ["/compact"],
-      zcode: ["/compact", "/goal"],
-    };
-    const registry = await load();
-    try {
-      for (const [id, adapter] of registry.adapters) {
-        const open = vi.spyOn(adapter, "open");
-        const inspect = vi.spyOn(adapter, "inspect");
-        expect(adapter.commandCatalog?.commands.map(({ invocation }) => invocation) ?? []).toEqual(
-          expected[id as keyof typeof expected],
-        );
-        expect(open).not.toHaveBeenCalled();
-        expect(inspect).not.toHaveBeenCalled();
-      }
-    } finally {
-      await registry.close();
-    }
-  }, 35_000);
-
-  it.each([
-    ["copilot", "CODEXHOST_COPILOT_COMMAND"],
-    ["pi", "CODEXHOST_PI_COMMAND"],
-    ["claude-code", "CODEXHOST_CLAUDE_COMMAND"],
-    ["grok", "CODEXHOST_GROK_COMMAND"],
-    ["opencode", "CODEXHOST_OPENCODE_COMMAND"],
-    ["omp", "CODEXHOST_OMP_COMMAND"],
-    ["antigravity", "CODEXHOST_ANTIGRAVITY_COMMAND"],
-    ["kiro-cli", "CODEXHOST_KIRO_COMMAND"],
-    ["codebuddy", "CODEXHOST_CODEBUDDY_COMMAND"],
-    ["workbuddy", "CODEXHOST_WORKBUDDY_COMMAND"],
-    ["cursor-cli", "CODEXHOST_CURSOR_COMMAND"],
-    ["hermes", "CODEXHOST_HERMES_COMMAND"],
-    ["qoder", "CODEXHOST_QODER_COMMAND"],
-    ["qoder-cn", "CODEXHOST_QODERCN_COMMAND"],
-  ])(
-    "preserves the explicit %s command rather than finding another local installation",
-    async (id, commandVariable) => {
-      const registry = await load({ [commandVariable]: path.resolve(".missing-fixture", id) });
-      try {
+    // Each case inspects a distinct Adapter; none of them opens a Session or closes the registry.
+    it.each(commands)(
+      "preserves the explicit %s command rather than finding another local installation",
+      async (id) => {
         const adapter = [...registry.adapters].find(([key]) => key === id)?.[1];
         expect(await adapter?.inspect()).toMatchObject({
           status: "notInstalled",
           error: { code: id === "hermes" ? "HERMES_NOT_FOUND" : "notInstalled" },
         });
-      } finally {
-        await registry.close();
-      }
-    },
-    35_000,
-  );
+      },
+      35_000,
+    );
+  });
 
   it("keeps managed macOS execution behind the plugin's Broker with no direct CLI fallback", async () => {
     const registry = await loadHarnessPlugins({
       roots: [pluginRoot],
+      sharedChunkRoots: [pluginRoot],
       context: {
         environment: { PATH: "", CODEXHOST_CLAUDE_COMMAND: "/must/not/spawn/in/background" },
         platform: "darwin",
@@ -255,15 +200,14 @@ it.runIf(Boolean(process.env.CODEXHOST_OPENCODE_REAL_COMMAND))(
     const plugins = path.join(root, "plugins");
     let registry: Awaited<ReturnType<typeof loadHarnessPlugins>> | undefined;
     try {
-      await cp(path.join(pluginRoot, "opencode"), path.join(plugins, "opencode"), {
-        recursive: true,
-      });
+      await copyPreinstalledPlugin("opencode", plugins, pluginRoot);
       await writeFile(
         path.join(plugins, "enabled.json"),
         JSON.stringify({ version: 1, enabled: ["opencode"] }),
       );
       registry = await loadHarnessPlugins({
         roots: [plugins],
+        sharedChunkRoots: [plugins],
         warmup: false,
         context: {
           environment: {

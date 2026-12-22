@@ -29,7 +29,16 @@ for relative in \
   app/console-server.mjs \
   app/console-web.js \
   app/desktop-controller.mjs \
+  app/desktop-mcp-client.mjs \
   app/host-runtime.mjs \
+  app/web-server.mjs \
+  app/web/index.html \
+  app/web/plugins.json \
+  app/web-modules/server.mjs \
+  app/web-modules/subprocess-runner.mjs \
+  app/web-modules/office-engines.json \
+  app/web-modules/node_modules/node-pty/package.json \
+  app/web-modules/node_modules/koffi/package.json \
   app/renderer-extension.js \
   licenses/Node.js-LICENSE.txt \
   licenses/Anthropic-SDK-LICENSE.txt \
@@ -70,6 +79,17 @@ chmod 755 \
   "$RESOURCES/libexec/codexhost-updater" \
   "$RESOURCES/runtime/node"
 
+# Move the embedded desktop shell bundle into Contents/Helpers so strict
+# macOS deep signing accepts the nested app bundle.
+if [[ -d "$RESOURCES/libexec/CodexHost.app" ]]; then
+  mkdir -p "$CONTENTS/Helpers"
+  mv "$RESOURCES/libexec/CodexHost.app" "$CONTENTS/Helpers/CodexHost.app"
+  chmod 755 "$CONTENTS/Helpers/CodexHost.app/Contents/MacOS/CodexHost"
+  /usr/bin/plutil -lint "$CONTENTS/Helpers/CodexHost.app/Contents/Info.plist" >/dev/null
+elif [[ -f "$PAYLOAD_ROOT/libexec/codexhost-shell" ]]; then
+  chmod 755 "$RESOURCES/libexec/codexhost-shell"
+fi
+
 mkdir -p "$ASSETS_DIR"
 node "$(cd "$(dirname "$0")" && pwd)/assets.mjs" --output "$ASSETS_DIR"
 mkdir -p "$ASSETS_DIR/codexhost.iconset"
@@ -91,6 +111,51 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDisplayName</key>
   <string>codexhost</string>
+  <key>CFBundleAllowMixedLocalizations</key>
+  <true/>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>ar</string>
+    <string>ca</string>
+    <string>cs</string>
+    <string>da</string>
+    <string>de</string>
+    <string>el</string>
+    <string>en</string>
+    <string>en-AU</string>
+    <string>en-GB</string>
+    <string>es</string>
+    <string>es-419</string>
+    <string>fi</string>
+    <string>fr</string>
+    <string>fr-CA</string>
+    <string>he</string>
+    <string>hi</string>
+    <string>hr</string>
+    <string>hu</string>
+    <string>id</string>
+    <string>it</string>
+    <string>ja</string>
+    <string>ko</string>
+    <string>ms</string>
+    <string>nl</string>
+    <string>no</string>
+    <string>pl</string>
+    <string>pt</string>
+    <string>pt-PT</string>
+    <string>ro</string>
+    <string>ru</string>
+    <string>sk</string>
+    <string>sl</string>
+    <string>sv</string>
+    <string>th</string>
+    <string>tr</string>
+    <string>uk</string>
+    <string>vi</string>
+    <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>zh-HK</string>
+  </array>
   <key>CFBundleExecutable</key>
   <string>codexhost</string>
   <key>CFBundleIconFile</key>
@@ -113,18 +178,28 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>CodexHost uses the microphone for voice input.</string>
 </dict>
 </plist>
 PLIST
 
 /usr/bin/plutil -lint "$CONTENTS/Info.plist" >/dev/null
-/usr/bin/codesign --force --sign - "$RESOURCES/runtime/node"
-/usr/bin/codesign --force --sign - "$RESOURCES/libexec/codexhost-shim"
-/usr/bin/codesign --force --sign - "$RESOURCES/libexec/codexhost-updater"
-/usr/bin/codesign --force --sign - "$CONTENTS/MacOS/codexhost"
-/usr/bin/codesign --force --sign - "$APP_PATH"
+SIGN_IDENTITY="${CODEXHOST_MACOS_SIGN_IDENTITY:--}"
+
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/runtime/node"
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/libexec/codexhost-shim"
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/libexec/codexhost-updater"
+if [[ -d "$CONTENTS/Helpers/CodexHost.app" ]]; then
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$CONTENTS/Helpers/CodexHost.app/Contents/MacOS/CodexHost"
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$CONTENTS/Helpers/CodexHost.app"
+elif [[ -f "$RESOURCES/libexec/codexhost-shell" ]]; then
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/libexec/codexhost-shell"
+fi
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$CONTENTS/MacOS/codexhost"
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$APP_PATH"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-"$RESOURCES/runtime/node" -e 'if (process.version !== "v24.13.1") process.exit(1)'
+"$RESOURCES/runtime/node" -e 'if (process.version !== "v24.22.1") process.exit(1)'
 
 mkdir -p "$DMG_STAGE"
 /usr/bin/ditto "$APP_PATH" "$DMG_STAGE/codexhost.app"

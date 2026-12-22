@@ -6,6 +6,7 @@ import {
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
+  hostThreadIdSchema,
   decodeHarnessPluginRoute,
 } from "@codexhost/shared-contracts";
 import { describe, expect, it, vi } from "vitest";
@@ -15,6 +16,7 @@ import {
   applyComposerModelWrite,
   draftPermissionMode,
   draftThinkingOptionForModel,
+  retainedThinkingOptionIdForModel,
   isLateConversationTarget,
   isComposerModelWriteAllowed,
   isOwnershipSubmissionBlocked,
@@ -29,10 +31,13 @@ import {
   resolveCurrentCodexAccountId,
   shouldRefreshCodexAccountsForAdapterState,
   rendererUsageRefreshDelay,
+  canScheduleExternalThreadUsageRefresh,
+  hasExternalThreadUsageEvidence,
   shouldPersistNewThreadConfigurationSelection,
   shouldReloadExternalCatalogAfterAvailabilityRefresh,
   shouldRetryExternalThreadUsage,
   shouldTransferComposerState,
+  openLocalDesktopThread,
 } from "../src/renderer-binding-probe.js";
 import {
   editorForElement,
@@ -41,6 +46,7 @@ import {
   isComposerSubmitButton,
   isComposerVoiceButton,
   creditsPlacementAnchor,
+  CODEX_COMPOSER_SELECTOR,
   isNativeContextUsageControlCandidate,
   nativeContextUsageControlForComposer,
   reconcileComposerNativeControls,
@@ -59,7 +65,7 @@ import {
 const noNativeRequest = { closest: () => null, querySelector: () => null };
 
 describe("Renderer connection diagnostics", () => {
-  it.each(["kiro-cli", "codebuddy", "workbuddy"] as const)(
+  it.each(["kiro-cli", "codebuddy", "workbuddy", "workbuddy-cn"] as const)(
     "round trips %s effort without reviving a choice cleared by the native model",
     (agent) => {
       const model = harnessModelRefSchema.parse({ id: "adjustable" });
@@ -424,6 +430,12 @@ describe("Renderer Composer DOM behavior", () => {
       ),
     ).toBe(false);
     expect(shouldRetryExternalThreadUsage(false, { totalCostUsd: 0.168 })).toBe(false);
+    expect(
+      shouldRetryExternalThreadUsage(true, { totalCostUsd: 0.168 }, null, {
+        amount: 12.34,
+        currency: "CNY",
+      }),
+    ).toBe(false);
     expect(shouldRetryExternalThreadUsage(true, { totalCostUsd: 0.168 })).toBe(true);
     expect(
       shouldRetryExternalThreadUsage(
@@ -449,10 +461,39 @@ describe("Renderer Composer DOM behavior", () => {
     expect(rendererUsageRefreshDelay(99)).toBe(8000);
   });
 
-  it("re-hides a replaced native Model control for an external Agent", () => {
+  it("stops polling after a bounded retry pass when usage is still missing", () => {
+    expect(canScheduleExternalThreadUsageRefresh(0)).toBe(true);
+    expect(canScheduleExternalThreadUsageRefresh(5)).toBe(true);
+    expect(canScheduleExternalThreadUsageRefresh(6)).toBe(false);
+  });
+
+  it("restarts bounded usage retries only when a notification has usable Thread usage", () => {
+    expect(hasExternalThreadUsageEvidence({ usage: null })).toBe(false);
+    expect(
+      hasExternalThreadUsageEvidence({
+        usage: null,
+        accountCredits: { usedPercent: 33, periodType: "five_hour" },
+      }),
+    ).toBe(false);
+    expect(
+      hasExternalThreadUsageEvidence({
+        usage: null,
+        accountBalance: { amount: 12.34, currency: "CNY" },
+      }),
+    ).toBe(false);
+    expect(hasExternalThreadUsageEvidence({ usage: { totalCostUsd: 0.168 } })).toBe(true);
+  });
+
+  it("replaces only an unambiguous native Model control and restores stale controls", () => {
     class FakeElement {
       readonly attributes = new Map<string, string>();
+      children: {
+        localName: string;
+        firstChild: { nodeName: string; nodeValue: string };
+        textContent: string;
+      }[] = [];
       className = "";
+      disabled = false;
       hidden = false;
       readonly style: Record<string, string> = {};
 
@@ -467,10 +508,14 @@ describe("Renderer Composer DOM behavior", () => {
         return this.attributes.has(name);
       }
       matches(selector: string): boolean {
-        return selector === 'button[aria-haspopup="menu"]';
+        return (
+          selector === "button" ||
+          (selector === 'button[aria-haspopup="menu"]' &&
+            this.getAttribute("aria-haspopup") === "menu")
+        );
       }
-      closest(): null {
-        return null;
+      closest(selector: string): Element | null {
+        return selector === CODEX_COMPOSER_SELECTOR ? composer : null;
       }
       removeAttribute(name: string): void {
         this.attributes.delete(name);
@@ -489,10 +534,67 @@ describe("Renderer Composer DOM behavior", () => {
     replacement.setAttribute("aria-haspopup", "menu");
     replacement.setAttribute("data-codex-intelligence-trigger", "true");
     replacement.setAttribute("data-composer-navigation-target", "reasoning");
+    const navigation = "data-composer-navigation-target";
+    const retry = new FakeElement();
+    retry.setAttribute(navigation, "reasoning");
+    const loading = new FakeElement();
+    loading.setAttribute(navigation, "reasoning");
+    loading.setAttribute("aria-busy", "true");
+    loading.disabled = true;
+    const carrier = encodeHarnessPluginRoute({ harnessId: harnessIdSchema.parse("pi") });
+    const loadingWithLabel = (label: string) => {
+      const button = new FakeElement();
+      button.setAttribute(navigation, "reasoning");
+      button.setAttribute("aria-busy", "true");
+      button.disabled = true;
+      button.children = [
+        {
+          localName: "span",
+          firstChild: { nodeName: "#text", nodeValue: label },
+          textContent: `${label} High`,
+        },
+      ];
+      return button;
+    };
+    const carrierLoading = loadingWithLabel(carrier);
+    carrierLoading.setAttribute("aria-hidden", "false");
+    const malformedLoading = loadingWithLabel("codexhost/plugin-v1@7069");
+    const embeddedCarrierLoading = loadingWithLabel(`Model: ${carrier}`);
+    const nested = new FakeElement();
+    nested.setAttribute(navigation, "reasoning");
+    nested.closest = () => ({}) as Element;
+    const injected = new FakeElement();
+    injected.setAttribute(navigation, "reasoning");
+    injected.setAttribute("data-codexhost-model-control", "");
+    const attachRetryFiber = (button: FakeElement) => {
+      const onClick = () => {
+        throw new Error("Replacing the retry button must not click it");
+      };
+      const props = {
+        [navigation]: "reasoning",
+        onClick,
+        children: [
+          null,
+          { props: { children: { props: { id: "composer.modelPicker.retryModels" } } } },
+        ],
+      };
+      Object.assign(button, {
+        __reactProps$fixture: props,
+        __reactFiber$fixture: {
+          stateNode: button,
+          memoizedProps: props,
+          return: {
+            memoizedProps: { content: { props: { id: "composer.modelPicker.modelsUnavailable" } } },
+          },
+        },
+      });
+    };
+    for (const button of [retry, nested, injected, loading]) attachRetryFiber(button);
+    let live = [replacement];
     const composer = {
       ...noNativeRequest,
       querySelectorAll: (selector: string) =>
-        selector === 'button[aria-haspopup="menu"]' ? [replacement] : [],
+        selector.includes('data-composer-navigation-target="reasoning"') ? live : [],
     } as unknown as Element;
     const trigger = new FakeElement();
     const control = {
@@ -522,6 +624,182 @@ describe("Renderer Composer DOM behavior", () => {
     expect(replacement.hidden).toBe(true);
     expect(replacement.getAttribute("aria-hidden")).toBe("true");
     expect(control.nativeModelControl?.element).toBe(replacement);
+
+    live = [retry, nested, injected, loading];
+    reconcileComposerNativeControls(control, true, true);
+    expect(replacement.hidden).toBe(false);
+    expect(retry.hidden).toBe(true);
+    expect(retry.getAttribute("aria-hidden")).toBe("true");
+    expect([nested.hidden, injected.hidden, loading.hidden]).toEqual([false, false, false]);
+
+    live = [retry, replacement];
+    reconcileComposerNativeControls(control, true, true);
+    expect(retry.hidden).toBe(false);
+    expect(retry.getAttribute("aria-hidden")).toBeNull();
+    expect(replacement.hidden).toBe(false);
+    expect(control.nativeModelControl).toBeNull();
+
+    live = [retry];
+    reconcileComposerNativeControls(control, true, true);
+    expect(retry.hidden).toBe(true);
+    live = [];
+    reconcileComposerNativeControls(control, true, true);
+    expect(retry.hidden).toBe(false);
+    expect(control.nativeModelControl).toBeNull();
+
+    live = [carrierLoading, loading, malformedLoading, embeddedCarrierLoading];
+    reconcileComposerNativeControls(control, true, true);
+    expect(carrierLoading.hidden).toBe(true);
+    expect(carrierLoading.getAttribute("aria-hidden")).toBe("true");
+    for (const button of [loading, malformedLoading, embeddedCarrierLoading]) {
+      expect(button.hidden).toBe(false);
+      expect(button.getAttribute("aria-hidden")).toBeNull();
+    }
+
+    reconcileComposerNativeControls(control, false, false);
+    expect(carrierLoading.hidden).toBe(false);
+    expect(carrierLoading.getAttribute("aria-hidden")).toBe("false");
+
+    for (const other of [replacement, retry]) {
+      live = [carrierLoading];
+      reconcileComposerNativeControls(control, true, true);
+      expect(carrierLoading.hidden).toBe(true);
+      live = [carrierLoading, other];
+      reconcileComposerNativeControls(control, true, true);
+      expect(carrierLoading.hidden).toBe(false);
+      expect(carrierLoading.getAttribute("aria-hidden")).toBe("false");
+      expect(other.hidden).toBe(false);
+      expect(other.getAttribute("aria-hidden")).toBeNull();
+      expect(control.nativeModelControl).toBeNull();
+    }
+
+    const skeletonLoadingWithOwner = (
+      ownerProps: Record<string, unknown> | null,
+      options: { outsideComposer?: boolean; textContent?: string } = {},
+    ) => {
+      const button = new FakeElement();
+      button.setAttribute(navigation, "reasoning");
+      button.setAttribute("aria-busy", "true");
+      button.setAttribute("aria-label", "Loading model\u2026");
+      button.disabled = true;
+      const placeholder = new FakeElement();
+      placeholder.setAttribute("aria-hidden", "true");
+      placeholder.setAttribute("data-size", "sm");
+      Object.assign(placeholder, {
+        localName: "span",
+        textContent: options.textContent ?? "",
+      });
+      button.children = [placeholder];
+      if (ownerProps) {
+        const hostFiber: Record<string, unknown> = {
+          stateNode: button,
+          memoizedProps: {
+            [navigation]: "reasoning",
+            "aria-busy": true,
+            disabled: true,
+          },
+          child: null,
+        };
+        const ownerFiber: Record<string, unknown> = {
+          stateNode: null,
+          memoizedProps: ownerProps,
+        };
+        const composerFiber: Record<string, unknown> = {
+          stateNode: composer,
+          memoizedProps: {},
+        };
+        const rootFiber: Record<string, unknown> = {
+          stateNode: {},
+          return: null,
+        };
+        (rootFiber.stateNode as Record<string, unknown>).current = rootFiber;
+        const chain = options.outsideComposer
+          ? [rootFiber, ownerFiber, composerFiber, hostFiber]
+          : [rootFiber, composerFiber, ownerFiber, hostFiber];
+        for (let index = 1; index < chain.length; index += 1) {
+          const parent = chain[index - 1]!;
+          const child = chain[index]!;
+          parent.child = child;
+          child.return = parent;
+        }
+        Object.assign(button, { __reactFiber$fixture: hostFiber });
+      }
+      return button;
+    };
+
+    const threadSkeletonLoading = skeletonLoadingWithOwner({
+      conversationId: "thread-1",
+      permissionsHostId: "local",
+      permissionsCwdOverride: null,
+      hasThreadResumeFailed: false,
+      serviceTierDefaults: undefined,
+    });
+    const homeSkeletonLoading = skeletonLoadingWithOwner({
+      conversationId: null,
+      home: { modelSettingsSource: "native" },
+      permissionsHostId: "local",
+      permissionsCwdOverride: null,
+    });
+    const unownedSkeletonLoading = skeletonLoadingWithOwner(null);
+    const skeletonOutsideComposer = skeletonLoadingWithOwner(
+      {
+        conversationId: "thread-1",
+        permissionsHostId: "local",
+        permissionsCwdOverride: null,
+        hasThreadResumeFailed: false,
+      },
+      { outsideComposer: true },
+    );
+    const labeledSkeletonLoading = skeletonLoadingWithOwner(
+      {
+        conversationId: "thread-1",
+        permissionsHostId: "local",
+        permissionsCwdOverride: null,
+        hasThreadResumeFailed: false,
+      },
+      { textContent: "Loading" },
+    );
+
+    live = [
+      threadSkeletonLoading,
+      loading,
+      unownedSkeletonLoading,
+      skeletonOutsideComposer,
+      labeledSkeletonLoading,
+    ];
+    reconcileComposerNativeControls(control, true, true);
+    expect(threadSkeletonLoading.hidden).toBe(true);
+    expect(threadSkeletonLoading.getAttribute("aria-hidden")).toBe("true");
+    for (const button of [
+      loading,
+      unownedSkeletonLoading,
+      skeletonOutsideComposer,
+      labeledSkeletonLoading,
+    ]) {
+      expect(button.hidden).toBe(false);
+      expect(button.getAttribute("aria-hidden")).toBeNull();
+    }
+
+    reconcileComposerNativeControls(control, false, false);
+    expect(threadSkeletonLoading.hidden).toBe(false);
+    expect(threadSkeletonLoading.getAttribute("aria-hidden")).toBeNull();
+
+    live = [homeSkeletonLoading];
+    reconcileComposerNativeControls(control, true, true);
+    expect(homeSkeletonLoading.hidden).toBe(true);
+    expect(homeSkeletonLoading.getAttribute("aria-hidden")).toBe("true");
+
+    for (const other of [replacement, retry, carrierLoading]) {
+      live = [threadSkeletonLoading];
+      reconcileComposerNativeControls(control, true, true);
+      expect(threadSkeletonLoading.hidden).toBe(true);
+      live = [threadSkeletonLoading, other];
+      reconcileComposerNativeControls(control, true, true);
+      expect(threadSkeletonLoading.hidden).toBe(false);
+      expect(threadSkeletonLoading.getAttribute("aria-hidden")).toBeNull();
+      expect(other.hidden).toBe(false);
+      expect(control.nativeModelControl).toBeNull();
+    }
     vi.unstubAllGlobals();
   });
 
@@ -1378,6 +1656,69 @@ describe("Renderer Composer DOM behavior", () => {
       draftThinkingOptionForModel(catalog, plainModel, harnessThinkingOptionIdSchema.parse("max")),
     ).toBe("off");
     expect(draftThinkingOptionForModel(catalog, reasoningModel, undefined)).toBe("high");
+    const preferred = harnessModelCatalogSchema.parse({
+      ...catalog,
+      defaultThinkingOptionId: undefined,
+      models: [
+        {
+          ref: reasoningModel,
+          label: "Reasoning",
+          supportedThinkingOptionIds: ["max", "off", "high"],
+        },
+        ...catalog.models.slice(1),
+      ],
+    });
+    expect(draftThinkingOptionForModel(preferred, reasoningModel, undefined)).toBe("max");
+  });
+
+  it("retains the previous Thinking option only for Models without thinking selection", () => {
+    const reasoningModel = harnessModelRefSchema.parse({ id: "pi-model-v1.reasoning" });
+    const plainModel = harnessModelRefSchema.parse({ id: "pi-model-v1.plain" });
+    const orchestratorModel = harnessModelRefSchema.parse({
+      id: "pi-model-v1.orchestrator",
+    });
+    const catalog = harnessModelCatalogSchema.parse({
+      models: [
+        {
+          ref: reasoningModel,
+          label: "Reasoning",
+          supportedThinkingOptionIds: ["off", "high", "max"],
+        },
+        {
+          ref: plainModel,
+          label: "Plain",
+          supportedThinkingOptionIds: ["off"],
+        },
+        { ref: orchestratorModel, label: "Orchestrator" },
+      ],
+      defaultModel: reasoningModel,
+      thinkingOptions: [
+        { id: "off", label: "Off" },
+        { id: "high", label: "High" },
+        { id: "max", label: "Max" },
+      ],
+      defaultThinkingOptionId: "max",
+    });
+    const high = harnessThinkingOptionIdSchema.parse("high");
+
+    expect(retainedThinkingOptionIdForModel(catalog, orchestratorModel, undefined, high)).toBe(
+      high,
+    );
+    expect(retainedThinkingOptionIdForModel(catalog, plainModel, undefined, high)).toBeUndefined();
+    expect(
+      retainedThinkingOptionIdForModel(catalog, reasoningModel, undefined, high),
+    ).toBeUndefined();
+    expect(
+      retainedThinkingOptionIdForModel(catalog, orchestratorModel, undefined, undefined),
+    ).toBeUndefined();
+    expect(
+      retainedThinkingOptionIdForModel(
+        catalog,
+        plainModel,
+        harnessThinkingOptionIdSchema.parse("off"),
+        high,
+      ),
+    ).toBe("off");
   });
 
   it("falls back draft Permission Mode but fails closed for a stale locked carrier", () => {
@@ -1418,6 +1759,7 @@ describe("Renderer Composer DOM behavior", () => {
 
   it("persists explicit configuration selections only for a new-Thread draft", () => {
     expect(shouldPersistNewThreadConfigurationSelection("draft")).toBe(true);
+    expect(shouldPersistNewThreadConfigurationSelection("draft", true)).toBe(false);
     expect(shouldPersistNewThreadConfigurationSelection("locked")).toBe(false);
   });
 
@@ -1512,6 +1854,54 @@ describe("Renderer Composer DOM behavior", () => {
     }
 
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("opens local Desktop Threads via native route first and falls back to sidebar click only when navigation fails", async () => {
+    const threadId = hostThreadIdSchema.parse("role-thread-1");
+    const controller = new AbortController();
+    const opened: string[] = [];
+
+    await openLocalDesktopThread(
+      threadId,
+      controller.signal,
+      async (id) => {
+        opened.push(`native:${id}`);
+      },
+      async (id) => {
+        opened.push(`fallback:${id}`);
+      },
+    );
+    expect(opened).toEqual(["native:role-thread-1"]);
+
+    opened.length = 0;
+    await openLocalDesktopThread(
+      threadId,
+      controller.signal,
+      async () => {
+        throw new Error("Codex navigation is unavailable");
+      },
+      async (id, options) => {
+        opened.push(`fallback:${options.hostId}:${id}`);
+      },
+    );
+    expect(opened).toEqual(["fallback:local:role-thread-1"]);
+
+    opened.length = 0;
+    const abortController = new AbortController();
+    await expect(
+      openLocalDesktopThread(
+        threadId,
+        abortController.signal,
+        async () => {
+          abortController.abort(new DOMException("aborted", "AbortError"));
+          throw abortController.signal.reason;
+        },
+        async (id) => {
+          opened.push(`fallback:${id}`);
+        },
+      ),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(opened).toEqual([]);
   });
 });
 

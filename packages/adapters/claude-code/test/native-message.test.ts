@@ -199,6 +199,69 @@ describe("Claude native Turn interpretation", () => {
     });
   });
 
+  it("publishes a later text record of a completed non-streamed message as its own checkpoint", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    const first = assistantBlocks(
+      [{ type: "text", text: "first" }],
+      "cb93af3f-d06f-4ff8-bad0-000000000000",
+    );
+    const second = assistantBlocks(
+      [{ type: "text", text: "second" }],
+      "cb93af3f-d06f-4ff8-bad0-000000000001",
+    );
+    first.message.id = "request-split";
+    second.message.id = "request-split";
+
+    const events = [first, second, second].flatMap((frame) => turn.consume(frame).events ?? []);
+    expect(events.filter(({ type }) => type === "text.delta")).toMatchObject([
+      { messageId: "request-split", delta: "first" },
+      { messageId: "request-split", delta: "second" },
+    ]);
+    expect(events.filter(({ type }) => type === "message.completed")).toMatchObject([
+      { messageId: "request-split", checkpointId: "cb93af3f-d06f-4ff8-bad0-000000000000" },
+      { messageId: "request-split", checkpointId: "cb93af3f-d06f-4ff8-bad0-000000000001" },
+    ]);
+    expect(turn.consume(result()).terminal).toEqual({ status: "succeeded" });
+  });
+
+  it("publishes each streamed block of one native message as its own completed message", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    const start = {
+      type: "stream_event",
+      uuid: "stream-start",
+      parent_tool_use_id: null,
+      event: { type: "message_start", message: { id: "request-stream" } },
+    };
+    const first = assistantBlocks(
+      [{ type: "text", text: "first" }],
+      "cb93af3f-d06f-4ff8-bad0-000000000000",
+    );
+    const second = assistantBlocks(
+      [{ type: "text", text: "second" }],
+      "cb93af3f-d06f-4ff8-bad0-000000000001",
+    );
+    first.message.id = "request-stream";
+    second.message.id = "request-stream";
+
+    const events = [
+      start,
+      partial("first", "stream-first"),
+      first,
+      partial("second", "stream-second"),
+      second,
+      second,
+    ].flatMap((frame) => turn.consume(frame).events ?? []);
+    expect(events.filter(({ type }) => type === "text.delta")).toMatchObject([
+      { delta: "first" },
+      { delta: "second" },
+    ]);
+    expect(events.filter(({ type }) => type === "message.completed")).toMatchObject([
+      { checkpointId: "cb93af3f-d06f-4ff8-bad0-000000000000" },
+      { checkpointId: "cb93af3f-d06f-4ff8-bad0-000000000001" },
+    ]);
+    expect(turn.consume(result()).terminal).toEqual({ status: "succeeded" });
+  });
+
   it("reconciles separate Assistant text responses across a Tool loop", () => {
     const turn = new ClaudeNativeTurnAccumulator();
 
@@ -562,6 +625,14 @@ describe("Claude native Turn interpretation", () => {
     expect(turn.consume({ type: "system", subtype: "init", cwd: "/tmp" }).events).toEqual([
       { type: "segment.started" },
     ]);
+    expect(
+      turn.consume({
+        type: "system",
+        subtype: "init",
+        cwd: "/tmp",
+        mcp_servers: [{ name: "team..docs", status: "connected" }, { status: "failed" }],
+      }).events,
+    ).toEqual([{ type: "segment.started", mcpServers: ["team..docs"] }]);
   });
 
   it("maps SendMessage to an existing native Subagent without marking the Agent complete", () => {
@@ -647,6 +718,67 @@ describe("Claude native Turn interpretation", () => {
       expect(events).toContainEqual(expect.objectContaining({ callId: "call-1", isError: false }));
     },
   );
+
+  it("treats cross-session uds SendMessage as a regular Tool and surfaces refused delivery", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    expect(
+      turn.consume(
+        toolUse("SendMessage", "peer-1", {
+          to: "uds:/tmp/cc-socks/46237.sock",
+          summary: "Coordinate edits",
+          message: "holding release",
+        }),
+      ).events,
+    ).toContainEqual({
+      type: "tool.started",
+      callId: "peer-1",
+      toolName: "SendMessage",
+      arguments: {
+        to: "uds:/tmp/cc-socks/46237.sock",
+        summary: "Coordinate edits",
+        message: "holding release",
+      },
+    });
+    expect(
+      turn.consume(
+        toolResult("peer-1", {
+          content: JSON.stringify({
+            success: false,
+            message: "Peer refused cross-session messages",
+          }),
+        }),
+      ).events,
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "tool.completed",
+        callId: "peer-1",
+        toolName: "SendMessage",
+        isError: true,
+      }),
+    );
+  });
+
+  it("marks bare-name cross-session SendMessage as not continuing in background", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    turn.consume(toolUse("SendMessage", "peer-2", { to: "peer-session", message: "done" }));
+    const payload = {
+      success: true,
+      message:
+        "“done” → peer-session (another Claude session on this machine; in that session's inbox, not yet read by its Claude — a [Cross-session delivery notice] follows if that session holds it (usually a different permission mode) or refuses it)",
+      msg_id: "87f24416-1469-40b5-88a6-4347fe0463c2",
+    };
+    expect(turn.consume(toolResult("peer-2", { content: JSON.stringify(payload) })).events).toEqual(
+      [
+        {
+          type: "subagent.completed",
+          callId: "peer-2",
+          isError: false,
+          continuesInBackground: false,
+          resultSummary: JSON.stringify(payload),
+        },
+      ],
+    );
+  });
 
   it("correlates interleaved Tool results and preserves native file evidence", () => {
     const turn = new ClaudeNativeTurnAccumulator();
@@ -874,11 +1006,7 @@ describe("Claude native Turn interpretation", () => {
     const turn = new ClaudeNativeTurnAccumulator();
 
     expect(turn.consume(thinkingPartial("visible ", "assistant-thinking")).events).toEqual([
-      {
-        type: "reasoning.delta",
-        messageId: "assistant-thinking",
-        delta: "visible ",
-      },
+      { type: "reasoning.delta", messageId: "assistant-thinking:thinking:0", delta: "visible " },
     ]);
     expect(
       turn.consume(
@@ -891,7 +1019,7 @@ describe("Claude native Turn interpretation", () => {
         ),
       ).events,
     ).toEqual([
-      { type: "reasoning.completed", messageId: "assistant-thinking" },
+      { type: "reasoning.completed", messageId: "assistant-thinking:thinking:0" },
       { type: "text.delta", messageId: "assistant-thinking", delta: "answer" },
       {
         type: "message.completed",
@@ -929,7 +1057,9 @@ describe("Claude native Turn interpretation", () => {
   it("ignores conflicting complete reasoning without failing the Turn", () => {
     const turn = new ClaudeNativeTurnAccumulator();
 
-    turn.consume(thinkingPartial("streamed", "reasoning-conflict"));
+    expect(turn.consume(thinkingPartial("streamed", "reasoning-conflict")).events).toEqual([
+      { type: "reasoning.delta", messageId: "reasoning-conflict:thinking:0", delta: "streamed" },
+    ]);
     expect(
       turn.consume(
         assistantBlocks(
@@ -938,7 +1068,7 @@ describe("Claude native Turn interpretation", () => {
         ),
       ).events,
     ).toEqual([
-      { type: "reasoning.completed", messageId: "reasoning-conflict" },
+      { type: "reasoning.completed", messageId: "reasoning-conflict:thinking:0" },
       {
         type: "message.completed",
         messageId: "reasoning-conflict",
@@ -963,6 +1093,136 @@ describe("Claude native Turn interpretation", () => {
     expect(turn.consume(result({ is_error: true, terminal_reason: "api_error" })).terminal).toEqual(
       { status: "failed", kind: "authentication" },
     );
+  });
+
+  it("classifies rate-limit, rejected plan-limit, and billing failures from SDK fields", () => {
+    const rateLimited = new ClaudeNativeTurnAccumulator();
+    rateLimited.consume(assistant("", "rate_limit"));
+    expect(
+      rateLimited.consume(result({ is_error: true, terminal_reason: "api_error" })).terminal,
+    ).toEqual({ status: "failed", kind: "rateLimited" });
+
+    const quotaWithReset = new ClaudeNativeTurnAccumulator();
+    quotaWithReset.consume({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status: "rejected",
+        rateLimitType: "five_hour",
+        resetsAt: 1_787_674_200,
+      },
+    });
+    quotaWithReset.consume(assistant("", "rate_limit"));
+    expect(
+      quotaWithReset.consume(result({ is_error: true, terminal_reason: "api_error" })).terminal,
+    ).toEqual({ status: "failed", kind: "quotaExhausted", resetsAtUnix: 1_787_674_200 });
+
+    const billing = new ClaudeNativeTurnAccumulator();
+    billing.consume({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1_787_674_200 },
+    });
+    billing.consume(assistant("", "billing_error"));
+    expect(
+      billing.consume(result({ is_error: true, terminal_reason: "api_error" })).terminal,
+    ).toEqual({ status: "failed", kind: "billing" });
+
+    const outOfRangeReset = new ClaudeNativeTurnAccumulator();
+    outOfRangeReset.consume({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 9_000_000_000_000 },
+    });
+    expect(outOfRangeReset.consume(result({ is_error: true })).terminal).toEqual({
+      status: "failed",
+      kind: "quotaExhausted",
+    });
+
+    // Cleared rejection or an explicit unrelated assistant error must not misclassify as quota.
+    const cleared = new ClaudeNativeTurnAccumulator();
+    cleared.consume({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1_787_674_200 },
+    });
+    cleared.consume({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } });
+    cleared.consume(assistant("", "rate_limit"));
+    expect(cleared.consume(result({ is_error: true })).terminal).toEqual({
+      status: "failed",
+      kind: "rateLimited",
+    });
+
+    const unrelatedAfterReject = new ClaudeNativeTurnAccumulator();
+    unrelatedAfterReject.consume({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1_787_674_200 },
+    });
+    unrelatedAfterReject.consume(assistant("", "invalid_request"));
+    expect(unrelatedAfterReject.consume(result({ is_error: true })).terminal).toEqual({
+      status: "failed",
+      kind: "native",
+    });
+
+    // Authentication retains precedence over a rejected rate-limit event.
+    const authFirst = new ClaudeNativeTurnAccumulator();
+    authFirst.consume({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1_787_674_200 },
+    });
+    authFirst.consume(assistant("", "authentication_failed"));
+    expect(authFirst.consume(result({ is_error: true })).terminal).toEqual({
+      status: "failed",
+      kind: "authentication",
+    });
+
+    // When extra-usage overage covers the send, primary rejection is not blocking.
+    for (const overageInfo of [
+      { status: "rejected", resetsAt: 1_787_674_200, isUsingOverage: true },
+      { status: "rejected", resetsAt: 1_787_674_200, overageInUse: true },
+      { status: "rejected", resetsAt: 1_787_674_200, overageStatus: "allowed" },
+      { status: "rejected", resetsAt: 1_787_674_200, overageStatus: "allowed_warning" },
+    ]) {
+      const covered = new ClaudeNativeTurnAccumulator();
+      covered.consume({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", resetsAt: 1_787_674_200 },
+      });
+      covered.consume({ type: "rate_limit_event", rate_limit_info: overageInfo });
+      expect(covered.consume(result({ is_error: true })).terminal).toEqual({
+        status: "failed",
+        kind: "native",
+      });
+    }
+
+    // Both primary and overage rejected: use overageResetsAt when primary reset is absent or later.
+    const overageRejectedOnly = new ClaudeNativeTurnAccumulator();
+    overageRejectedOnly.consume({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status: "rejected",
+        overageStatus: "rejected",
+        overageResetsAt: 1_787_760_600,
+      },
+    });
+    expect(overageRejectedOnly.consume(result({ is_error: true })).terminal).toEqual({
+      status: "failed",
+      kind: "quotaExhausted",
+      resetsAtUnix: 1_787_760_600,
+    });
+
+    const overageEarlierReset = new ClaudeNativeTurnAccumulator();
+    overageEarlierReset.consume({
+      type: "rate_limit_event",
+      rate_limit_info: {
+        status: "rejected",
+        rateLimitType: "seven_day",
+        resetsAt: 1_787_940_000,
+        overageStatus: "rejected",
+        overageResetsAt: 1_787_760_600,
+      },
+    });
+    expect(overageEarlierReset.consume(result({ is_error: true })).terminal).toEqual({
+      status: "failed",
+      kind: "quotaExhausted",
+      resetsAtUnix: 1_787_760_600,
+    });
   });
 
   it("does not read authentication failure from the text of a successful Turn", () => {
@@ -1049,6 +1309,80 @@ describe("Claude native Turn interpretation", () => {
         checkpointId: "recap-output",
       },
     ]);
+  });
+
+  it("notifies once when the main session falls back to another model", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    const event = {
+      type: "system",
+      subtype: "model_refusal_fallback",
+      trigger: "refusal",
+      direction: "retry",
+      scope: "session",
+      original_model: "fable-5.2",
+      fallback_model: "claude-opus-5",
+      request_id: "req-fallback-1",
+    };
+    const events = turn.consume(event).events;
+    expect(events[0]).toMatchObject({
+      type: "text.delta",
+      delta:
+        "Model fallback: **fable-5.2 → claude-opus-5**. The session continues on the fallback model; your configured model choice is unchanged.",
+    });
+    expect(events[1]).toMatchObject({ type: "message.completed" });
+    expect(turn.consume({ ...event, uuid: "repeat" }).events).toEqual([]);
+    expect(
+      turn.consume({ ...event, request_id: "req-fallback-2", uuid: "second" }).events.length,
+    ).toBe(2);
+  });
+
+  it("stays silent when only a subagent or side-question fell back", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    expect(
+      turn.consume({
+        type: "system",
+        subtype: "model_refusal_fallback",
+        direction: "retry",
+        scope: "local",
+        original_model: "fable-5.2",
+        fallback_model: "claude-opus-5",
+        request_id: "req-fallback-local",
+      }).events,
+    ).toEqual([]);
+  });
+
+  it("marks the fallback notice completion as a local command and prefers the wire uuid", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    const events = turn.consume({
+      type: "system",
+      subtype: "model_refusal_fallback",
+      direction: "retry",
+      scope: "session",
+      original_model: "fable-5.2",
+      fallback_model: "claude-opus-5",
+      request_id: "req-fallback-uuid",
+      uuid: "fb-sys-uuid",
+    }).events;
+    expect(events[1]).toEqual({
+      type: "message.completed",
+      messageId: "fb-sys-uuid",
+      localCommand: true,
+    });
+  });
+
+  it("stays silent when the fallback direction is a revert to the configured model", () => {
+    const turn = new ClaudeNativeTurnAccumulator();
+    expect(
+      turn.consume({
+        type: "system",
+        subtype: "model_refusal_fallback",
+        direction: "revert",
+        scope: "session",
+        original_model: "fable-5.2",
+        fallback_model: "claude-opus-5",
+        request_id: "req-fallback-revert",
+      }).events,
+    ).toEqual([]);
   });
 
   it("synthesizes a complete Compaction lifecycle when only a boundary is available", () => {
@@ -1227,6 +1561,32 @@ describe("Claude native Turn interpretation", () => {
       },
     });
   });
+
+  it.each([
+    [{ ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 0 }, 300],
+    [{ ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 20 }, 3600],
+    [{ ephemeral_5m_input_tokens: 5, ephemeral_1h_input_tokens: 15 }, 300],
+  ])(
+    "extracts promptCacheTtlSeconds from cache_creation split (%o -> %i)",
+    (cache_creation, expectedTtl) => {
+      const turn = new ClaudeNativeTurnAccumulator();
+      const consumed = turn.consume(
+        assistantBlocks([{ type: "text", text: "answer" }], "assistant-ttl", undefined, null, {
+          input_tokens: 10,
+          cache_creation_input_tokens: 20,
+          cache_read_input_tokens: 70,
+          output_tokens: 5,
+          cache_creation,
+        }),
+      );
+      expect(consumed.events).toContainEqual(
+        expect.objectContaining({
+          type: "message.completed",
+          lastRequestUsage: expect.objectContaining({ promptCacheTtlSeconds: expectedTtl }),
+        }),
+      );
+    },
+  );
 
   it("omits modelUsage entirely when any per-model entry is malformed", () => {
     const turn = new ClaudeNativeTurnAccumulator();

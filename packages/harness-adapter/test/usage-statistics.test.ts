@@ -6,6 +6,7 @@ import { usageStatisticsSessionSchema } from "@codexhost/shared-contracts";
 
 import {
   jsonlHeader,
+  jsonlPrefixStringField,
   jsonlRecords,
   jsonlUsageSources,
   nativeTimeMs,
@@ -31,7 +32,11 @@ describe("jsonlUsageSources", () => {
     await writeFile(path.join(root, "project", "empty.jsonl"), "");
     await writeFile(path.join(root, "project", "notes.txt"), "x");
     await writeFile(path.join(root, "project", "session", "subagents", "agent.jsonl"), "{}\n");
-    await symlink(path.join(root, "project"), path.join(root, "linked"));
+    await symlink(
+      path.join(root, "project"),
+      path.join(root, "linked"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
     const shallow = await jsonlUsageSources(root, 1, signal);
     expect(shallow.map((source) => path.relative(root, source.id))).toEqual([
       path.join("project", "main.jsonl"),
@@ -63,6 +68,69 @@ it("parses only marked, well-formed object lines", async () => {
   const records = [];
   for await (const record of jsonlRecords(file, "hit", signal)) records.push(record);
   expect(records).toEqual([{ k: "hit", n: 1 }]);
+});
+
+it("streams CRLF and multi-chunk UTF-8 JSONL lines without corrupting split code points", async () => {
+  const file = path.join(root, "large.jsonl");
+  const text = `${"语".repeat(50_000)}😀`;
+  const skipped = JSON.stringify({ k: "miss", pad: "x".repeat(200_000) });
+  const matched = JSON.stringify({ k: "hit", text });
+  await writeFile(file, `${skipped}\r\n${matched}\r\n{"k":"hit","tail":true}`);
+  const records = [];
+  for await (const record of jsonlRecords(file, '"hit"', signal)) records.push(record);
+  expect(records).toEqual([
+    { k: "hit", text },
+    { k: "hit", tail: true },
+  ]);
+});
+
+it("extracts prefix string fields safely across whitespace, nesting, escapes, and oversized prefixes", async () => {
+  expect(jsonlPrefixStringField(Buffer.from(' { "type" : "assistant" , "n": 1 } '), ["type"])).toBe(
+    "assistant",
+  );
+  expect(
+    jsonlPrefixStringField(
+      Buffer.from(
+        '{"timestamp":1,"params":{"_meta":{"a":1},"update":{"sessionUpdate":"turn_completed"}}}',
+      ),
+      ["params", "update", "sessionUpdate"],
+    ),
+  ).toBe("turn_completed");
+  expect(jsonlPrefixStringField(Buffer.from('{"type":123}'), ["type"])).toBeUndefined();
+  expect(jsonlPrefixStringField(Buffer.from('{"other":"x"}'), ["type"])).toBeUndefined();
+  // Escaped keys/values and keys past maxScanBytes conservatively return null so callers parse them.
+  expect(jsonlPrefixStringField(Buffer.from('{"\\u0074ype":"assistant"}'), ["type"])).toBeNull();
+  expect(jsonlPrefixStringField(Buffer.from('{"type":"\\u0061ssistant"}'), ["type"])).toBeNull();
+  expect(
+    jsonlPrefixStringField(
+      Buffer.from(`{"pad":"${"x".repeat(5000)}","type":"assistant"}`),
+      ["type"],
+      4096,
+    ),
+  ).toBeNull();
+
+  // Multi-chunk lines rejected by matchPrefix are skipped cleanly while kept lines decode intact.
+  const file = path.join(root, "prefix-filter.jsonl");
+  const bigSkipped = JSON.stringify({ type: "skip", blob: "a".repeat(300_000) });
+  const bigKept = JSON.stringify({ type: "keep", blob: "b".repeat(300_000) });
+  const escaped = '{"\\u0074ype":"keep","n":2}';
+  await writeFile(file, `${bigSkipped}\n${bigKept}\n${escaped}\n`);
+  const matched: Record<string, unknown>[] = [];
+  const check = (buf: Buffer) => {
+    const type = jsonlPrefixStringField(buf, ["type"]);
+    return type === null ? null : type === "keep";
+  };
+  for await (const record of jsonlRecords(
+    file,
+    { matchPrefix: check, match: (buf) => check(buf) !== false },
+    signal,
+  )) {
+    matched.push(record);
+  }
+  expect(matched).toEqual([
+    { type: "keep", blob: "b".repeat(300_000) },
+    { type: "keep", n: 2 },
+  ]);
 });
 
 it("validates optional native credits without treating missing values as zero", () => {

@@ -1,0 +1,920 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer, request as httpRequest, type IncomingMessage } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { it } from "node:test";
+import { gunzipSync } from "node:zlib";
+import {
+  AGENT_ROLES_CAPABILITY,
+  EXTENSION_STAR_BACKFILL_GET_METHOD,
+  EXTENSION_STAR_BACKFILL_SET_METHOD,
+  GITHUB_STAR_ADD_METHOD,
+  GITHUB_STAR_PROMPT_ACTION_METHOD,
+  GITHUB_STAR_PROMPT_GET_METHOD,
+  GITHUB_STAR_STATUS_METHOD,
+  GROUP_ROOMS_CAPABILITY,
+  GROUP_TURN_NOTIFICATIONS_CAPABILITY,
+  HARNESS_ACCOUNTS_CHANGED_CAPABILITY,
+  HOST_EXTENSIONS_RPC,
+  HOST_EXTENSION_ASSETS_PREFIX,
+  HOST_EXTENSION_UPLOAD_PATH,
+  PEER_DELEGATION_CHANNEL_METHOD,
+  PEER_WATCH_NUDGE_METHOD,
+  RELATED_THREADS_CHANGED_CAPABILITY,
+  RELATED_THREADS_HOST_READ_METHOD,
+  WATCH_SETS_CHANGED_CAPABILITY,
+  WATCH_SETS_HOST_LIST_METHOD,
+  THREAD_SECTION_CAPABILITY,
+  clientChannelEventSchema,
+  harnessIdSchema,
+} from "@codexhost/shared-contracts";
+import { FakeChChannel, startFakeChChannel } from "./support/ch-channel.ts";
+import { startFakeChDebugger } from "./support/ch-host.ts";
+import { startServer } from "./support/server.ts";
+import { defined } from "./support/defined.ts";
+import { AccessTokenStore } from "../src/access-tokens.ts";
+import { LOCAL_CREDENTIAL } from "../src/auth.ts";
+import { createChHostClient } from "../src/ch-host-client.ts";
+import { isLocalOwnerRequest, serveChClientGateway } from "../src/ch-client-gateway.ts";
+import { RequestTrust } from "../src/request-trust.ts";
+import { DataDir } from "../src/store.ts";
+
+it(
+  "exposes the same generic App protocol through Web authentication, without leaking Host credentials",
+  { timeout: 45_000 },
+  async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "ch-app-gateway-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    await assert.rejects(
+      createChHostClient({ directory, cdp: "http://127.0.0.1:1" }),
+      /client channel not found/u,
+    );
+    const host = new FakeChChannel();
+    host.add("shared", "/computer/shared");
+    const list = {
+      revision: 2,
+      configuration: { revision: 2, enabled: [] },
+      diagnostics: [],
+      extensions: [],
+    };
+    const requestHost = host.request.bind(host);
+    let githubStarHostCalls = 0;
+    t.mock.method(host, "request", (method: string, params: Record<string, unknown>) => {
+      if (method === HOST_EXTENSIONS_RPC.list) return Promise.resolve(list);
+      if (
+        method === GITHUB_STAR_STATUS_METHOD ||
+        method === GITHUB_STAR_ADD_METHOD ||
+        method === GITHUB_STAR_PROMPT_GET_METHOD ||
+        method === GITHUB_STAR_PROMPT_ACTION_METHOD ||
+        method === EXTENSION_STAR_BACKFILL_GET_METHOD ||
+        method === EXTENSION_STAR_BACKFILL_SET_METHOD
+      ) {
+        githubStarHostCalls += 1;
+        if (method === EXTENSION_STAR_BACKFILL_GET_METHOD)
+          return Promise.resolve({ show: true, count: 2 });
+        if (method === EXTENSION_STAR_BACKFILL_SET_METHOD)
+          return Promise.resolve({ status: "done", starred: 2 });
+        if (method === GITHUB_STAR_PROMPT_GET_METHOD || method === GITHUB_STAR_PROMPT_ACTION_METHOD)
+          return Promise.resolve({ ghAvailable: true, starred: false, showCard: true });
+        assert.deepEqual(params, {});
+        return Promise.resolve({ ghAvailable: true, starred: method === GITHUB_STAR_ADD_METHOD });
+      }
+      return requestHost(method, params);
+    });
+    const control = await startFakeChChannel(host, directory);
+    t.after(() => control.close());
+    const cdp = await startFakeChDebugger(host);
+    t.after(() => cdp.close());
+    // A valid URL-safe token may start with a dash; use the unambiguous CLI form.
+    const token = `-${randomBytes(24).toString("base64url")}`;
+    const webData = join(directory, "web-data");
+    const tokens = new AccessTokenStore(new DataDir(webData), { token });
+    t.after(() => tokens.close());
+    const remoteToken = tokens.current().secret;
+    const url = await startServer(
+      t,
+      resolve(import.meta.dirname, ".."),
+      ["--import", "tsx", "src/main.ts"],
+      [
+        "--session-source",
+        "codexhost",
+        "--data",
+        webData,
+        "--trusted-proxy",
+        "127.0.0.1",
+        "--ch-cdp",
+        cdp.endpoint,
+        "--ch-control-directory",
+        directory,
+        `--token=${token}`,
+      ],
+      { authenticated: true },
+    );
+    const origin = new URL(url).origin;
+    const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+    const remoteHeaders = {
+      authorization: `Bearer ${remoteToken}`,
+      "content-type": "application/json",
+    };
+    assert.equal((await fetch(`${origin}/api/ch/v1/events`)).status, 401);
+    const listBody = JSON.stringify({ method: HOST_EXTENSIONS_RPC.list, params: {} });
+    for (const method of [HOST_EXTENSIONS_RPC.list, HOST_EXTENSIONS_RPC.snapshot]) {
+      const denied = await fetch(`${origin}/api/ch/v1/rpc`, {
+        method: "POST",
+        body: JSON.stringify({ method, params: {} }),
+      });
+      assert.equal(denied.status, 401);
+      assert.equal(await denied.text(), "authentication required");
+    }
+    assert.equal(
+      (
+        await fetch(`${origin}/api/ch/v1/rpc`, {
+          method: "POST",
+          body: "not JSON",
+        })
+      ).status,
+      401,
+    );
+    assert.equal((await fetch(`${origin}${HOST_EXTENSION_ASSETS_PREFIX}sample`)).status, 401);
+    assert.equal(
+      (await fetch(`${origin}${HOST_EXTENSION_UPLOAD_PATH}`, { method: "POST" })).status,
+      401,
+    );
+    const listed = await fetch(`${origin}/api/ch/v1/rpc`, {
+      method: "POST",
+      headers,
+      body: listBody,
+    });
+    assert.equal(listed.status, 200);
+    assert.deepEqual(await listed.json(), { result: list });
+    const deniedRelatedRead = await fetch(origin + "/api/ch/v1/rpc", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ method: RELATED_THREADS_HOST_READ_METHOD, params: {} }),
+    });
+    assert.equal(deniedRelatedRead.status, 403);
+    assert.match(await deniedRelatedRead.text(), /internal to the Web server/u);
+    for (const method of [GITHUB_STAR_STATUS_METHOD, GITHUB_STAR_ADD_METHOD]) {
+      for (const forwarded of [false, true]) {
+        const reply = await fetch(`${origin}/api/ch/v1/rpc`, {
+          method: "POST",
+          headers: forwarded ? { ...headers, "x-forwarded-for": "192.0.2.1" } : headers,
+          body: JSON.stringify({ method, params: {} }),
+        });
+        assert.equal(reply.status, forwarded ? 401 : 200);
+        if (!forwarded) {
+          assert.deepEqual(await reply.json(), {
+            result: { ghAvailable: true, starred: method === GITHUB_STAR_ADD_METHOD },
+          });
+        }
+      }
+      const callsBeforeRemote = githubStarHostCalls;
+      for (const forwarded of [false, true]) {
+        // Remote access tokens over a loopback reverse proxy (even without x-forwarded-* headers)
+        // must never be treated as the local owner or invoke Host gh credentials.
+        const remoteReply = await fetch(`${origin}/api/ch/v1/rpc`, {
+          method: "POST",
+          headers: forwarded ? { ...remoteHeaders, "x-forwarded-for": "192.0.2.1" } : remoteHeaders,
+          body: JSON.stringify({ method, params: {} }),
+        });
+        assert.equal(remoteReply.status, 200);
+        assert.deepEqual(await remoteReply.json(), {
+          result: { ghAvailable: false, starred: false },
+        });
+      }
+      assert.equal(githubStarHostCalls, callsBeforeRemote);
+    }
+    // The installed-plugins Star prompt also uses Host gh credentials: hidden for remote tokens.
+    const callsBeforeBackfill = githubStarHostCalls;
+    for (const [method, params, hidden] of [
+      [EXTENSION_STAR_BACKFILL_GET_METHOD, {}, { show: false, count: 0 }],
+      [EXTENSION_STAR_BACKFILL_SET_METHOD, { action: "star" }, { status: "failed", starred: 0 }],
+      [GITHUB_STAR_PROMPT_GET_METHOD, {}, { ghAvailable: false, starred: false, showCard: false }],
+      [
+        GITHUB_STAR_PROMPT_ACTION_METHOD,
+        { action: "dismiss" },
+        { ghAvailable: false, starred: false, showCard: false },
+      ],
+    ] as const) {
+      const remoteReply = await fetch(`${origin}/api/ch/v1/rpc`, {
+        method: "POST",
+        headers: remoteHeaders,
+        body: JSON.stringify({ method, params }),
+      });
+      assert.equal(remoteReply.status, 200);
+      assert.deepEqual(await remoteReply.json(), { result: hidden });
+    }
+    assert.equal(githubStarHostCalls, callsBeforeBackfill);
+    assert.equal(
+      (
+        await fetch(`${origin}/api/ch/v1/events`, {
+          headers: { ...headers, origin: "http://untrusted.invalid" },
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(`${origin}/api/ch/v1/rpc`, {
+          method: "POST",
+          headers: { ...headers, origin: "http://untrusted.invalid" },
+          body: JSON.stringify({ method: "turn/start", params: {} }),
+        })
+      ).status,
+      403,
+    );
+    const snapshot = await fetch(`${origin}/api/ch/v1/snapshot`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ threadId: "shared" }),
+    });
+    const text = await snapshot.text();
+    assert.equal(snapshot.status, 200);
+    assert.match(text, /existing CH answer/u);
+    assert.doesNotMatch(text, /"token"|"port"|"pid"/u);
+    // Snapshot options are opt-in and pass through to the Host unchanged.
+    assert.deepEqual(host.snapshotOptions.at(-1), {});
+    const compact = await fetch(`${origin}/api/ch/v1/snapshot`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ threadId: "shared", knownTurns: [], truncateToolOutput: true }),
+    });
+    assert.equal(compact.status, 200);
+    const compacted = (await compact.json()) as {
+      result: { turnsPage: { data: Array<{ fingerprint?: string }> } };
+    };
+    assert.equal(typeof compacted.result.turnsPage.data[0]?.fingerprint, "string");
+    assert.deepEqual(host.snapshotOptions.at(-1), { knownTurns: [], truncateToolOutput: true });
+    const malformed = await fetch(`${origin}/api/ch/v1/snapshot`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ threadId: "shared", knownTurns: "all" }),
+    });
+    assert.equal(malformed.status, 400);
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+    const events = await fetch(`${origin}/api/ch/v1/events`, {
+      headers,
+      signal: controller.signal,
+    });
+    assert.equal(events.status, 200);
+    const reader = defined(events.body).getReader();
+    let buffer = "";
+    const decoder = new TextDecoder();
+    async function next() {
+      while (!buffer.includes("\n")) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        buffer += decoder.decode(chunk.value);
+      }
+      const end = buffer.indexOf("\n"),
+        line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      return clientChannelEventSchema.parse(JSON.parse(line));
+    }
+    const hello = await next();
+    assert.equal(hello.type, "hello");
+    const reply = await fetch(`${origin}/api/ch/v1/rpc`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        method: "turn/start",
+        params: {
+          threadId: "shared",
+          clientUserMessageId: "native-app",
+          input: [{ type: "text", text: "From App protocol" }],
+        },
+      }),
+    });
+    assert.equal(reply.status, 200);
+    const event = await next();
+    assert.equal(event.type, "changed");
+    assert.equal(event.cursor.epoch, hello.cursor.epoch);
+    controller.abort();
+    const replayAbort = new AbortController();
+    t.after(() => replayAbort.abort());
+    const replay = await fetch(
+      `${origin}/api/ch/v1/events?epoch=${hello.cursor.epoch}&after=${hello.cursor.sequence}`,
+      { headers, signal: replayAbort.signal },
+    );
+    const replayReader = defined(replay.body).getReader();
+    let frames = "";
+    while (!frames.includes('"type":"changed"')) {
+      const chunk = await replayReader.read();
+      assert.equal(chunk.done, false);
+      frames += new TextDecoder().decode(chunk.value);
+    }
+    assert.match(frames, /"reset":false/u);
+    assert.match(frames, /"type":"changed"/u);
+    replayAbort.abort();
+    assert.equal(host.requests.filter((request) => request.method === "turn/start").length, 1);
+
+    // /api/ch/v1/* and /api/peer/v1/manifest compress JSON payloads >= 1 KiB when gzip is accepted.
+    const largeThread = host.add("large", "/computer/large");
+    largeThread.turns[0]?.items.push({
+      type: "agentMessage",
+      id: "large-msg",
+      text: "compressible-json-".repeat(120),
+    });
+    const rawGzipRequest = (path: string, method: "GET" | "POST", body?: unknown) =>
+      new Promise<{ status: number; encoding: string | undefined; body: Buffer }>(
+        (resolveRequest, rejectRequest) => {
+          const payload = body === undefined ? undefined : JSON.stringify(body);
+          const req = httpRequest(
+            `${origin}${path}`,
+            {
+              method,
+              headers: {
+                authorization: `Bearer ${token}`,
+                "accept-encoding": "gzip",
+                ...(payload === undefined ? {} : { "content-type": "application/json" }),
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () =>
+                resolveRequest({
+                  status: res.statusCode ?? 0,
+                  encoding: res.headers["content-encoding"],
+                  body: Buffer.concat(chunks),
+                }),
+              );
+              res.on("error", rejectRequest);
+            },
+          );
+          req.on("error", rejectRequest);
+          if (payload !== undefined) req.write(payload);
+          req.end();
+        },
+      );
+
+    const gzSnap = await rawGzipRequest("/api/ch/v1/snapshot", "POST", { threadId: "large" });
+    assert.equal(gzSnap.status, 200);
+    assert.equal(gzSnap.encoding, "gzip");
+    assert.match(gunzipSync(gzSnap.body).toString("utf8"), /compressible-json-/u);
+
+    const gzRpc = await rawGzipRequest("/api/ch/v1/rpc", "POST", {
+      method: "thread/turns/list",
+      params: { threadId: "large", itemsView: "full" },
+    });
+    assert.equal(gzRpc.status, 200);
+    assert.equal(gzRpc.encoding, "gzip");
+    assert.match(gunzipSync(gzRpc.body).toString("utf8"), /compressible-json-/u);
+
+    // Create enough workspaces so /api/peer/v1/manifest exceeds the 1 KiB compression threshold.
+    for (let i = 0; i < 12; i++) {
+      const wsPath = join(directory, `workspace-manifest-padding-${String(i)}-${"a".repeat(48)}`);
+      mkdirSync(wsPath, { recursive: true });
+      const wsRes = await fetch(`${origin}/api/rpc`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          type: "client-request",
+          rpcId: `ws-${String(i)}`,
+          method: "workspace/create",
+          payload: { args: { path: wsPath } },
+        }),
+      });
+      assert.equal(wsRes.status, 200);
+    }
+    const gzManifest = await rawGzipRequest("/api/peer/v1/manifest", "GET");
+    assert.equal(gzManifest.status, 200);
+    assert.equal(gzManifest.encoding, "gzip");
+    const parsedManifest = JSON.parse(gunzipSync(gzManifest.body).toString("utf8")) as {
+      projects: unknown[];
+    };
+    assert.ok(parsedManifest.projects.length >= 12);
+  },
+);
+
+it("negotiates section invalidations on the Web event stream without a legacy cursor gap", async (t) => {
+  const host = new FakeChChannel();
+  const server = createServer((request, response) => {
+    void serveChClientGateway(host, request, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1/events`;
+  const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]) };
+  const [legacy, capable] = await Promise.all([
+    fetch(url, options),
+    fetch(`${url}?${THREAD_SECTION_CAPABILITY}=1`, options),
+  ]);
+  const cursor = { epoch: host.epoch, sequence: ++host.sequence };
+  for (const listener of host.listeners) listener({ type: "sections-changed", cursor });
+  host.changed("shared", "thread/name/updated");
+
+  async function readThree(response: Response) {
+    assert.equal(response.status, 200);
+    const reader = defined(response.body).pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let text = "";
+      while (text.split("\n").length <= 3) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        text += next.value;
+      }
+      return text
+        .trim()
+        .split("\n")
+        .map((line) => clientChannelEventSchema.parse(JSON.parse(line)));
+    } finally {
+      await reader.cancel();
+    }
+  }
+  const [legacyFrames, capableFrames] = await Promise.all([readThree(legacy), readThree(capable)]);
+  assert.deepEqual(legacyFrames[1], { type: "hello", version: 1, reset: true, cursor });
+  assert.deepEqual(capableFrames[1], { type: "sections-changed", cursor });
+  assert.deepEqual(legacyFrames[2], {
+    type: "changed",
+    cursor: { epoch: host.epoch, sequence: cursor.sequence + 1 },
+    threadId: "shared",
+    method: "thread/name/updated",
+  });
+  assert.deepEqual(capableFrames[2], legacyFrames[2]);
+});
+
+it("negotiates role invalidations on the Web event stream without a legacy cursor gap", async (t) => {
+  const host = new FakeChChannel();
+  const server = createServer((request, response) => {
+    void serveChClientGateway(host, request, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1/events`;
+  const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]) };
+  const [legacy, capable] = await Promise.all([
+    fetch(url, options),
+    fetch(`${url}?${AGENT_ROLES_CAPABILITY}=1`, options),
+  ]);
+  const cursor = { epoch: host.epoch, sequence: ++host.sequence };
+  for (const listener of host.listeners) listener({ type: "roles-changed", cursor });
+  host.changed("shared", "thread/name/updated");
+
+  async function readThree(response: Response) {
+    assert.equal(response.status, 200);
+    const reader = defined(response.body).pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let text = "";
+      while (text.split("\n").length <= 3) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        text += next.value;
+      }
+      return text
+        .trim()
+        .split("\n")
+        .map((line) => clientChannelEventSchema.parse(JSON.parse(line)));
+    } finally {
+      await reader.cancel();
+    }
+  }
+  const [legacyFrames, capableFrames] = await Promise.all([readThree(legacy), readThree(capable)]);
+  assert.deepEqual(legacyFrames[1], { type: "hello", version: 1, reset: true, cursor });
+  assert.deepEqual(capableFrames[1], { type: "roles-changed", cursor });
+  assert.deepEqual(legacyFrames[2], {
+    type: "changed",
+    cursor: { epoch: host.epoch, sequence: cursor.sequence + 1 },
+    threadId: "shared",
+    method: "thread/name/updated",
+  });
+  assert.deepEqual(capableFrames[2], legacyFrames[2]);
+});
+
+it("gates group-turn-notification behind groupTurnNotificationsV1 independently of groupRoomsV1", async (t) => {
+  const host = new FakeChChannel();
+  const server = createServer((request, response) => {
+    void serveChClientGateway(host, request, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1/events`;
+  const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]) };
+  const [legacy, v037, capable] = await Promise.all([
+    fetch(url, options),
+    fetch(`${url}?${GROUP_ROOMS_CAPABILITY}=1`, options),
+    fetch(`${url}?${GROUP_ROOMS_CAPABILITY}=1&${GROUP_TURN_NOTIFICATIONS_CAPABILITY}=1`, options),
+  ]);
+  const groupsCursor = { epoch: host.epoch, sequence: ++host.sequence };
+  const groupsEvent = { type: "groups-changed" as const, cursor: groupsCursor, roomId: "room-1" };
+  for (const listener of host.listeners) listener(groupsEvent);
+
+  const notificationCursor = { epoch: host.epoch, sequence: ++host.sequence };
+  const notificationEvent = {
+    type: "group-turn-notification" as const,
+    cursor: notificationCursor,
+    threadId: "shared",
+    turnId: "turn-1",
+    roomId: "room-1",
+    silent: false,
+  };
+  for (const listener of host.listeners) listener(notificationEvent);
+  host.changed("shared", "thread/name/updated");
+
+  async function readFour(response: Response) {
+    assert.equal(response.status, 200);
+    const reader = defined(response.body).pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let text = "";
+      while (text.split("\n").length <= 4) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        text += next.value;
+      }
+      return text
+        .trim()
+        .split("\n")
+        .map((line) => clientChannelEventSchema.parse(JSON.parse(line)));
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  const [legacyFrames, v037Frames, capableFrames] = await Promise.all([
+    readFour(legacy),
+    readFour(v037),
+    readFour(capable),
+  ]);
+  const changed = {
+    type: "changed",
+    cursor: { epoch: host.epoch, sequence: notificationCursor.sequence + 1 },
+    threadId: "shared",
+    method: "thread/name/updated",
+  };
+  assert.deepEqual(legacyFrames.slice(1), [
+    { type: "hello", version: 1, reset: true, cursor: groupsCursor },
+    { type: "hello", version: 1, reset: true, cursor: notificationCursor },
+    changed,
+  ]);
+  assert.deepEqual(v037Frames.slice(1), [
+    groupsEvent,
+    { type: "hello", version: 1, reset: true, cursor: notificationCursor },
+    changed,
+  ]);
+  assert.deepEqual(capableFrames.slice(1), [groupsEvent, notificationEvent, changed]);
+});
+
+it("gates harness-accounts-changed behind harnessAccountsChangedV1", async (t) => {
+  const host = new FakeChChannel();
+  const server = createServer((request, response) => {
+    void serveChClientGateway(host, request, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1/events`;
+  const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]) };
+  const [legacy, capable] = await Promise.all([
+    fetch(url, options),
+    fetch(`${url}?${HARNESS_ACCOUNTS_CHANGED_CAPABILITY}=1`, options),
+  ]);
+  const cursor = { epoch: host.epoch, sequence: ++host.sequence };
+  const event = {
+    type: "harness-accounts-changed" as const,
+    cursor,
+    harnessId: harnessIdSchema.parse("pi"),
+  };
+  for (const listener of host.listeners) listener(event);
+  host.changed("shared", "thread/name/updated");
+  const changed = {
+    type: "changed",
+    cursor: { epoch: host.epoch, sequence: cursor.sequence + 1 },
+    threadId: "shared",
+    method: "thread/name/updated",
+  };
+
+  async function readThree(response: Response) {
+    assert.equal(response.status, 200);
+    const reader = defined(response.body).pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let text = "";
+      while (text.split("\n").length <= 3) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        text += next.value;
+      }
+      return text
+        .trim()
+        .split("\n")
+        .map((line) => clientChannelEventSchema.parse(JSON.parse(line)));
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  const [legacyFrames, capableFrames] = await Promise.all([readThree(legacy), readThree(capable)]);
+  assert.deepEqual(legacyFrames.slice(1), [
+    { type: "hello", version: 1, reset: true, cursor },
+    changed,
+  ]);
+  assert.deepEqual(capableFrames.slice(1), [event, changed]);
+});
+
+it("gates related thread changes and always hides watch set changes on the public stream", async (t) => {
+  const host = new FakeChChannel();
+  const server = createServer((request, response) => {
+    void serveChClientGateway(host, request, response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1/events`;
+  const options = { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]) };
+  const [legacy, capable] = await Promise.all([
+    fetch(url, options),
+    fetch(
+      `${url}?${RELATED_THREADS_CHANGED_CAPABILITY}=1&${WATCH_SETS_CHANGED_CAPABILITY}=1`,
+      options,
+    ),
+  ]);
+  const cursor = { epoch: host.epoch, sequence: ++host.sequence };
+  const event = {
+    type: "related-threads-changed" as const,
+    cursor,
+    parentId: "parent-1",
+    kind: "subagent" as const,
+    childId: "child-1",
+  };
+  for (const listener of host.listeners) listener(event);
+  const watchCursor = { epoch: host.epoch, sequence: ++host.sequence };
+  for (const listener of host.listeners)
+    listener({
+      type: "watch-sets-changed",
+      cursor: watchCursor,
+      threadId: "private-parent",
+    });
+  const hidden = { type: "projects-changed", cursor: watchCursor };
+  host.changed("shared", "thread/name/updated");
+  const changed = {
+    type: "changed",
+    cursor: { epoch: host.epoch, sequence: watchCursor.sequence + 1 },
+    threadId: "shared",
+    method: "thread/name/updated",
+  };
+
+  async function readFour(response: Response) {
+    assert.equal(response.status, 200);
+    const reader = defined(response.body).pipeThrough(new TextDecoderStream()).getReader();
+    try {
+      let text = "";
+      while (text.split("\n").length <= 4) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        text += next.value;
+      }
+      return text
+        .trim()
+        .split("\n")
+        .map((line) => clientChannelEventSchema.parse(JSON.parse(line)));
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  const [legacyFrames, capableFrames] = await Promise.all([readFour(legacy), readFour(capable)]);
+  assert.deepEqual(legacyFrames.slice(1), [{ type: "projects-changed", cursor }, hidden, changed]);
+  assert.deepEqual(capableFrames.slice(1), [event, hidden, changed]);
+});
+
+it("preserves numeric Host errors on every native client operation", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "ch-app-gateway-errors-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  const control = await startFakeChChannel(host, directory);
+  t.after(() => control.close());
+  const client = await createChHostClient({ directory });
+  t.after(() => client.close());
+  const server = createServer((request, response) => {
+    void serveChClientGateway(client, request, response);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  );
+  let hostCode = -32072;
+  const message = "Native session is busy in another client";
+  const reject = async () => {
+    throw Object.assign(new Error(message), { code: hostCode });
+  };
+  t.mock.method(host, "snapshot", reject);
+  t.mock.method(host, "request", reject);
+  t.mock.method(host, "respond", reject);
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1`;
+  const denied = await fetch(`${base}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ method: HOST_EXTENSIONS_RPC.recover, params: {} }),
+  });
+  assert.equal(denied.status, 403);
+  assert.match(await denied.text(), /Authentication must be enabled/u);
+  const deniedPeerDelegation = await fetch(`${base}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      method: PEER_DELEGATION_CHANNEL_METHOD,
+      params: { operation: "listHarnesses", hopCount: 1, input: {} },
+    }),
+  });
+  assert.equal(deniedPeerDelegation.status, 403);
+  assert.match(await deniedPeerDelegation.text(), /\/api\/peer\/v1\/delegation/u);
+  const deniedPeerWatchNudge = await fetch(`${base}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      method: PEER_WATCH_NUDGE_METHOD,
+      params: { hostId: "remote-peer:peer-b", threadId: "t-1" },
+    }),
+  });
+  assert.equal(deniedPeerWatchNudge.status, 403);
+  assert.match(await deniedPeerWatchNudge.text(), /internal to the Web server/u);
+  const deniedWatchSets = await fetch(`${base}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ method: WATCH_SETS_HOST_LIST_METHOD, params: { threadId: "parent-1" } }),
+  });
+  assert.equal(deniedWatchSets.status, 403);
+  const deniedRelatedRead = await fetch(`${base}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ method: RELATED_THREADS_HOST_READ_METHOD, params: {} }),
+  });
+  assert.equal(deniedRelatedRead.status, 403);
+  assert.match(await deniedRelatedRead.text(), /internal to the Web server/u);
+  for (const method of [GITHUB_STAR_STATUS_METHOD, GITHUB_STAR_ADD_METHOD]) {
+    const star = await fetch(`${base}/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ method, params: {} }),
+    });
+    assert.equal(star.status, 200);
+    assert.deepEqual(await star.json(), { result: { ghAvailable: false, starred: false } });
+  }
+  const operations = {
+    snapshot: { threadId: "shared" },
+    rpc: { method: "turn/start", params: { threadId: "shared" } },
+    respond: { epoch: host.epoch, threadId: "shared", requestId: 1, result: {} },
+  };
+  for (const code of [-32072, -32094]) {
+    hostCode = code;
+    for (const [route, input] of Object.entries(operations)) {
+      const reply = await fetch(`${base}/${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      assert.equal(reply.status, 400);
+      assert.deepEqual(await reply.json(), { error: { code, message } });
+    }
+  }
+  for (const { request, expected } of [
+    {
+      request: async () => {
+        throw Object.assign(new Error(message), { code: -32603 });
+      },
+      expected: { message, details: { hostCode: -32603 } },
+    },
+    {
+      request: async () => {
+        throw new Error(message);
+      },
+      expected: { details: { hostCode: -32093 } },
+    },
+    {
+      request: async () => undefined,
+      expected: { details: { hostCode: -32093 } },
+    },
+  ]) {
+    t.mock.method(host, "request", request);
+    await assert.rejects(client.request("codexhost/thread/sections/create", {}), expected);
+  }
+});
+
+it("denies localOwner for remote credentials and unauthenticated loopback reverse proxies", () => {
+  const makeRequest = (
+    headers: Record<string, string> = { host: "127.0.0.1:4400" },
+    socket: Partial<Socket> = { remoteAddress: "127.0.0.1", localPort: 4400 },
+  ) => ({ headers, socket }) as unknown as IncomingMessage;
+
+  const direct = makeRequest();
+  const plainTrust = new RequestTrust(undefined);
+  const loopbackProxyTrust = new RequestTrust("127.0.0.1");
+  const tailscaleTrust = new RequestTrust(undefined);
+  tailscaleTrust.trustLoopback = true;
+
+  assert.equal(
+    isLocalOwnerRequest(direct, plainTrust, true, { credential: LOCAL_CREDENTIAL, local: true }),
+    true,
+  );
+  assert.equal(
+    isLocalOwnerRequest(direct, loopbackProxyTrust, true, {
+      credential: "remote-token-id",
+      local: false,
+    }),
+    false,
+  );
+  assert.equal(
+    isLocalOwnerRequest(direct, loopbackProxyTrust, true, {
+      credential: "remote-token-id",
+      local: true,
+    }),
+    false,
+  );
+  assert.equal(isLocalOwnerRequest(direct, plainTrust, true, undefined), false);
+
+  assert.equal(isLocalOwnerRequest(direct, plainTrust, false, undefined), true);
+  assert.equal(isLocalOwnerRequest(direct, loopbackProxyTrust, false, undefined), false);
+  assert.equal(isLocalOwnerRequest(direct, tailscaleTrust, false, undefined), false);
+
+  const relayed = makeRequest();
+  plainTrust.relaySockets.set(relayed.socket, {
+    address: "203.0.113.10",
+    origin: "https://phone.chost.dev",
+  });
+  assert.equal(
+    isLocalOwnerRequest(relayed, plainTrust, true, { credential: LOCAL_CREDENTIAL, local: true }),
+    false,
+  );
+});
+
+it("allows enablement reads and guards mutations at the Web gateway", async (t) => {
+  const host = new FakeChChannel();
+  const flags = { authenticated: false, safeMode: false };
+  let hostWritable = true;
+  t.mock.method(host, "request", async (method: string) => {
+    return method.endsWith("/get")
+      ? {
+          writable: hostWritable,
+          harnesses: [{ plugin: { id: "fake", name: "Fake", version: "1.0.0" }, enabled: true }],
+        }
+      : { enabled: false };
+  });
+  const server = createServer((request, response) => {
+    void serveChClientGateway(host, request, response, flags);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/ch/v1/rpc`;
+  const send = (action: "get" | "set") =>
+    fetch(url, {
+      method: "POST",
+      body: JSON.stringify({
+        method: `codexhost/harness/enablement/${action}`,
+        params: action === "get" ? {} : { harnessId: "fake", enabled: false },
+      }),
+    });
+  for (const [authenticated, safeMode, writable] of [
+    [false, false, true],
+    [true, true, true],
+    [true, false, false],
+    [true, false, true],
+  ]) {
+    Object.assign(flags, { authenticated, safeMode });
+    hostWritable = writable;
+    const { result } = await (await send("get")).json();
+    assert.equal(result.writable, authenticated && !safeMode && writable);
+    assert.equal(result.harnesses[0].plugin.id, "fake");
+    if (!authenticated || safeMode) assert.equal((await send("set")).status, 403);
+  }
+  assert.deepEqual(await (await send("set")).json(), { result: { enabled: false } });
+});

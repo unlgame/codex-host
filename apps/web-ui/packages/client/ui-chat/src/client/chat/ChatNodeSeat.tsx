@@ -1,0 +1,291 @@
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { JsonBlock } from "@deepseek-ai/dsh-client-ui-primitives";
+import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
+import type {
+  ConversationLocationDataStore,
+  ConversationTurnDataMap,
+} from "@deepseek-ai/dsh-client-ui-conversation/client";
+import type {
+  ChatNodeHookContext,
+  ChatNodeOwnerProps,
+  ChatViewSlotProps,
+  UsePresentation,
+} from "../contract/slots.ts";
+import type { ChatNode } from "../contract/chat-nodes.ts";
+import type { ChatNodeStore } from "../contract/snapshot.ts";
+import { storedTurnProcessEntry } from "../stores.ts";
+import { computeNodeProcessState, messageIdOfNode } from "./chat-row-visibility.ts";
+import { useNearViewport } from "./near-viewport.ts";
+import { useTurnAnnotations } from "./turn-annotations.ts";
+import css from "./ChatView.module.css";
+
+interface ChatNodeSeatProps extends Omit<ChatNodeOwnerProps, "responseAnnotations"> {
+  readonly nodeKey: string;
+  /** Optional node key targeted by an active response-annotation jump so folded process seats auto-expand. */
+  readonly revealNodeKey?: string | undefined;
+  /** Explicit actions reveal mode supplied by the virtual row model (`"hover"` for earlier user rows). */
+  readonly actionsReveal?: "hover" | undefined;
+  /** A replaced Builder must rebind keyed hooks even when references and keys survive. */
+  readonly nodeStore: ChatNodeStore;
+  readonly useChatNode: ChatViewSlotProps["useChatNode"];
+  readonly useChatNodeProcess: ChatViewSlotProps["useChatNodeProcess"];
+  readonly usePresentation: UsePresentation;
+  readonly useStore: ChatViewSlotProps["useStore"];
+  readonly actions: ChatViewSlotProps["actions"];
+  readonly renderSlot: ChatViewSlotProps["renderSlot"];
+  readonly t: ChatViewSlotProps["t"];
+}
+
+type RoutedChatNodeOwner = {
+  [Kind in ChatNode["kind"]]: ChatNodeOwnerProps & { readonly node: ChatNode<Kind> };
+}[ChatNode["kind"]];
+
+function turnDataOf(
+  node: ChatNode | undefined,
+): ConversationLocationDataStore<ConversationTurnDataMap> | undefined {
+  const location = node?.location;
+  return location?.kind === "turn" || location?.kind === "step" ? location.turn.data : undefined;
+}
+
+function turnOf(node: ChatNode | undefined): number | undefined {
+  const location = node?.location;
+  return location?.kind === "turn" || location?.kind === "step" ? location.turn.turn : undefined;
+}
+
+const CHAT_NODE_SLOT_NAME = "conversation.chat.node";
+const CHAT_EMPTY_ATTRIBUTE = "data-chat-empty";
+
+function seatSlotOf(wrapper: Element): Element | null {
+  for (let child = wrapper.firstElementChild; child !== null; child = child.nextElementSibling) {
+    if (child.getAttribute("data-slot") === CHAT_NODE_SLOT_NAME) return child;
+  }
+  return null;
+}
+
+function isElementEmpty(element: Element): boolean {
+  for (let node = element.firstChild; node !== null; node = node.nextSibling) {
+    if (node.nodeType === Node.ELEMENT_NODE) return false;
+    if (
+      (node.nodeType === Node.TEXT_NODE || node.nodeType === Node.CDATA_SECTION_NODE) &&
+      (node.nodeValue?.length ?? 0) > 0
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function syncSeatEmptyAttribute(wrapper: HTMLElement, slot: Element | null): void {
+  const empty = slot !== null && isElementEmpty(slot);
+  if (empty) {
+    if (!wrapper.hasAttribute(CHAT_EMPTY_ATTRIBUTE)) {
+      wrapper.setAttribute(CHAT_EMPTY_ATTRIBUTE, "");
+    }
+  } else if (wrapper.hasAttribute(CHAT_EMPTY_ATTRIBUTE)) {
+    wrapper.removeAttribute(CHAT_EMPTY_ATTRIBUTE);
+  }
+}
+
+/**
+ * Subscribe, apply Turn-process visibility, and dispatch one stable Context key.
+ * Policy reads select this seat's own conclusion, so a mode change re-renders
+ * only seats whose visibility actually changes.
+ */
+export const ChatNodeSeat = memo(function ChatNodeSeat({
+  nodeKey,
+  revealNodeKey,
+  actionsReveal,
+  readOnly,
+  groupPart,
+  nodeStore,
+  useChatNode,
+  useChatNodeProcess,
+  usePresentation,
+  cwd,
+  openFile,
+  openSkill,
+  inspectCall,
+  forkAt,
+  handoffAt,
+  bringToMain,
+  loadTurnDiffs,
+  messageEditing,
+  messageRewind,
+  loadImage,
+  renderMessageImages,
+  fileMentions,
+  useStore,
+  actions,
+  renderSlot,
+  t,
+}: ChatNodeSeatProps) {
+  const node = useChatNode(nodeKey);
+  const routedNode = node as ChatNode | undefined;
+  const turn = turnOf(routedNode);
+  const processPresentation = useChatNodeProcess(nodeKey);
+  const processSpec = processPresentation?.spec;
+  const storedEntry = useStore((state) =>
+    processSpec === undefined ? undefined : storedTurnProcessEntry(state, processSpec.turn),
+  );
+  const foldCompleted = usePresentation((policy) => policy.foldCompletedTurns);
+  const processState = computeNodeProcessState(
+    routedNode,
+    processPresentation,
+    storedEntry,
+    foldCompleted,
+    groupPart,
+  );
+  const { alwaysOpen, processOpen, foldable, compactAnswer, processMember, processHidden } =
+    processState;
+  const setOpen = useCallback(
+    (open: boolean) => {
+      if (processSpec !== undefined && !alwaysOpen) {
+        actions.setTurnProcessOpen(processSpec.turn, processSpec.answerStep ?? 0, open);
+      }
+    },
+    [actions, processSpec, alwaysOpen],
+  );
+  const turnProcess = useMemo(
+    () =>
+      processSpec === undefined
+        ? undefined
+        : {
+            spec: processSpec,
+            foldable: foldable && !alwaysOpen,
+            hasContent:
+              processPresentation?.hasExternalProcess === true || processSpec.inlineReasoning,
+            open: processOpen,
+            setOpen,
+          },
+    [
+      foldable,
+      alwaysOpen,
+      processOpen,
+      processSpec,
+      processPresentation?.hasExternalProcess,
+      setOpen,
+    ],
+  );
+
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (revealNodeKey === nodeKey && foldable && !processOpen) {
+      setOpen(true);
+    }
+  }, [foldable, nodeKey, processOpen, revealNodeKey, setOpen]);
+
+  useNearViewport(wrapperRef, routedNode !== undefined && !processHidden);
+
+  const flowKey =
+    routedNode === undefined
+      ? undefined
+      : groupPart === undefined || groupPart === "response"
+        ? routedNode.key
+        : JSON.stringify([routedNode.key, groupPart]);
+  const hasRow = routedNode !== undefined && flowKey !== undefined && !processHidden;
+
+  // Keep empty slot wrappers collapsed in direct-flow layouts (Side Chat / group bodies).
+  useLayoutEffect(() => {
+    const element = wrapperRef.current;
+    if (element === null || !hasRow) return;
+    const slot = seatSlotOf(element);
+    syncSeatEmptyAttribute(element, slot);
+    if (slot === null || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      syncSeatEmptyAttribute(element, slot);
+    });
+    observer.observe(slot, { childList: true });
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasRow, flowKey]);
+
+  const [disclosureReset] = useState(() => createSnapshotStore(0));
+  const responseAnnotations = useTurnAnnotations(nodeStore, turn);
+  const turnData = turnDataOf(routedNode);
+  const hookContext = useMemo<ChatNodeHookContext>(
+    () => ({ turnData, disclosureReset }),
+    [turnData, disclosureReset],
+  );
+
+  const owner = useMemo<ChatNodeOwnerProps | null>(
+    () =>
+      node === undefined
+        ? null
+        : {
+            ...(readOnly === undefined ? {} : { readOnly }),
+            ...(groupPart === undefined ? {} : { groupPart }),
+            cwd,
+            openFile,
+            openSkill,
+            inspectCall,
+            forkAt,
+            handoffAt,
+            bringToMain,
+            loadTurnDiffs,
+            messageEditing,
+            messageRewind,
+            loadImage,
+            renderMessageImages,
+            fileMentions,
+            turnProcess,
+            responseAnnotations,
+          },
+    [
+      node,
+      readOnly,
+      groupPart,
+      cwd,
+      openFile,
+      openSkill,
+      inspectCall,
+      forkAt,
+      handoffAt,
+      bringToMain,
+      loadTurnDiffs,
+      messageEditing,
+      messageRewind,
+      loadImage,
+      renderMessageImages,
+      fileMentions,
+      turnProcess,
+      responseAnnotations,
+    ],
+  );
+
+  if (routedNode === undefined || owner === null || flowKey === undefined || processHidden) {
+    return null;
+  }
+
+  const routedOwner = { ...owner, node: routedNode } as RoutedChatNodeOwner;
+  const messageId = messageIdOfNode(routedNode);
+
+  return (
+    <div
+      ref={wrapperRef}
+      className={css.flowItem}
+      data-chat-anchor-key={flowKey}
+      data-chat-flow-key={flowKey}
+      data-chat-node-key={routedNode.key}
+      data-message-id={messageId}
+      data-chat-group-part={groupPart}
+      data-chat-flow-kind={routedNode.kind}
+      data-chat-turn={turn}
+      data-actions-reveal={actionsReveal}
+      data-turn-process-member={processMember || undefined}
+      data-turn-process-answer={compactAnswer || undefined}
+    >
+      {renderSlot("conversation.chat.node", routedOwner, {
+        entryKey: routedNode.kind,
+        hookContext,
+        fallback: (
+          <JsonBlock
+            label={t("message.unknownSurface", { type: routedNode.kind })}
+            payload={routedNode.data}
+            truncatedLabel={(total) => t("json.truncated", { total })}
+          />
+        ),
+      })}
+    </div>
+  );
+});

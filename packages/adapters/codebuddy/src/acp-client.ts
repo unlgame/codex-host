@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import {
   ClientSideConnection,
@@ -6,12 +6,55 @@ import {
   RequestError,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
+  type AnyMessage,
   type SessionNotification,
 } from "@agentclientprotocol/sdk";
 import { CodeBuddyCopyCleanup } from "./copy-cleanup.js";
 import { codeBuddyAcpOutput } from "./acp-stdio.js";
 import { codeBuddyInvocation } from "./command.js";
 import { bounded, CodeBuddyError, record } from "./common.js";
+import { terminateWindowsProcessTree } from "./process-termination.js";
+
+const sessionEndCarrier = "codexhost.codebuddy/sessionEnd";
+
+/**
+ * Starting the native CLI in `--acp` mode loads its headless bundle; measured cold starts on
+ * Windows reached 11.5-16s before `initialize` answered, and `session/new` follows it. The
+ * budget leaves room for that distribution instead of dying at the threshold, and stays finite
+ * so a wedged CLI still fails.
+ */
+export const CODEBUDDY_STARTUP_TIMEOUT_MS = 45_000;
+
+/** Availability budget with headroom for process startup and routine shutdown around initialize. */
+export const CODEBUDDY_AVAILABILITY_TIMEOUT_MS = 60_000;
+
+/**
+ * Native `session_end` is not an ACP SDK 1.3 update variant, so the SDK rejects it before the
+ * handler. Carry it inside an accepted update; it keeps its place among the other updates.
+ */
+function carrySessionEnd(message: AnyMessage): AnyMessage {
+  if (!("method" in message) || message.method !== "session/update") return message;
+  const params = record(message.params);
+  const update = record(params.update);
+  if (update.sessionUpdate !== "session_end") return message;
+  return {
+    ...message,
+    params: {
+      ...params,
+      update: { sessionUpdate: "session_info_update", _meta: { [sessionEndCarrier]: update } },
+    },
+  };
+}
+
+function restoreSessionEnd(notification: SessionNotification): SessionNotification {
+  const update = notification.update;
+  if (update.sessionUpdate !== "session_info_update" || !update._meta?.[sessionEndCarrier])
+    return notification;
+  return {
+    ...notification,
+    update: update._meta[sessionEndCarrier] as SessionNotification["update"],
+  };
+}
 
 export interface CodeBuddyClientHandlers {
   update(notification: SessionNotification): void;
@@ -51,6 +94,9 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #connection: ClientSideConnection;
   readonly #exited: Promise<void>;
+  #exitedSettled = false;
+  #closeRequested = false;
+  #stdinEnded = false;
   #closing: Promise<void> | undefined;
   #failure: unknown;
   #exitFailure: CodeBuddyError | undefined;
@@ -82,7 +128,12 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       detached: process.platform !== "win32",
     });
-    this.#exited = new Promise((resolve) => this.#child.once("close", () => resolve()));
+    this.#exited = new Promise((resolve) =>
+      this.#child.once("close", () => {
+        this.#exitedSettled = true;
+        resolve();
+      }),
+    );
     this.#child.stderr.on("data", () => {
       /* Native diagnostics can contain credentials. */
     });
@@ -90,7 +141,7 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
       this.#fault(error);
     });
     this.#child.once("exit", (code, signal) => {
-      if (this.#closing || this.#failure) return;
+      if (this.#closeRequested || this.#failure) return;
       const error = new CodeBuddyError(
         "processExited",
         `ACP process exited (${code ?? signal ?? "unknown"})`,
@@ -106,27 +157,21 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
     this.#connection = new ClientSideConnection(
       () => ({
         sessionUpdate: async (notification) => {
-          if (!this.#closing && !this.#failure) options.handlers.update(notification);
+          if (!this.#closeRequested && !this.#failure)
+            options.handlers.update(restoreSessionEnd(notification));
         },
         requestPermission: (request) =>
-          !this.#exitFailure && !this.#closing && !this.#failure
+          !this.#exitFailure && !this.#closeRequested && !this.#failure
             ? options.handlers.permission(request)
             : Promise.resolve({ outcome: { outcome: "cancelled" } }),
         extMethod: async (method, params) => {
           if (method !== "_codebuddy.ai/question") throw RequestError.methodNotFound(method);
-          if (this.#exitFailure || this.#closing || this.#failure) return { outcome: "cancelled" };
+          if (this.#exitFailure || this.#closeRequested || this.#failure)
+            return { outcome: "cancelled" };
           return options.handlers.question(params);
         },
       }),
-      ndJsonStream(
-        Writable.toWeb(this.#child.stdin) as Parameters<typeof ndJsonStream>[0],
-        Readable.toWeb(
-          this.#copyCleanup?.protocolOutput(this.#child.stdout) ??
-            (invocation.arguments.includes("--serve")
-              ? codeBuddyAcpOutput(this.#child.stdout)
-              : this.#child.stdout),
-        ) as Parameters<typeof ndJsonStream>[1],
-      ),
+      this.#protocolStream(invocation.arguments.includes("--serve")),
     );
     void this.#connection.closed
       .then(() => {
@@ -137,8 +182,28 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
       });
   }
 
+  #protocolStream(serve: boolean) {
+    const stream = ndJsonStream(
+      Writable.toWeb(this.#child.stdin) as Parameters<typeof ndJsonStream>[0],
+      Readable.toWeb(
+        this.#copyCleanup?.protocolOutput(this.#child.stdout) ??
+          (serve ? codeBuddyAcpOutput(this.#child.stdout) : this.#child.stdout),
+      ) as Parameters<typeof ndJsonStream>[1],
+    );
+    return {
+      writable: stream.writable,
+      readable: stream.readable.pipeThrough(
+        new TransformStream<AnyMessage, AnyMessage>({
+          transform: (message, controller) => {
+            controller.enqueue(carrySessionEnd(message));
+          },
+        }),
+      ),
+    };
+  }
+
   #fault(error: unknown) {
-    if (this.#closing || this.#failure) return;
+    if (this.#closeRequested || this.#failure) return;
     clearTimeout(this.#exitDrainTimer);
     this.#failure = error;
     this.#rejectFailure(error);
@@ -153,7 +218,7 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
   ): Promise<T> {
     if (this.#failure) throw this.#failure;
     if (this.#exitFailure) throw this.#exitFailure;
-    if (this.#closing) throw new CodeBuddyError("invalidState", "ACP client is closed");
+    if (this.#closeRequested) throw new CodeBuddyError("invalidState", "ACP client is closed");
     const work = Promise.race([operation(), this.#failed]);
     return label ? bounded(work, timeout, label, (error) => this.#fault(error)) : work;
   }
@@ -167,7 +232,7 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
           clientCapabilities: { _meta: { "codebuddy.ai": { question: true } } },
         }),
       "ACP initialize",
-      15_000,
+      CODEBUDDY_STARTUP_TIMEOUT_MS,
     );
     if (result.protocolVersion !== 1 || !result.agentCapabilities?.loadSession) {
       throw new CodeBuddyError("unsupported", "ACP v1 with session/load is required");
@@ -183,7 +248,7 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
             ? this.#connection.loadSession({ cwd, sessionId, mcpServers: [] })
             : this.#connection.newSession({ cwd, mcpServers: [] }),
         "ACP Session open",
-        20_000,
+        CODEBUDDY_STARTUP_TIMEOUT_MS,
       ),
     );
   }
@@ -247,20 +312,30 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
   }
 
   close(): Promise<void> {
+    this.#closeRequested = true;
     clearTimeout(this.#exitDrainTimer);
     this.#rejectFailure(new CodeBuddyError("invalidState", "ACP client is closed"));
-    this.#closing ??= this.#closeProcess();
-    return this.#closing;
+    if (this.#closing) return this.#closing;
+    const closing = this.#closeProcess().catch((error) => {
+      if (this.#closing === closing) this.#closing = undefined;
+      throw error;
+    });
+    this.#closing = closing;
+    return closing;
   }
 
   async #closeProcess() {
-    this.#child.stdin.end();
-    const exited = await bounded(
-      this.#exited.then(() => true),
-      1_000,
-      "ACP shutdown",
-    ).catch(() => false);
-    if (exited) return;
+    if (this.#exitedSettled) return;
+    if (!this.#stdinEnded) {
+      this.#stdinEnded = true;
+      this.#child.stdin.end();
+      const exited = await bounded(
+        this.#exited.then(() => true),
+        1_000,
+        "ACP shutdown",
+      ).catch(() => false);
+      if (exited) return;
+    }
     // A dead parent's PID can be reused while descendants keep its pipes open.
     // Never target such a PID with taskkill or a process-group signal.
     if (this.#child.exitCode !== null || this.#child.signalCode !== null) {
@@ -270,15 +345,9 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
       return;
     }
     const pid = this.#child.pid;
+    let terminationDetail: string | undefined;
     if (pid && process.platform === "win32") {
-      await new Promise<void>((resolve) =>
-        execFile(
-          "taskkill",
-          ["/PID", String(pid), "/T", "/F"],
-          { windowsHide: true, timeout: 3_000 },
-          () => resolve(),
-        ),
-      );
+      terminationDetail = await terminateWindowsProcessTree(this.#child, this.#exited);
     } else if (pid) {
       try {
         process.kill(-pid, "SIGKILL");
@@ -286,6 +355,13 @@ export class CodeBuddyAcpClient implements CodeBuddyClient {
         /* Already exited. */
       }
     }
-    await bounded(this.#exited, 3_000, "ACP process exit");
+    try {
+      await bounded(this.#exited, 3_000, "ACP process exit");
+    } catch (error) {
+      if (terminationDetail && error instanceof CodeBuddyError) {
+        throw new CodeBuddyError(error.code, `${error.message} (${terminationDetail})`);
+      }
+      throw error;
+    }
   }
 }

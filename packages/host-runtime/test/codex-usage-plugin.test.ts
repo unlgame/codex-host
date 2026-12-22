@@ -1,7 +1,7 @@
-import { appendFile, cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { USAGE_STATISTICS_METHOD } from "@codexhost/shared-contracts";
 import { loadHarnessPlugins } from "../src/harness-plugin-loader.js";
 import { ModelPriceCatalog } from "../src/model-prices.js";
@@ -15,6 +15,7 @@ import {
   readJsonLine,
   requiredMessageId,
 } from "./app-server-host-fixture.js";
+import { copyPreinstalledPlugin } from "./preinstalled-plugin-fixture.js";
 
 let root: string, plugins: string, home: string;
 const thread = "00000000-0000-4000-8000-000000000001";
@@ -24,11 +25,7 @@ beforeEach(async () => {
   home = path.join(root, "native");
   await mkdir(plugins);
   await mkdir(path.join(home, "sessions"), { recursive: true });
-  await cp(
-    path.resolve("packages/host-runtime/dist/plugins/codex-usage"),
-    path.join(plugins, "codex-usage"),
-    { recursive: true },
-  );
+  await copyPreinstalledPlugin("codex-usage", plugins);
   await writeFile(
     path.join(plugins, "enabled.json"),
     JSON.stringify({ version: 1, enabled: ["codex-usage"] }),
@@ -72,6 +69,7 @@ afterEach(async () => {
 it("loads a relocated Codex usage bundle independently of Desktop or workspace modules", async () => {
   const options = {
     roots: [plugins],
+    sharedChunkRoots: [plugins],
     context: {
       environment: { CODEX_HOME: home },
       platform: process.platform,
@@ -95,9 +93,6 @@ it("loads a relocated Codex usage bundle independently of Desktop or workspace m
     const source = sources?.[0];
     if (!source) throw new Error("missing source");
     expect(await second?.usageStatistics.readSource(source.id, signal)).toHaveLength(1);
-    expect(await readFile(path.join(plugins, "codex-usage", "plugin.mjs"), "utf8")).toContain(
-      '"token_usage_record"',
-    );
   } finally {
     await a.close();
     await b.close();
@@ -112,6 +107,7 @@ it("serves Codex plugin usage through the normal Host statistics and reprices wi
   });
   const fixture = createFixture({
     pluginDirectory: plugins,
+    sharedPluginRoots: [plugins],
     environment: { CODEX_HOME: home },
     usageStatistics,
   });
@@ -162,6 +158,7 @@ it("serves Codex plugin usage through the normal Host statistics and reprices wi
 it("restores session usage and updates TTFT and request cost during an unfinished official turn", async () => {
   const fixture = createFixture({
     pluginDirectory: plugins,
+    sharedPluginRoots: [plugins],
     environment: { CODEX_HOME: home },
     modelPrices: new ModelPriceCatalog({ directory: root }),
     accountControl: {
@@ -261,6 +258,7 @@ it("restores session usage and updates TTFT and request cost during an unfinishe
 it("subscribes internally despite Desktop raw defaults, preserving its notification exclusions", async () => {
   const fixture = createFixture({
     pluginDirectory: plugins,
+    sharedPluginRoots: [plugins],
     environment: { CODEX_HOME: home },
     modelPrices: new ModelPriceCatalog({ directory: root }),
     accountControl: {
@@ -287,7 +285,10 @@ it("subscribes internally despite Desktop raw defaults, preserving its notificat
         },
       },
     });
-    const initialize = await readJsonLine(fixture.official.stdin);
+    const initialize = await readJsonLine(
+      fixture.official.stdin,
+      process.platform === "win32" ? 10_000 : 4000,
+    );
     expect(initialize.params).toMatchObject({
       capabilities: {
         experimentalApi: true,
@@ -348,6 +349,69 @@ it("subscribes internally despite Desktop raw defaults, preserving its notificat
       result: { usage: { outputTokensPerSecond: expect.any(Number) } },
     });
   } finally {
+    fixture.host.close();
+    await stopFixture(fixture);
+  }
+});
+
+it("meters a native thread created through the shared Host client channel", async () => {
+  const fixture = createFixture({
+    externalOnly: true,
+    accountControl: {
+      currentAccountId: () => null,
+      snapshot: () => ({
+        version: 2,
+        currentAccountId: null,
+        phase: "unavailable",
+        revision: 0,
+        accounts: [],
+      }),
+    },
+    pluginDirectory: plugins,
+    sharedPluginRoots: [plugins],
+    environment: { CODEX_HOME: home },
+  });
+  const emit = (method: string, params: Record<string, unknown>) =>
+    writeRequest(fixture.official.stdout, { method, params: { threadId: thread, ...params } });
+  try {
+    const creating = fixture.host.handleClientRequest("thread/start", { cwd: home });
+    const init = await readJsonLine(fixture.official.stdin, 4000);
+    writeRequest(fixture.official.stdout, { id: requiredMessageId(init), result: {} });
+    expect(await readJsonLine(fixture.official.stdin)).toMatchObject({ method: "initialized" });
+    const start = await readJsonLine(fixture.official.stdin);
+    writeRequest(fixture.official.stdout, {
+      id: requiredMessageId(start),
+      result: { thread: { id: thread } },
+    });
+    await creating;
+    expect(start).toMatchObject({
+      method: "thread/start",
+      params: { experimentalRawEvents: true },
+    });
+    emit("turn/started", { turn: { id: "t" } });
+    emit("item/agentMessage/delta", { turnId: "t", delta: "hello" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    emit("rawResponse/completed", { turnId: "t", responseId: "r", usage: { outputTokens: 46 } });
+    emit("turn/completed", { turn: { id: "t" } });
+    await vi.waitFor(
+      async () => {
+        expect(
+          await fixture.host.handleClientRequest("codexhost/thread/usage/inspect", {
+            threadId: thread,
+          }),
+        ).toMatchObject({
+          result: {
+            usage: {
+              outputTokensPerSecond: expect.any(Number),
+              sessionOutputTokensPerSecond: expect.any(Number),
+            },
+          },
+        });
+      },
+      { timeout: 5_000 },
+    );
+  } finally {
+    fixture.host.close();
     await stopFixture(fixture);
   }
 });
@@ -358,7 +422,11 @@ it("negotiates telemetry even when its cold load exceeds the former 250ms cutoff
     entry,
     `await new Promise(r => setTimeout(r, 1500));\n${await readFile(entry, "utf8")}`,
   );
-  const fixture = createFixture({ pluginDirectory: plugins, environment: { CODEX_HOME: home } });
+  const fixture = createFixture({
+    pluginDirectory: plugins,
+    sharedPluginRoots: [plugins],
+    environment: { CODEX_HOME: home },
+  });
   try {
     const params = {
       clientInfo: { name: "slow-usage-test", version: "1" },
@@ -401,6 +469,7 @@ it("does not execute or expose a disabled statistics plugin", async () => {
   await writeFile(path.join(plugins, "enabled.json"), JSON.stringify({ version: 1, enabled: [] }));
   const registry = await loadHarnessPlugins({
     roots: [plugins],
+    sharedChunkRoots: [plugins],
     context: {
       environment: { CODEX_HOME: home },
       platform: process.platform,

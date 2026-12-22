@@ -6,19 +6,30 @@ import {
   HARNESS_MODEL_LABEL_MAX_LENGTH,
   harnessModelCatalogSchema,
 } from "@codexhost/shared-contracts";
-import { workBuddyInvocation } from "./command.js";
+import {
+  platformEnvironmentValue,
+  WORKBUDDY_PRODUCT_CONFIG_INLINE_ENVS,
+  WORKBUDDY_PRODUCT_CONFIG_PATH_ENV,
+  workBuddyInvocation,
+} from "./command.js";
+import { workBuddyDistributionOfProduct, type WorkBuddyDistribution } from "./distribution.js";
 
 const MAX_PRODUCT_SNAPSHOT_BYTES = 8 * 1024 * 1024;
-const PRODUCT_CONFIG_PATH_ENV = "ACC_PRODUCT_CONFIG_PATH";
-const PRODUCT_CONFIG_INLINE_ENVS = [
-  "ACC_PRODUCT_CONFIG_V3",
-  "ACC_PRODUCT_CONFIG_V2",
-  "ACC_PRODUCT_CONFIG",
-] as const;
+
 export interface WorkBuddyProductModel {
   id: string;
   name: string;
   credits?: string;
+  bundledCandidate?: boolean;
+}
+
+const tiers = new Set(["fast-model", "balanced-model", "primary-model", "deep-model"]);
+
+export function isTierCatalog(ids: readonly string[]): boolean {
+  const native = new Set(
+    ids.filter((id) => !id.startsWith("custom-local:") && !id.startsWith("custom:")),
+  );
+  return native.size === tiers.size && [...native].every((id) => tiers.has(id));
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -33,33 +44,75 @@ function nonBlank(value: unknown): string | undefined {
   return normalized || undefined;
 }
 
-export function parseWorkBuddyProductModels(value: unknown): WorkBuddyProductModel[] {
+function isBundledChatModel(source: Record<string, unknown>, id: string): boolean {
+  const tags = source.tags ?? [];
+  return (
+    id !== "default-model" &&
+    /^[a-z0-9][a-z0-9._-]*$/iu.test(id) &&
+    !source.disabled &&
+    !source.hidden &&
+    source.supportsToolCall === true &&
+    typeof source.maxInputTokens === "number" &&
+    source.maxInputTokens > 0 &&
+    typeof source.maxOutputTokens === "number" &&
+    source.maxOutputTokens > 0 &&
+    /^x\d+(?:\.\d+)?(?:\s+credits)?$/iu.test(nonBlank(source.credits) ?? "") &&
+    Array.isArray(tags) &&
+    tags.every((tag) => tag === "craft" || tag === "chat")
+  );
+}
+
+export function parseWorkBuddyProductModels(
+  value: unknown,
+  bundledGlobal = false,
+): WorkBuddyProductModel[] {
   const product = record(value);
   const models = product.models;
   const agents = product.agents;
   if (!Array.isArray(models) || !Array.isArray(agents)) return [];
   const cli = agents.map(record).find((agent) => nonBlank(agent.name) === "cli");
   if (!Array.isArray(cli?.models)) return [];
-  const configuredIds = new Set(cli.models.map(nonBlank).filter((id): id is string => !!id));
+  const configuredIds = new Set(cli.models);
+  // The global lite CLI can resolve a user-selected Model by ID even when its
+  // initialization snapshot only lists the four routing tiers. Never widen an
+  // account-specific snapshot or offer media and internal Agent dependencies.
+  const supplemental =
+    bundledGlobal &&
+    workBuddyDistributionOfProduct(product) === "global" &&
+    cli.models.every((id) => typeof id === "string") &&
+    isTierCatalog(cli.models);
+  const internalIds = new Set(
+    agents
+      .map(record)
+      .filter((agent) => agent !== cli)
+      .flatMap((agent) => (Array.isArray(agent.models) ? agent.models : [])),
+  );
   const parsed: WorkBuddyProductModel[] = [];
   const ids = new Set<string>();
   for (const value of models) {
     const source = record(value);
-    const id = nonBlank(source.id);
+    const id = source.id;
     const name = nonBlank(source.name);
-    if (!id || !name || !configuredIds.has(id) || ids.has(id)) continue;
+    if (typeof id !== "string" || !name || ids.has(id)) continue;
+    const candidate = !configuredIds.has(id);
+    if (candidate && (!supplemental || internalIds.has(id) || !isBundledChatModel(source, id)))
+      continue;
     try {
       modelRef(id);
     } catch {
       continue;
     }
-    ids.add(id);
     if (name.length > HARNESS_MODEL_LABEL_MAX_LENGTH) continue;
+    ids.add(id);
     const credits = nonBlank(source.credits);
     parsed.push({
       id,
       name,
-      ...(credits && credits.length <= 64 ? { credits } : {}),
+      ...(candidate
+        ? { bundledCandidate: true }
+        : credits && credits.length <= 64
+          ? { credits }
+          : {}),
     });
   }
   return parsed;
@@ -73,17 +126,19 @@ async function readProductJson(file: string): Promise<unknown | undefined> {
 }
 
 function bundledFallbackProductPath(invocation: ReturnType<typeof workBuddyInvocation>) {
-  const cli = invocation.arguments[0];
-  if (!cli || cli.startsWith("-")) return;
+  const cli = invocation.bundledCliPath;
+  if (!cli) return;
   return path.join(path.dirname(path.dirname(cli)), "product.json");
 }
 
 export async function loadWorkBuddyProductModels(
   environment: NodeJS.ProcessEnv,
+  distribution: WorkBuddyDistribution,
 ): Promise<WorkBuddyProductModel[]> {
-  const invocation = workBuddyInvocation(environment, true);
-  const productEnvironment = invocation.environment;
-  const configuredPath = nonBlank(productEnvironment[PRODUCT_CONFIG_PATH_ENV]);
+  const invocation = workBuddyInvocation(environment, true, { distribution });
+  const configured = (name: string) =>
+    nonBlank(platformEnvironmentValue(invocation.environment, name, process.platform));
+  const configuredPath = configured(WORKBUDDY_PRODUCT_CONFIG_PATH_ENV);
   if (configuredPath) {
     try {
       return parseWorkBuddyProductModels(await readProductJson(configuredPath));
@@ -91,8 +146,8 @@ export async function loadWorkBuddyProductModels(
       return [];
     }
   }
-  for (const name of PRODUCT_CONFIG_INLINE_ENVS) {
-    const inline = nonBlank(productEnvironment[name]);
+  for (const name of WORKBUDDY_PRODUCT_CONFIG_INLINE_ENVS) {
+    const inline = configured(name);
     if (!inline) continue;
     try {
       return parseWorkBuddyProductModels(JSON.parse(inline));
@@ -103,35 +158,50 @@ export async function loadWorkBuddyProductModels(
   const fallback = bundledFallbackProductPath(invocation);
   if (!fallback) return [];
   try {
-    return parseWorkBuddyProductModels(await readProductJson(fallback));
+    return parseWorkBuddyProductModels(await readProductJson(fallback), distribution === "global");
   } catch {
     return [];
   }
 }
 
-function normalizedLabel(value: string): string {
-  return value.trim().toLocaleLowerCase();
-}
-
-/** Native ACP Models stay first; product-file duplicates are removed by ID and display label. */
+/** Native ACP Models stay first; product-file duplicates are removed by native ID. */
 export function mergeWorkBuddyProductModels(
   catalog: HarnessModelCatalog,
   productModels: readonly WorkBuddyProductModel[],
+  listedIds?: readonly string[],
 ): HarnessModelCatalog {
-  const refs = new Set(catalog.models.map((model) => model.ref.id));
-  const labels = new Set(catalog.models.map((model) => normalizedLabel(model.label)));
-  const models = [...catalog.models];
+  // A currentValue outside the options has only a synthetic label. Keep its
+  // native Thinking support but restore its position and label from the bundle.
+  const current = catalog.models.find(
+    (model) =>
+      model.ref.id === catalog.defaultModel?.id &&
+      listedIds &&
+      !listedIds.includes(model.ref.id) &&
+      productModels.some((product) => product.bundledCandidate && product.id === model.ref.id),
+  );
+  const native = catalog.models.filter((model) => model !== current);
+  const refs = new Set(native.map((model) => model.ref.id));
+  const models: HarnessModelCatalog["models"] = [];
   for (const productModel of productModels) {
     const ref = modelRef(productModel.id);
-    const labelKey = normalizedLabel(productModel.name);
-    if (refs.has(ref.id) || labels.has(labelKey)) continue;
+    if (refs.has(ref.id)) {
+      continue;
+    }
     refs.add(ref.id);
-    labels.add(labelKey);
-    const creditLabel = productModel.credits?.replace(/^x/iu, "").replace(/\s*credits$/iu, "x");
-    const annotatedLabel = creditLabel
-      ? `${productModel.name} · ${creditLabel}`
-      : productModel.name;
+    const creditLabel = productModel.credits
+      ?.trim()
+      .replace(/^x(\d+(?:\.\d+)?)(?:\s+credits)?$/iu, "$1x");
+    const rateLabel = /^0+(?:\.0+)?x$/iu.test(creditLabel ?? "") ? "Free" : creditLabel;
+    const suffix = productModel.bundledCandidate ? "Bundled" : rateLabel;
+    const duplicate =
+      productModel.bundledCandidate &&
+      productModels.some(
+        (other) => other.id !== productModel.id && other.name === productModel.name,
+      );
+    const name = duplicate ? productModel.id : productModel.name;
+    const annotatedLabel = suffix ? `${name} · ${suffix}` : name;
     models.push({
+      ...(current?.ref.id === ref.id ? current : {}),
       ref,
       label:
         annotatedLabel.length <= HARNESS_MODEL_LABEL_MAX_LENGTH
@@ -139,5 +209,20 @@ export function mergeWorkBuddyProductModels(
           : productModel.name,
     });
   }
-  return harnessModelCatalogSchema.parse({ ...catalog, models });
+  if (models.length === 0) {
+    return catalog;
+  }
+  return harnessModelCatalogSchema.parse({
+    ...catalog,
+    thinkingOptionsScope: "activeModel",
+    models: [
+      ...native.map((model) =>
+        catalog.thinkingOptionsScope === "activeModel" ||
+        model.supportedThinkingOptionIds !== undefined
+          ? model
+          : { ...model, supportedThinkingOptionIds: [] },
+      ),
+      ...models,
+    ],
+  });
 }

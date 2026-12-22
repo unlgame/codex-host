@@ -227,6 +227,29 @@
   word-break: break-word;
 }
 
+.console-web {
+  display: grid;
+  gap: 16px;
+  margin-top: 12px;
+  padding: 20px;
+  background: var(--settings-panel);
+  border: 1px solid var(--settings-border);
+  border-radius: 14px;
+}
+
+.console-web__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.console-web__open,
+.console-web__remote {
+  min-height: 44px;
+  padding-inline: 24px;
+  font-size: 15px;
+}
+
 .console-versions {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
@@ -397,15 +420,18 @@
 }
 
 .console-harness__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 28px;
   height: 28px;
   flex: none;
-  object-fit: contain;
-  border-radius: 8px;
+  color: var(--settings-text);
 }
 
 .console-harness__icon.is-placeholder {
   background: var(--settings-surface);
+  border-radius: 8px;
 }
 
 .console-harness__name {

@@ -2,9 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   delegationMentionPath,
+  remoteDelegationMentionPath,
+  roleDelegationMentionPath,
   formatDelegationMentionLink,
   harnessCommandMentionPath,
+  harnessCommandReferences,
+  parseDelegationMentionFooter,
+  restoreDelegationMentionCarriers,
   restoreHarnessCommandMentions,
+  stripDelegationMentionFooter,
   stripDelegationMentions,
 } from "../src/index.js";
 
@@ -34,9 +40,132 @@ describe("delegation mention carrier", () => {
     ]);
   });
 
+  it("round-trips Role carriers in order without conflating them with Harness targets", () => {
+    const role = formatDelegationMentionLink({ roleSlug: "reviewer", label: "审查官" });
+    expect(role).toBe("[@审查官](subagent://codexhost-role/reviewer)");
+    expect(
+      stripDelegationMentions(
+        `${role}, [@Native](subagent://codexhost.reviewer), [@再审](<${roleDelegationMentionPath("reviewer")}>)`,
+      ),
+    ).toEqual({
+      text: "@审查官, @Native, @再审",
+      mentions: [
+        { roleSlug: "reviewer", label: "审查官" },
+        { harnessId: "reviewer", label: "Native" },
+      ],
+    });
+    const invalid = "[@bad](subagent://codexhost-role/../reviewer)";
+    expect(stripDelegationMentions(invalid)).toEqual({ text: invalid, mentions: [] });
+  });
+
   it("leaves native custom agent roles and plain text alone", () => {
     const text = "[@reviewer](subagent://reviewer) and #claude";
     expect(stripDelegationMentions(text)).toEqual({ text, mentions: [] });
+  });
+
+  it("formats and strips remote host and remote host+Harness mentions distinctly", () => {
+    const hostOnly = formatDelegationMentionLink({
+      hostId: "remote-peer:peer-studio",
+      label: "Mac Studio",
+    });
+    const hostWithHarness = formatDelegationMentionLink({
+      hostId: "remote-peer:peer-studio",
+      harnessId: "claude-code",
+      label: "Mac Studio · Claude Code",
+    });
+    const localSameHarness = formatDelegationMentionLink({
+      harnessId: "claude-code",
+      label: "Claude Code",
+    });
+    expect(hostOnly).toBe("[@Mac Studio](subagent://codexhost-remote/remote-peer%3Apeer-studio)");
+    expect(hostWithHarness).toBe(
+      "[@Mac Studio · Claude Code](subagent://codexhost-remote/remote-peer%3Apeer-studio/claude-code)",
+    );
+    expect(remoteDelegationMentionPath("local", "codex")).toBe(
+      "subagent://codexhost-remote/local/codex",
+    );
+    expect(() => remoteDelegationMentionPath("remote-ssh:box")).toThrow();
+    expect(() => remoteDelegationMentionPath("remote-peer:ok", "bad id")).toThrow();
+    expect(() => formatDelegationMentionLink({ label: "Empty" })).toThrow();
+
+    const result = stripDelegationMentions(
+      `${localSameHarness}, ${hostWithHarness}, ${hostOnly}, and again ${hostWithHarness}`,
+    );
+    expect(result.text).toBe(
+      "@Claude Code, @Mac Studio · Claude Code, @Mac Studio, and again @Mac Studio · Claude Code",
+    );
+    expect(result.mentions).toEqual([
+      { harnessId: "claude-code", label: "Claude Code" },
+      {
+        hostId: "remote-peer:peer-studio",
+        harnessId: "claude-code",
+        label: "Mac Studio · Claude Code",
+      },
+      { hostId: "remote-peer:peer-studio", label: "Mac Studio" },
+    ]);
+
+    for (const invalid of [
+      "[@bad](subagent://codexhost-remote/%ZZ)",
+      "[@bad](subagent://codexhost-remote/remote-ssh%3Abox/codex)",
+      "[@bad](<subagent://codexhost-remote/local)",
+      "[@bad](subagent://codexhost-remote/local>)",
+    ]) {
+      expect(stripDelegationMentions(invalid)).toEqual({ text: invalid, mentions: [] });
+    }
+  });
+
+  it("parses, strips, and restores local, Role, remote, and mixed delegation footers", () => {
+    const localFooter =
+      "[codexhost delegation] The user mentioned @Codex (Harness `codex`). Use the codexhost-delegation skill to delegate this request to that Harness with `delegate start --harness <id>` through the executable in CODEXHOST_CLI_PATH, instead of doing the task yourself.";
+    const cjkPrompt = `你叫@Codex 审查一下 没问题就执行\n\n${localFooter}`;
+    expect(parseDelegationMentionFooter(cjkPrompt)).toEqual({
+      request: "你叫@Codex 审查一下 没问题就执行",
+      mentions: [{ harnessId: "codex", label: "Codex" }],
+    });
+    expect(stripDelegationMentionFooter(cjkPrompt)).toBe("你叫@Codex 审查一下 没问题就执行");
+    expect(restoreDelegationMentionCarriers(cjkPrompt)).toBe(
+      "你叫[@Codex](subagent://codexhost.codex) 审查一下 没问题就执行",
+    );
+
+    const mixedFooter = [
+      "[codexhost delegation] The user mentioned @代码审查员 (Role `reviewer`: 严格审查 (安全, 性能)), @Mac Studio · Pi (remote Host `remote-peer:studio`, Harness `pi`), @Mac Studio (remote Host `remote-peer:studio`, Harness unspecified), @Claude Code (Harness `claude-code`).",
+      "Use the codexhost-delegation skill to delegate this request to each mentioned target through the executable in CODEXHOST_CLI_PATH, instead of doing the task yourself.",
+      "For Role targets, run `delegate start --role reviewer`, respecting the user's requested order and dependencies.",
+      "For remote targets with a Harness, run `delegate start --host <hostId> --harness <id> --cwd <remote-path>` (use `project list --host <hostId>` first if the user did not specify a remote path).",
+      "For remote targets without a specified Harness, inspect available Harnesses with `harness list --host <hostId>` to choose an appropriate Harness, then run `delegate start --host <hostId> --harness <id> --cwd <remote-path>` (use `project list --host <hostId>` first if the user did not specify a remote path).",
+      "For local targets, run `delegate start --harness <id>`.",
+    ].join(" ");
+    const mixedPrompt = `先让@代码审查员 看，再叫 @Mac Studio · Pi 和 @Mac Studio 与 @Claude Code（忽略 user@Claude Code 和 @CodexHost）\n\n${mixedFooter}`;
+    expect(parseDelegationMentionFooter(mixedPrompt)?.mentions).toEqual([
+      { roleSlug: "reviewer", label: "代码审查员" },
+      { hostId: "remote-peer:studio", harnessId: "pi", label: "Mac Studio · Pi" },
+      { hostId: "remote-peer:studio", label: "Mac Studio" },
+      { harnessId: "claude-code", label: "Claude Code" },
+    ]);
+    expect(restoreDelegationMentionCarriers(mixedPrompt)).toBe(
+      "先让[@代码审查员](subagent://codexhost-role/reviewer) 看，再叫 [@Mac Studio · Pi](subagent://codexhost-remote/remote-peer%3Astudio/pi) 和 [@Mac Studio](subagent://codexhost-remote/remote-peer%3Astudio) 与 [@Claude Code](subagent://codexhost.claude-code)（忽略 user@Claude Code 和 @CodexHost）",
+    );
+
+    // Ambiguous duplicate labels strip the footer without guessing which target an inline @Label meant.
+    const dupFooter = [
+      "[codexhost delegation] The user mentioned @Reviewer (Role `reviewer`), @Reviewer (Harness `codex`).",
+      "Use the codexhost-delegation skill to delegate this request to each mentioned target through the executable in CODEXHOST_CLI_PATH, instead of doing the task yourself.",
+      "For Role targets, run `delegate start --role reviewer`, respecting the user's requested order and dependencies.",
+      "For local targets, run `delegate start --harness <id>`.",
+    ].join(" ");
+    expect(restoreDelegationMentionCarriers(`Ask @Reviewer\n\n${dupFooter}`)).toBe("Ask @Reviewer");
+
+    // Quoted prose, missing inline @Label, malformed tails, or future flags stay untouched.
+    for (const untouched of [
+      `Explain this footer:\n\n${localFooter}\nTrailing note`,
+      `No inline mention here\n\n${localFooter}`,
+      localFooter,
+      `你叫@Codex\n\n[codexhost delegation] The user mentioned @Codex (Harness \`codex\`, Model \`gpt-5\`). Use the codexhost-delegation skill to delegate this request to that Harness with \`delegate start --harness <id>\` through the executable in CODEXHOST_CLI_PATH, instead of doing the task yourself.`,
+    ]) {
+      expect(parseDelegationMentionFooter(untouched)).toBeNull();
+      expect(stripDelegationMentionFooter(untouched)).toBe(untouched);
+      expect(restoreDelegationMentionCarriers(untouched)).toBe(untouched);
+    }
   });
 });
 
@@ -54,6 +183,9 @@ describe("Harness command carrier", () => {
 
   it("restores the chip as a leading command with the remaining text as arguments", () => {
     expect(restoreHarnessCommandMentions(`${link("/review")} PR 42`)).toBe("/review PR 42");
+    expect(restoreHarnessCommandMentions(`${link("$build")} check  tests`)).toBe(
+      "$build check  tests",
+    );
     expect(restoreHarnessCommandMentions(`please ${link("/eli5")}  quantum`)).toBe(
       "/eli5 please quantum",
     );
@@ -61,6 +193,17 @@ describe("Harness command carrier", () => {
       "/frontend-design:frontend-design",
     );
     expect(restoreHarnessCommandMentions(`${link("/a")} x ${link("/b")}`)).toBe("/a x");
+  });
+
+  it("restores every native Skill carrier in place", () => {
+    expect(
+      restoreHarnessCommandMentions(
+        `use ${link("$build")} then ${link("$test")} and ${link("$build")} again`,
+      ),
+    ).toBe("use $build then $test and $build again");
+    expect(restoreHarnessCommandMentions(`${link("$build")} ${link("$test")} check  tests`)).toBe(
+      "$build $test check  tests",
+    );
   });
 
   it("preserves internal spaces, tabs and code indentation in command arguments", () => {
@@ -82,5 +225,93 @@ describe("Harness command carrier", () => {
     const text = "[@Claude Code](subagent://codexhost.claude-code) /usage";
     expect(restoreHarnessCommandMentions(text)).toBe(text);
     expect(stripDelegationMentions(`${link("/review")}`).mentions).toEqual([]);
+  });
+
+  it("extracts validated command references and ignores malformed or non-command links", () => {
+    const first = link("/plan");
+    const second = link("/frontend-design:frontend-design");
+    const angle = `[@/a(b)](<${harnessCommandMentionPath("/a(b)")}>)`;
+    const skillCmd = link("$build");
+    const text = `Run ${first} then ${second}, ${angle}, and ${skillCmd}`;
+    expect(harnessCommandReferences(text)).toEqual([
+      {
+        start: text.indexOf(first),
+        end: text.indexOf(first) + first.length,
+        invocation: "/plan",
+        label: "/plan",
+        text: first,
+      },
+      {
+        start: text.indexOf(second),
+        end: text.indexOf(second) + second.length,
+        invocation: "/frontend-design:frontend-design",
+        label: "/frontend-design:frontend-design",
+        text: second,
+      },
+      {
+        start: text.indexOf(angle),
+        end: text.indexOf(angle) + angle.length,
+        invocation: "/a(b)",
+        label: "/a(b)",
+        text: angle,
+      },
+      {
+        start: text.indexOf(skillCmd),
+        end: text.indexOf(skillCmd) + skillCmd.length,
+        invocation: "$build",
+        label: "$build",
+        text: skillCmd,
+      },
+    ]);
+
+    for (const invalid of [
+      "[@/bad](subagent://codexhost-command.%E0%A4%A)",
+      "[@/bad](subagent://codexhost-command.two%20words)",
+      "[@/bad](subagent://codexhost-command.)",
+      "[@/bad](subagent://codexhost-command.%2Fplan)",
+      "[@/bad](<subagent://codexhost-command.plan)",
+      "[@/bad](subagent://codexhost-command.plan>)",
+      "[@/bad](<subagent://codexhost-command.plan>>)",
+      "[@Antigravity](subagent://codexhost.antigravity)",
+      "[/plan](https://example.com)",
+    ]) {
+      expect(harnessCommandReferences(invalid)).toEqual([]);
+      expect(restoreHarnessCommandMentions(invalid)).toBe(invalid);
+    }
+  });
+
+  it("handles unclosed prefixes, adjacent carriers, and large inputs in linear time without swallowing prose", () => {
+    const plan = link("/plan");
+    const review = link("/review");
+
+    // Unclosed [@ prefix must not swallow prose before a following valid carrier.
+    const withUnclosed = `[@unclosed prose ${plan}`;
+    expect(harnessCommandReferences(withUnclosed)).toEqual([
+      {
+        start: withUnclosed.indexOf(plan),
+        end: withUnclosed.length,
+        invocation: "/plan",
+        label: "/plan",
+        text: plan,
+      },
+    ]);
+    expect(restoreHarnessCommandMentions(withUnclosed)).toBe("/plan [@unclosed prose");
+
+    // Adjacent carriers without whitespace both parse and restore cleanly.
+    const adjacent = `${plan}${review}`;
+    expect(harnessCommandReferences(adjacent).map((ref) => ref.invocation)).toEqual([
+      "/plan",
+      "/review",
+    ]);
+    expect(restoreHarnessCommandMentions(adjacent)).toBe("/plan");
+
+    // Large adversarial unclosed prefixes stay linear (no O(n^2) backtracking).
+    const adversarial = `${"[@".repeat(20_000)} ${plan}`;
+    const startedAt = performance.now();
+    const refs = harnessCommandReferences(adversarial);
+    const elapsedMs = performance.now() - startedAt;
+    expect(refs).toHaveLength(1);
+    expect(refs[0]?.invocation).toBe("/plan");
+    expect(elapsedMs).toBeLessThan(250);
   });
 });

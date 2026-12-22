@@ -9,10 +9,27 @@ Desktop adoption remains separate from packaging and Host protocol validation.
 ## Transport choice
 
 The adapter launches `cursor-agent acp` and uses the official ACP SDK over stdio.
+Ordinary launches pass `--trust` before the `acp` subcommand: the native server cannot
+show its workspace-trust prompt on stdio, and refuses `session/new` until the working
+directory is trusted. `--trust` does not enable Run Everything.
 This preserves Cursor's existing CLI authentication, native tools and interactive
 approval requests. Cursor-specific translation remains inside `adapter-cursor-cli`.
 Host Runtime, Protocol Core and Renderer do not import the adapter.
 Each transport still owns its native process; no ACP connection pool is enabled.
+
+On Windows, Cursor can replace `auth.json` with an `os-secret-store` marker
+after browser sign-in. For a selected browser account the adapter uses the
+Windows login only when the CLI reports an authenticated session with an
+access token and an email matching the selected account. It checks again on
+new sessions and diagnostic refreshes. Explicit file-store settings stay in
+effect. Switching accounts never saves the marker as a credential.
+
+If `session/new` or `session/load` returns ACP authentication required (`-32000`),
+the adapter can retry that request once on the same connection. It calls
+`authenticate(cursor_login)` only when the server advertises that method and
+`cursor-agent status --format json` confirms an authenticated CLI with an access
+token. Explicit API keys and auth tokens skip this fallback. If login cannot be
+confirmed, the original error is returned. Model prompts are never retried.
 
 The [TypeScript SDK](https://cursor.com/docs/sdk/typescript) is suitable for
 headless runs, but its local execution model does not offer the same interactive
@@ -39,7 +56,13 @@ integration. [CLI ACP](https://cursor.com/docs/cli/acp) is the selected interfac
   including new files and updates, in live output and native history replay.
 - Dynamic native parameterized model catalog and Thinking selection. Native
   `thought_level` parameters become complete selectable combinations (for example,
-  thinking on/off plus effort); unrelated context/fast parameters stay in Model refs.
+  thinking on/off plus effort); Model refs encode the model identity and, when
+  supported, the `fast` toggle (`fast=false` / `fast=true`), keeping session-scoped
+  `model_config` parameters such as `context` out of the Ref so inspection and live
+  Session catalogs stay consistent. For models that support Fast, selecting the normal
+  entry explicitly writes `fast=false` so the native Session stays in sync with the Fast
+  toggle. Selecting a Model, Thinking option, or execution mode that is already active
+  still publishes session state, so Desktop can confirm it.
 - Native advertised slash commands and skills through ACP `available_commands_update`.
   Custom commands keep normal Turn identity; `/copy-request-id` can complete without
   creating a native user Turn.
@@ -51,6 +74,13 @@ integration. [CLI ACP](https://cursor.com/docs/cli/acp) is the selected interfac
   request, recorded in the Native Session Ref locator and reused by resume and by
   derived Fork/rollback Sessions. ACP still confirms no effective policy, so a Turn
   that receives a native approval or plan request is cancelled and failed instead.
+- Interactive Sessions also request native `--force` when the user's own Cursor CLI
+  config already sets `approvalMode` to `unrestricted` (Run Everything / bypass) in
+  `cli-config.json` under the configured Cursor config directory. This respects the
+  local CLI bypass; it does not invent an ACP approval mode, does not rewrite the
+  Host `executionPolicy`, and does not enable the unattended cancel-and-fail path.
+  Missing or non-unrestricted config keeps the existing Host approval UI. Cursor
+  team policy may still silently degrade Run Everything back to an allowlist.
 - Native tool approvals and Cursor's blocking question/plan extensions, with
   exact interaction correlation, response validation and cancellation cleanup.
 - Session resume and read-only snapshots, with strict native turn identity checks.
@@ -83,7 +113,19 @@ references. This is an undocumented native format, not a supported Cursor API.
 The snapshot body comes from native ACP `session/load` and is reused only while the
 native history root is unchanged. It is accepted only
 when session, workspace, turn count, order and exact prompt text match native
-history. A successful live turn must introduce exactly one native user-turn ID.
+history. A successful live turn must introduce exactly one non-notification native
+user-turn ID whose text matches the submitted prompt, while preserving the existing
+history prefix. Both the terminal identity and an available checkpoint use that ID.
+A checkpoint is offered only when Fork is supported and the prompt is the last
+native record or the next record has a verified native rewind root, matching replay
+projection and Fork validation. Missing rewind roots do not invalidate the Turn's
+successful outcome or native identity.
+In the observed Cursor CLI `2026.10.22-27dcf5f` store, background task completion
+records carry field 15 (`simulated_message_metadata`). Records with this field are
+treated as Cursor-generated notifications for live prompt identity verification;
+they remain in the native history for replay and Fork boundaries. This field is not
+a dedicated notification flag, and other native versions or simulated message types
+are not established by this compatibility rule.
 Missing/ambiguous history is an error; generated UUIDs, array positions and text
 hashes are never used as native turn keys. The adapter keeps no shadow transcript.
 
@@ -220,13 +262,15 @@ leaves the already confirmed state visible. Model changes clear stale Thinking
 when the new model lacks it; selecting Thinking remains permitted during an active
 Turn, with native acceptance determining the result.
 
-Opaque Model refs retain non-Thinking parameters such as `context` and `fast`, so
-Host restart/reopen can restore them independently of Cursor's account-wide model
-preferences. Earlier full bracketed refs are accepted only when every supplied
-parameter/value remains selectable in native metadata. Unavailable/fixed parameters
-that the current native catalog no longer exposes fail explicitly instead of being
-discarded. Older CLI releases that ignore parameterized-picker negotiation keep
-native variant selection and advertise no unsupported Thinking options.
+Opaque Model refs encode the model identity and, when offered, its `fast` selection
+(`fast=false` or `fast=true`), leaving other `model_config` parameters such as `context`
+to Cursor's own per-model settings. Stored legacy bracketed refs carrying additional
+parameters are normalized to the matching catalog entry on read, and explicit bracketed
+selections are validated against native parameter metadata before modifying session
+configuration. Unavailable/fixed parameters that the current native catalog no longer
+exposes fail explicitly instead of being discarded. Older CLI releases that ignore
+parameterized-picker negotiation keep native variant selection and advertise no
+unsupported Thinking options.
 
 Commands are accepted only from the native Session's latest advertised catalog.
 The adapter forwards the original slash text and arguments to Cursor. It does not
@@ -253,17 +297,26 @@ MCP settings or prompts, and every CLI option is available without a per-Harness
 tool schema. Delegation commands are ordinary native shell commands, so Cursor's
 own terminal approval and allowlist apply.
 
-A Host `unattended-full-access` request is carried into the
+Every ACP process passes `--trust` before the `acp` subcommand unless it already
+passes `--force`. `--trust` only skips the workspace-trust prompt. A Host
+`unattended-full-access` request is carried into the
 native ACP process as Cursor's own Run Everything request (`--force` before the
 `acp` subcommand), persisted in the Native Session Ref locator, and reused by resume
-and by derived Fork/rollback Sessions. The native `--force` path still checks team
-policy and silently falls back to an allowlist when Run Everything is disabled; ACP
-reports only Agent/Plan/Ask and provides no confirmation of the effective approval
-policy. The adapter therefore claims no confirmation: a Turn that nevertheless
-receives a native approval or plan request is cancelled and reported as
-`nativeFailure`, never approved, and native denies, admin allowlists and Cursor's
-team policy continue to apply. Question extensions remain interactive and are never
-answered on the user's behalf. Refs persisted without a locator remain `default`.
+and by derived Fork/rollback Sessions. An interactive Session with Host
+`executionPolicy: default` makes the same native `--force` request when the user's
+`cli-config.json` already sets `approvalMode` to `unrestricted`; that is a spawn-time
+respect for the local CLI bypass, not a Host policy change and not a fabricated ACP
+approval level. If native approvals still arrive (for example after team policy
+degrades Run Everything), interactive Sessions keep the existing Host approval UI;
+only `unattended-full-access` cancels and fails those Turns. The native `--force`
+path still checks team policy and silently falls back to an allowlist when Run
+Everything is disabled; ACP reports only Agent/Plan/Ask and provides no confirmation
+of the effective approval policy. The adapter therefore claims no confirmation for
+unattended full access: a Turn that nevertheless receives a native approval or plan
+request is cancelled and reported as `nativeFailure`, never approved, and native
+denies, admin allowlists and Cursor's team policy continue to apply. Question
+extensions remain interactive and are never answered on the user's behalf. Refs
+persisted without a locator remain `default`.
 The installed `2026.09.18-9a7762b` bundle makes this fallback in
 `src/acp/cursor-acp-agent.ts`: `teamSettingsService.getAutoRunControls()` degrades to
 an allowlist with a debug log and no client-visible result.
@@ -276,7 +329,8 @@ A fresh native process also restored a non-default `fast` value from its saved
 Model ref after account-wide preferences were changed; native Turn identities
 remained equal. Native model preferences modified for validation were restored.
 Automated tests additionally cover partial configuration failure and restoring non-Thinking parameters from saved Model refs. They also cover the native
-`--force` argument, policy persistence through resume/Fork/rollback, and the
+`--force` argument for unattended full access and for interactive Sessions whose
+CLI config is `unrestricted`, policy persistence through resume/Fork/rollback, and the
 cancel-and-fail path for a native approval request in unattended full access; a live
 unattended delegated Turn under Cursor team policy was not exercised. These are
 plugin/native checks, not a claim of visual Desktop acceptance or an end-to-end

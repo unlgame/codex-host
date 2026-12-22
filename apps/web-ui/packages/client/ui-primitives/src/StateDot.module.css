@@ -1,0 +1,106 @@
+/* Solid states keep the 10px layout slot but paint one 6px currentColor core. */
+.dot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+}
+
+.dot::after {
+  content: "";
+  position: absolute;
+  inset: 20%;
+  border-radius: 50%;
+  corner-shape: round;
+  background: currentColor;
+  transition: background-color var(--dsw-duration-fast) var(--dsw-ease-out);
+}
+
+.dot[data-state="done"] {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.dot[data-state="warning"] {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.dot[data-state="error"] {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+/* Idle is the absence of activity and uses the theme's neutral state step. */
+.dot[data-state="idle"] {
+  color: var(--dsw-alias-state-idle-primary);
+}
+
+/* Ongoing is the sole non-dot state: a quiet full ring sits behind a fixed-length
+ * arc while the complete glyph rotates continuously on the compositor thread. */
+.spinner {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  transform-origin: center;
+  will-change: transform;
+  contain: layout style paint;
+  animation: dsh-state-dot-spin 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.spinnerTrack,
+.spinnerArc {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.spinnerTrack {
+  opacity: 0.22;
+}
+
+.spinnerArc {
+  stroke-dasharray: 22 150;
+  stroke-dashoffset: -3;
+}
+
+@keyframes dsh-state-dot-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.step {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  border-radius: 50%;
+  corner-shape: round;
+  border: 1.5px solid var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-primary-foreground);
+  transition:
+    background-color var(--dsw-duration-fast) var(--dsw-ease-out),
+    border-color var(--dsw-duration-fast) var(--dsw-ease-out),
+    transform var(--dsw-duration-normal) var(--dsw-ease-spring);
+}
+.step[data-state="done"] {
+  border-color: var(--dsw-alias-state-success-primary);
+  background: var(--dsw-alias-state-success-primary);
+}
+.step[data-state="error"] {
+  border-color: var(--dsw-alias-state-error-primary);
+  background: var(--dsw-alias-state-error-primary);
+}
+.step[data-state="warning"] {
+  border-color: var(--dsw-alias-state-warn-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+    will-change: auto;
+  }
+
+  .dot::after,
+  .step {
+    transition: none;
+  }
+}

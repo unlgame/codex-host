@@ -1,19 +1,47 @@
 import { WORKSPACE_CONTRACT_VERSION } from "@codexhost/shared-contracts";
 
+export {
+  DEFAULT_QR_PNG_MAX_BYTES,
+  createAuthSlotStore,
+  readValidatedQrPngDataUrl,
+  validateLoopbackCallbackUrl,
+  type AuthSlotFileBundle,
+  type AuthSlotIndex,
+  type AuthSlotMetadata,
+  type AuthSlotStore,
+  type CreateAuthSlotStoreOptions,
+  type HarnessAuthCapability,
+  type HarnessAuthPreflightResult,
+  type SaveBeforeSwitchOptions,
+  type SaveBeforeSwitchResult,
+} from "./auth.js";
 export type {
   HarnessCredentialTransfer,
   HarnessCredentialExport,
   HarnessCredentialImports,
 } from "./credential-imports.js";
-export { parseHarnessAccountCredits } from "./account-credits.js";
+export { parseHarnessAccountBalance, parseHarnessAccountCredits } from "./account-credits.js";
 export { validateHostApprovalResponse } from "./approval.js";
 export { validateHostInteractionResponse } from "./interaction.js";
+export { normalizeLegacyBase64ModelRef } from "./legacy-model-ref.js";
+export { compositeModelRefIds, type CompositeModelIdentity } from "./composite-model-ref.js";
 export { HarnessOutputChannel } from "./output-channel.js";
 export { sanitizeDiagnosticTail, filterAmbientNodeWarnings } from "./diagnostics.js";
+export { redactDiagnosticSecrets } from "./diagnostic-redaction.js";
 export { validateHostQuestionResponse } from "./question.js";
 export { unsupportedSteer } from "./steer.js";
-export { hostDerivedUsageFields, parseHostUsage, parseHostUsageRequest } from "./usage.js";
-export type { HostUsage, HostUsageCostSource, HostUsageRequest } from "./usage.js";
+export {
+  hostDerivedUsageFields,
+  nativeUsageForPublication,
+  parseHostUsage,
+  parseHostUsageRequest,
+} from "./usage.js";
+export type {
+  HostUsage,
+  HostUsageCostSource,
+  HostUsageRequest,
+  HostUsageRequestTiming,
+} from "./usage.js";
 export type {
   HarnessUsageEntry,
   HarnessUsageSession,
@@ -25,6 +53,8 @@ export type {
   CreateSessionInput,
   ForkSessionInput,
   HarnessAdapter,
+  HarnessAuthParams,
+  HarnessAuthStatus,
   HarnessCommandAccepted,
   HarnessCommandCapability,
   HarnessCommandInvocation,
@@ -44,6 +74,7 @@ export type {
   HarnessSessionCapabilities,
   HarnessSessionImportCandidate,
   HarnessSessionImportCapability,
+  HarnessSessionImportPrepared,
   HarnessSessionImportSource,
   HarnessSubagentCapability,
   HarnessWebUiAction,
@@ -81,14 +112,18 @@ export type {
   HostTextInput,
   HostTextQuestion,
   HostToolExecutionItem,
+  HostMcpToolCallItem,
+  HostWebSearchItem,
   HostToolOutput,
   HostTurnSnapshot,
   InteractionClosedEvent,
   InteractionRespondAccepted,
   InteractionRespondCommand,
+  ItemBackgroundStartedEvent,
   ItemCompletedEvent,
   ItemDetachedEvent,
   ItemStartedEvent,
+  InspectHarnessAccountInput,
   InspectHarnessInput,
   ItemUpdatedEvent,
   ModelSelectCommand,
@@ -96,14 +131,17 @@ export type {
   OpenSessionInput,
   PermissionModeSelectCommand,
   PermissionModeSelectCompleted,
+  ReadThreadSnapshotInput,
   ResumeSessionInput,
   RollbackLastTurnSessionInput,
   SessionFaultedEvent,
   SessionStateChangedEvent,
+  SessionTitleChangedEvent,
   SessionUsageChangedEvent,
   SubagentStateChangedEvent,
   UsageHistoryEvent,
   UsageRequestEvent,
+  UsageRequestTimingEvent,
   SubagentTranscriptChangedEvent,
   ThinkingSelectCommand,
   ThinkingSelectCompleted,
@@ -132,3 +170,11 @@ export {
   type LiveCommandExclusions,
   type LiveHarnessCommand,
 } from "./live-command-catalog.js";
+
+export {
+  subagentConfiguration,
+  inheritSubagentConfiguration,
+  configureSubagentEvent,
+  configureSubagentSnapshot,
+  type SubagentConfiguration,
+} from "./subagent-configuration.js";

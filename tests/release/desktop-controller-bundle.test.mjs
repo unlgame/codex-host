@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -52,13 +53,25 @@ describe("Desktop Controller release Bundle", () => {
       const source = await readFile(outputPath, "utf8");
       expect(source).toContain("codexhost Desktop Controller");
       expect(source).toContain("installRendererCdpControlSession");
-      expect(source).toContain("schemaVersion: 2");
+      expect(source).toMatch(/schemaVersion:\s*2/u);
+      // Cross-context `.toString()` injection relies on unrenamed helper identifiers.
+      for (const helper of [
+        "retainRendererHostResponses",
+        "isolateRendererPrewarmConsumption",
+        "committedReactAncestors",
+        "requestManagerFromHookState",
+      ]) {
+        expect(source).toContain(`function ${helper}(`);
+      }
       expect(source).not.toContain("detection-failed");
       expect(source).not.toContain("agent-routing-structure-unavailable");
       expect(source).not.toContain("unreviewed-title-service-identity");
       expect(source).not.toContain('process.stdout.write("ready\\n")');
       expect(source).not.toContain("tools/renderer-binding");
       expect(source).not.toContain("@anthropic-ai/");
+      const usage = spawnSync(process.execPath, [outputPath, "--help"], { encoding: "utf8" });
+      expect(usage.stderr).toMatch(/unknown Desktop Controller option/u);
+      expect(usage.status).toBe(1);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

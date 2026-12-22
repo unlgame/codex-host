@@ -4,22 +4,35 @@ import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
   hostTurnIdSchema,
   nativeCheckpointRefSchema,
   nativeSessionRefSchema,
+  nativeTurnRefSchema,
   type HostInteractionId,
 } from "@codexhost/shared-contracts";
 
-import type { HarnessOutput, HarnessSession } from "@codexhost/harness-adapter";
+import type {
+  HarnessOutput,
+  HarnessSession,
+  HarnessSessionState,
+} from "@codexhost/harness-adapter";
 import { ClaudeCodeAdapter, type ClaudeCodeAdapterOptions } from "../src/index.js";
-import { projectClaudePlanLimitToCredits } from "../src/claude-code-adapter.js";
+import {
+  planLimitFromAccountCredits,
+  projectClaudePlanLimitToCredits,
+} from "../src/claude-code-adapter.js";
+import { probeClaudeCustomProviderAccounts } from "../src/custom-provider-quota.js";
 import { ClaudeCodeExecutableError } from "../src/command.js";
 import { ClaudeUltracodeUnavailableError } from "../src/ultracode.js";
-import { CLAUDE_DEFAULT_MODEL_REF, encodeClaudeModelRef } from "../src/model-catalog.js";
+import {
+  CLAUDE_DEFAULT_MODEL_REF,
+  claudeModelRef as encodeClaudeModelRef,
+} from "../src/model-catalog.js";
+import { ClaudeNativeTurnAccumulator } from "../src/native-message.js";
 import {
   claudeBypassPermissionsAvailable,
   type ClaudePermissionMode,
@@ -38,8 +51,10 @@ import {
   type ClaudeTransportTurnResult,
   type ClaudeTurnEvent,
   type ClaudeTurnTransport,
+  type ClaudeUserContent,
 } from "../src/transport.js";
 import { FakeQuery } from "./fake-sdk-query.js";
+import { queuedCommand } from "./fixtures/claude-queued-command.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -117,8 +132,8 @@ class FakeClaudeTransport implements ClaudeTurnTransport {
     [];
   readonly initCalls: string[] = [];
   readonly recapCalls: string[] = [];
-  readonly turns: Array<{ text: string; userMessageId: string }> = [];
-  readonly steers: Array<{ text: string; messageId: string; priority: "next" }> = [];
+  readonly turns: Array<{ text: ClaudeUserContent; userMessageId: string }> = [];
+  readonly steers: Array<{ text: ClaudeUserContent; messageId: string; priority: "next" }> = [];
   /** Whether the fake CLI reported `msg_lifecycle_v1` in its init capabilities. */
   nativeSteer = true;
   /** Whether the fake requested Turn currently runs a root tool call. */
@@ -193,7 +208,7 @@ class FakeClaudeTransport implements ClaudeTurnTransport {
   }
 
   runTurn(
-    text: string,
+    text: ClaudeUserContent,
     userMessageId: string,
     onEvent: (event: ClaudeTurnEvent) => void,
   ): Promise<ClaudeTransportTurnResult> {
@@ -214,7 +229,11 @@ class FakeClaudeTransport implements ClaudeTurnTransport {
     return this.idleLive && this.idleHandler !== null;
   }
 
-  steer(text: string, messageId: string, onTakeover?: (started: boolean) => void): Promise<void> {
+  steer(
+    text: ClaudeUserContent,
+    messageId: string,
+    onTakeover?: (started: boolean) => void,
+  ): Promise<void> {
     if (!this.canSteerActiveTurn()) return Promise.reject(new ClaudeSteerMissedTurnError());
     this.steers.push({ text, messageId, priority: "next" });
     if (onTakeover) this.#steerTakeovers.set(messageId, onTakeover);
@@ -455,6 +474,14 @@ async function nextInteraction(iterator: AsyncIterator<HarnessOutput>) {
 }
 
 describe("Claude Code Composer cache countdown", () => {
+  const usageWithTtl = (promptCacheTtlSeconds?: 300 | 3600) => ({
+    inputTokens: 10,
+    outputTokens: 5,
+    cacheCreationInputTokens: promptCacheTtlSeconds ? 20 : 0,
+    cacheReadInputTokens: 70,
+    ...(promptCacheTtlSeconds ? { promptCacheTtlSeconds } : {}),
+  });
+
   it.each([true, false])(
     "publishes only for native subscription quota (supported: %s)",
     async (accountCreditsSupported) => {
@@ -470,7 +497,11 @@ describe("Claude Code Composer cache countdown", () => {
         const transport = transports[0];
         if (!transport) throw new Error("Expected a Claude transport");
         const before = Math.floor(Date.now() / 1000);
-        transport.event({ type: "message.completed", messageId: "reply" });
+        transport.event({
+          type: "message.completed",
+          messageId: "reply",
+          lastRequestUsage: usageWithTtl(3600),
+        });
         transport.finish({ status: "succeeded" });
         await vi.waitFor(() =>
           expect(
@@ -511,6 +542,412 @@ describe("Claude Code Composer cache countdown", () => {
     },
   );
 
+  it.each([
+    ["5m write", 300 as const, 1_800_000_300],
+    ["1h write", 3600 as const, 1_800_003_600],
+    ["unknown TTL omits fake countdown", undefined, undefined],
+  ])("computes live countdown from observed TTL (%s)", async (_label, ttl, expectedExpiry) => {
+    const { adapter, transports } = fixture({}, { accountCreditsSupported: true });
+    await adapter.inspectAccount();
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const collecting = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    try {
+      await session.execute(textTurn("cache-ttl-live"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Expected a Claude transport");
+      const clock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+      try {
+        transport.event({
+          type: "message.completed",
+          messageId: "reply-1",
+          lastRequestUsage: usageWithTtl(ttl),
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      transport.finish({ status: "succeeded" });
+      await vi.waitFor(() =>
+        expect(
+          outputs.some(
+            (output) => output.kind === "event" && output.event.type === "turn.completed",
+          ),
+        ).toBe(true),
+      );
+      const indicator = outputs
+        .flatMap((output) =>
+          output.kind === "event" && output.event.type === "session.usage.changed"
+            ? (output.event.usage?.composerIndicators ?? [])
+            : [],
+        )
+        .at(-1);
+      expect(indicator?.expiresAtUnix).toBe(expectedExpiry);
+    } finally {
+      await adapter.close();
+      await collecting;
+    }
+  });
+
+  it("inherits the observed live TTL across cache-read-only continuation turns", async () => {
+    const { adapter, transports } = fixture({}, { accountCreditsSupported: true });
+    await adapter.inspectAccount();
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const collecting = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const latestExpiry = () =>
+      outputs
+        .flatMap((output) =>
+          output.kind === "event" && output.event.type === "session.usage.changed"
+            ? (output.event.usage?.composerIndicators ?? [])
+            : [],
+        )
+        .at(-1)?.expiresAtUnix;
+    try {
+      await session.execute(textTurn("cache-inherit"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Expected a Claude transport");
+      const clock = vi.spyOn(Date, "now").mockReturnValueOnce(1_800_000_000_000);
+      try {
+        transport.event({
+          type: "message.completed",
+          messageId: "reply-write",
+          lastRequestUsage: { ...usageWithTtl(3600), requestId: "req-write" },
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      await vi.waitFor(() => expect(latestExpiry()).toBe(1_800_003_600));
+
+      const renewalClock = vi.spyOn(Date, "now").mockReturnValueOnce(1_800_000_120_000);
+      try {
+        transport.event({
+          type: "message.completed",
+          messageId: "reply-read",
+          lastRequestUsage: { ...usageWithTtl(undefined), requestId: "req-read" },
+        });
+      } finally {
+        renewalClock.mockRestore();
+      }
+      await vi.waitFor(() => expect(latestExpiry()).toBe(1_800_003_720));
+
+      transport.finish({ status: "succeeded" });
+      await vi.waitFor(() =>
+        expect(
+          outputs.some(
+            (output) => output.kind === "event" && output.event.type === "turn.completed",
+          ),
+        ).toBe(true),
+      );
+    } finally {
+      await adapter.close();
+      await collecting;
+    }
+  });
+
+  it("keeps the last per-request TTL when cumulative result.usage mixes 5m and 1h writes", async () => {
+    const { adapter, transports } = fixture({}, { accountCreditsSupported: true });
+    await adapter.inspectAccount();
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const collecting = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const latestExpiry = () =>
+      outputs
+        .flatMap((output) =>
+          output.kind === "event" && output.event.type === "session.usage.changed"
+            ? (output.event.usage?.composerIndicators ?? [])
+            : [],
+        )
+        .at(-1)?.expiresAtUnix;
+    try {
+      await session.execute(textTurn("cache-multi-request"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Expected a Claude transport");
+      const accumulator = new ClaudeNativeTurnAccumulator();
+      const emit = (nativeMessage: unknown, nowMs?: number) => {
+        const clock = nowMs !== undefined ? vi.spyOn(Date, "now").mockReturnValue(nowMs) : null;
+        try {
+          const { events, terminal } = accumulator.consume(nativeMessage);
+          for (const event of events) transport.event(event);
+          if (terminal) transport.finish(terminal);
+        } finally {
+          clock?.mockRestore();
+        }
+      };
+
+      // Req 1 writes 5m cache.
+      emit(
+        {
+          type: "assistant",
+          uuid: "req-1",
+          message: {
+            id: "msg-req-1",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Step 1" }],
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_creation_input_tokens: 20,
+              cache_read_input_tokens: 0,
+              cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 0 },
+            },
+          },
+        },
+        1_800_000_000_000,
+      );
+      await vi.waitFor(() => expect(latestExpiry()).toBe(1_800_000_300));
+
+      // Req 2 in the same turn writes 1h cache.
+      emit(
+        {
+          type: "assistant",
+          uuid: "req-2",
+          message: {
+            id: "msg-req-2",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "Step 2" }],
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_creation_input_tokens: 40,
+              cache_read_input_tokens: 20,
+              cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 40 },
+            },
+          },
+        },
+        1_800_000_010_000,
+      );
+      await vi.waitFor(() => expect(latestExpiry()).toBe(1_800_003_610));
+
+      // Cumulative result.usage sums both requests (5m + 1h); must not downgrade Req 2's 1h TTL.
+      emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        terminal_reason: "completed",
+        usage: {
+          input_tokens: 20,
+          output_tokens: 10,
+          cache_creation_input_tokens: 60,
+          cache_read_input_tokens: 20,
+          cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 40 },
+        },
+      });
+      await vi.waitFor(() =>
+        expect(
+          outputs.some(
+            (output) => output.kind === "event" && output.event.type === "turn.completed",
+          ),
+        ).toBe(true),
+      );
+      expect(latestExpiry()).toBe(1_800_003_610);
+    } finally {
+      await adapter.close();
+      await collecting;
+    }
+  });
+
+  it("projects a session-scope model fallback notice without polluting the cache countdown or reading the transcript", async () => {
+    const { adapter, transports, dependencies } = fixture({}, { accountCreditsSupported: true });
+    await adapter.inspectAccount();
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const collecting = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const latestExpiry = () =>
+      outputs
+        .flatMap((output) =>
+          output.kind === "event" && output.event.type === "session.usage.changed"
+            ? (output.event.usage?.composerIndicators ?? [])
+            : [],
+        )
+        .at(-1)?.expiresAtUnix;
+    try {
+      await session.execute(textTurn("fallback-notice"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Expected a Claude transport");
+      const accumulator = new ClaudeNativeTurnAccumulator();
+      const emit = (nativeMessage: unknown, nowMs?: number) => {
+        const clock = nowMs !== undefined ? vi.spyOn(Date, "now").mockReturnValue(nowMs) : null;
+        try {
+          const { events, terminal } = accumulator.consume(nativeMessage);
+          for (const event of events) transport.event(event);
+          if (terminal) transport.finish(terminal);
+        } finally {
+          clock?.mockRestore();
+        }
+      };
+
+      // The refused request observes a 1h cache write at t0.
+      emit(
+        {
+          type: "assistant",
+          uuid: "fb-req-1",
+          message: {
+            id: "msg-fb-req-1",
+            model: "claude-opus-4-6",
+            content: [{ type: "text", text: "Before refusal" }],
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_creation_input_tokens: 40,
+              cache_read_input_tokens: 0,
+              cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 40 },
+            },
+          },
+        },
+        1_800_000_000_000,
+      );
+      await vi.waitFor(() => expect(latestExpiry()).toBe(1_800_003_600));
+
+      // Session-scope fallback push (real wire shape) later in the turn.
+      emit(
+        {
+          type: "system",
+          subtype: "model_refusal_fallback",
+          trigger: "refusal",
+          direction: "retry",
+          scope: "session",
+          original_model: "claude-opus-4-6",
+          fallback_model: "claude-sonnet-4-6",
+          request_id: "req-fb-1",
+          uuid: "fb-sys-1",
+          session_id: "synthetic",
+        },
+        1_800_000_050_000,
+      );
+
+      // The retried response continues on the fallback model.
+      emit(
+        {
+          type: "assistant",
+          uuid: "fb-req-2",
+          message: {
+            id: "msg-fb-req-2",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: "After fallback" }],
+            usage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              cache_creation_input_tokens: 20,
+              cache_read_input_tokens: 0,
+              cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 0 },
+            },
+          },
+        },
+        1_800_000_100_000,
+      );
+      emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        terminal_reason: "completed",
+        usage: {
+          input_tokens: 30,
+          output_tokens: 10,
+          cache_creation_input_tokens: 60,
+          cache_read_input_tokens: 0,
+          cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 40 },
+        },
+      });
+      await vi.waitFor(() =>
+        expect(
+          outputs.some(
+            (output) => output.kind === "event" && output.event.type === "turn.completed",
+          ),
+        ).toBe(true),
+      );
+
+      // The fallback notice is projected as its own chat text.
+      expect(
+        outputs.some(
+          (output) =>
+            output.kind === "event" &&
+            output.event.type === "item.completed" &&
+            output.event.snapshot.item.type === "agentMessage" &&
+            output.event.snapshot.item.text.includes("Model fallback: **claude-opus-4-6"),
+        ),
+      ).toBe(true);
+      // The notice never reset the countdown: it stayed anchored to the
+      // observed 1h cache write (t0 + 3600), then the retry's own 5m write.
+      expect(latestExpiry()).toBe(1_800_000_400);
+      // The synthetic/local notice never reads the session transcript.
+      expect(dependencies.readSessionMessages).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+      await collecting;
+    }
+  });
+
+  it("falls back to result.usage TTL only when no per-request TTL was observed in the turn", async () => {
+    const { adapter, transports } = fixture({}, { accountCreditsSupported: true });
+    await adapter.inspectAccount();
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const collecting = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const latestExpiry = () =>
+      outputs
+        .flatMap((output) =>
+          output.kind === "event" && output.event.type === "session.usage.changed"
+            ? (output.event.usage?.composerIndicators ?? [])
+            : [],
+        )
+        .at(-1)?.expiresAtUnix;
+    const completedTurns = () =>
+      outputs.filter((output) => output.kind === "event" && output.event.type === "turn.completed")
+        .length;
+    try {
+      // Turn 1: observes 1h per-request TTL.
+      await session.execute(textTurn("cache-fallback-turn-1"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Expected a Claude transport");
+      const clock1 = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+      try {
+        transport.event({
+          type: "message.completed",
+          messageId: "reply-turn-1",
+          lastRequestUsage: { ...usageWithTtl(3600), requestId: "req-turn-1" },
+        });
+      } finally {
+        clock1.mockRestore();
+      }
+      transport.finish({ status: "succeeded" });
+      await vi.waitFor(() => expect(completedTurns()).toBe(1));
+      expect(latestExpiry()).toBe(1_800_003_600);
+
+      // Turn 2: no per-request TTL observed; result.usage supplies 5m fallback after per-turn reset.
+      await session.execute(textTurn("cache-fallback-turn-2"));
+      const clock2 = vi.spyOn(Date, "now").mockReturnValue(1_800_000_060_000);
+      try {
+        transport.event({
+          type: "message.completed",
+          messageId: "reply-turn-2",
+          lastRequestUsage: { ...usageWithTtl(undefined), requestId: "req-turn-2" },
+        });
+      } finally {
+        clock2.mockRestore();
+      }
+      transport.event({
+        type: "usage.result",
+        lastRequestUsage: usageWithTtl(300),
+      });
+      transport.finish({ status: "succeeded" });
+      await vi.waitFor(() => expect(completedTurns()).toBe(2));
+      expect(latestExpiry()).toBe(1_800_000_360);
+    } finally {
+      await adapter.close();
+      await collecting;
+    }
+  });
+
   it("uses the recorded response time when subscription quota arrives later, excluding local output", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -543,7 +980,11 @@ describe("Claude Code Composer cache countdown", () => {
       await adapter.inspectAccount();
       const clock = vi.spyOn(Date, "now").mockReturnValueOnce(1_800_000_000_000);
       try {
-        transport.event({ type: "message.completed", messageId: "reply" });
+        transport.event({
+          type: "message.completed",
+          messageId: "reply",
+          lastRequestUsage: usageWithTtl(3600),
+        });
       } finally {
         clock.mockRestore();
       }
@@ -559,6 +1000,17 @@ describe("Claude Code Composer cache countdown", () => {
           }),
         }),
       );
+      const countBeforeDuplicate = outputs.filter(
+        (output) => output.kind === "event" && output.event.type === "session.usage.changed",
+      ).length;
+      session.publishPlanLimit({ fiveHour: { utilizationPercent: 11 } });
+      session.replacePlanLimit({ fiveHour: { utilizationPercent: 11 } });
+      await Promise.resolve();
+      expect(
+        outputs.filter(
+          (output) => output.kind === "event" && output.event.type === "session.usage.changed",
+        ),
+      ).toHaveLength(countBeforeDuplicate);
       transport.finish({ status: "succeeded" });
     } finally {
       await adapter.close();
@@ -585,7 +1037,11 @@ describe("Claude Code Composer cache countdown", () => {
         await session.execute(textTurn("cache-account-race"));
         const transport = transports[0];
         if (!transport) throw new Error("Expected a Claude transport");
-        transport.event({ type: "message.completed", messageId: "reply" });
+        transport.event({
+          type: "message.completed",
+          messageId: "reply",
+          lastRequestUsage: usageWithTtl(3600),
+        });
         const planLimit = { fiveHour: { utilizationPercent: 10 } };
         if (!pushDuringInspection) transport.planLimit(planLimit);
         const inspection = adapter.inspectAccount();
@@ -617,34 +1073,76 @@ describe("Claude Code Composer cache countdown", () => {
     },
   );
 
-  it("restores the last main assistant response from native history without restarting the clock", async () => {
-    const { adapter, history } = fixture({}, { accountCreditsSupported: true });
-    await adapter.inspectAccount();
-    history.push(
-      { type: "assistant", timestamp: "2026-08-01T10:00:00Z" },
-      { type: "user", timestamp: "2026-08-01T10:10:00Z" },
-      { type: "assistant", isSidechain: true, timestamp: "2026-08-01T10:20:00Z" },
-      { type: "assistant", parent_tool_use_id: "tool", timestamp: "2026-08-01T10:30:00Z" },
-      { type: "assistant", timestamp: "invalid" },
-    );
-    try {
-      const opened = await adapter.open({
-        kind: "resume",
-        cwd: "/synthetic",
-        nativeRef: nativeSessionRefSchema.parse({
-          harnessId: "claude-code",
-          nativeSessionId: "cache-history",
-          formatVersion: 1,
-        }),
-      });
-      if (!opened.ok) throw new Error(opened.error.message);
-      expect(opened.value.initialUsage?.composerIndicators?.[0]?.expiresAtUnix).toBe(
-        Date.parse("2026-08-01T11:00:00Z") / 1000,
+  it.each([
+    [
+      "1h write",
+      { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 8643 },
+      Date.parse("2026-08-01T11:00:00Z") / 1000,
+    ],
+    [
+      "5m write",
+      { ephemeral_5m_input_tokens: 1200, ephemeral_1h_input_tokens: 0 },
+      Date.parse("2026-08-01T10:05:00Z") / 1000,
+    ],
+    [
+      "mixed 5m + 1h write uses 5m",
+      { ephemeral_5m_input_tokens: 120, ephemeral_1h_input_tokens: 8643 },
+      Date.parse("2026-08-01T10:05:00Z") / 1000,
+    ],
+    ["missing TTL omits fake countdown", undefined, undefined],
+  ])(
+    "restores the last main assistant response from native history without restarting the clock (%s)",
+    async (_label, cacheCreation, expectedExpiry) => {
+      const { adapter, history } = fixture({}, { accountCreditsSupported: true });
+      await adapter.inspectAccount();
+      history.push(
+        {
+          type: "assistant",
+          timestamp: "2026-08-01T10:00:00Z",
+          message: cacheCreation ? { usage: { cache_creation: cacheCreation } } : {},
+        },
+        { type: "user", timestamp: "2026-08-01T10:10:00Z" },
+        {
+          type: "assistant",
+          isSidechain: true,
+          timestamp: "2026-08-01T10:20:00Z",
+          message: {
+            usage: {
+              cache_creation: { ephemeral_5m_input_tokens: 50, ephemeral_1h_input_tokens: 0 },
+            },
+          },
+        },
+        {
+          type: "assistant",
+          parent_tool_use_id: "tool",
+          timestamp: "2026-08-01T10:30:00Z",
+          message: {
+            usage: {
+              cache_creation: { ephemeral_5m_input_tokens: 50, ephemeral_1h_input_tokens: 0 },
+            },
+          },
+        },
+        { type: "assistant", timestamp: "invalid" },
       );
-    } finally {
-      await adapter.close();
-    }
-  });
+      try {
+        const opened = await adapter.open({
+          kind: "resume",
+          cwd: "/synthetic",
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "claude-code",
+            nativeSessionId: "cache-history",
+            formatVersion: 1,
+          }),
+        });
+        if (!opened.ok) throw new Error(opened.error.message);
+        expect(opened.value.initialUsage?.composerIndicators?.[0]?.expiresAtUnix).toBe(
+          expectedExpiry,
+        );
+      } finally {
+        await adapter.close();
+      }
+    },
+  );
 });
 
 describe("Claude Code usage metering", () => {
@@ -784,6 +1282,52 @@ describe("Claude Code usage metering", () => {
     }
     await opened.value.close();
     await adapter.close();
+  });
+});
+
+describe("planLimitFromAccountCredits", () => {
+  it("round-trips a five-hour window with a seven-day sidecar", () => {
+    const credits = projectClaudePlanLimitToCredits({
+      fiveHour: { utilizationPercent: 62, resetsAtUnix: 1_756_130_400 },
+      sevenDay: { utilizationPercent: 18, resetsAtUnix: 1_756_648_800 },
+    });
+    expect(planLimitFromAccountCredits(credits)).toEqual({
+      fiveHour: { utilizationPercent: 62, resetsAtUnix: 1_756_130_400 },
+      sevenDay: { utilizationPercent: 18, resetsAtUnix: 1_756_648_800 },
+    });
+  });
+
+  it("returns null when there is no snapshot", () => {
+    expect(planLimitFromAccountCredits(null)).toBeNull();
+    expect(planLimitFromAccountCredits(undefined)).toBeNull();
+  });
+
+  it("ignores model-scoped seven-day product windows when seeding the account cache", () => {
+    expect(
+      planLimitFromAccountCredits({
+        usedPercent: 10,
+        periodType: "five_hour",
+        productUsage: [
+          {
+            product: "Sonnet · 7-day",
+            periodType: "seven_day",
+            scope: { id: "Sonnet", label: "Sonnet" },
+            usagePercent: 91,
+          },
+        ],
+      }),
+    ).toEqual({ fiveHour: { utilizationPercent: 10 } });
+  });
+
+  it("does not treat a scoped primary seven-day window as the account weekly limit", () => {
+    expect(
+      planLimitFromAccountCredits({
+        usedPercent: 91,
+        periodType: "seven_day",
+        scope: { id: "Sonnet", label: "Sonnet" },
+        label: "Sonnet · 7-day",
+      }),
+    ).toBeNull();
   });
 });
 
@@ -1159,6 +1703,8 @@ describe("Claude Code HarnessAdapter", () => {
       },
       history: { fork: true, forkAcrossCwd: false, rollbackLastTurn: true },
       subagents: { observe: true, readTranscript: true },
+      persistentPlan: true,
+      confirmedSteer: "textAndImages",
       // No CLI has reported its init capabilities yet.
       steer: false,
     });
@@ -1195,6 +1741,87 @@ describe("Claude Code HarnessAdapter", () => {
     if (configured.ok) await configured.value.close();
     expect(dependencies.createTransport).not.toHaveBeenCalled();
     await session.close();
+  });
+
+  it("sends Desktop image attachments as image blocks, and steers only images that fit", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "claude-adapter-image-"));
+    try {
+      const png = (width: number, height: number) => {
+        const data = Buffer.alloc(33);
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(data);
+        data.writeUInt32BE(13, 8);
+        data.write("IHDR", 12, "latin1");
+        data.writeUInt32BE(width, 16);
+        data.writeUInt32BE(height, 20);
+        return data;
+      };
+      const small = png(1, 1);
+      const wide = png(3000, 10);
+      const shot = path.join(directory, "shot.png");
+      const panorama = path.join(directory, "panorama.png");
+      const missing = path.join(directory, "gone.png");
+      await writeFile(shot, small);
+      await writeFile(panorama, wide);
+      const prompt = (files: string[], request: string) =>
+        "# Files mentioned by the user:\n\n" +
+        files
+          .map((file) => `## ${path.basename(file)}: ${file}\nImage attachment: true\n\n`)
+          .join("") +
+        `## My request:\n${request}`;
+      const block = (data: Buffer) => ({
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: data.toString("base64") },
+      });
+      const { adapter, transports } = fixture();
+      const session = await openSession(adapter);
+
+      // A Turn Claude starts is shrunk natively; an unreadable file stays path text.
+      const started = prompt([missing, panorama], "describe");
+      await expect(
+        session.execute({
+          type: "turn.start",
+          turnId: hostTurnIdSchema.parse("turn-1"),
+          input: [{ type: "text", text: started }],
+        }),
+      ).resolves.toMatchObject({ ok: true });
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake Claude transport was not created");
+      expect(transport.turns[0]?.text).toEqual([{ type: "text", text: started }, block(wide)]);
+
+      // A steer joining the running Turn is sent unchanged, so an oversized image stays a path.
+      const steered = prompt([shot, panorama], "and this");
+      const steering = session.execute({
+        type: "turn.steer",
+        turnId: hostTurnIdSchema.parse("turn-1"),
+        input: [{ type: "text", text: steered }],
+      });
+      await vi.waitFor(() => expect(transport.steers).toHaveLength(1));
+      expect(transport.steers[0]?.text).toEqual([{ type: "text", text: steered }, block(small)]);
+      transport.recordSteer(transport.steers[0]?.messageId ?? "");
+      await expect(steering).resolves.toEqual({ ok: true, value: { accepted: true } });
+      const groupCommand = {
+        type: "turn.steer" as const,
+        turnId: hostTurnIdSchema.parse("turn-1"),
+        input: [{ type: "text" as const, text: "group correction" }],
+      };
+      await expect(
+        session.execute({ ...groupCommand, imagePaths: [shot, panorama] }),
+      ).resolves.toMatchObject({ ok: false });
+      const group = session.execute({ ...groupCommand, imagePaths: [shot] });
+      await vi.waitFor(() =>
+        expect(transport.steers[1]?.text).toEqual([
+          { type: "text", text: "group correction" },
+          block(small),
+        ]),
+      );
+      transport.recordSteer(transport.steers[1]!.messageId);
+      await expect(group).resolves.toMatchObject({ ok: true });
+      transport.finish({ status: "succeeded" });
+      await session.close();
+      await adapter.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("declares and accepts native steering only when the CLI confirms steers", async () => {
@@ -1352,6 +1979,208 @@ describe("Claude Code HarnessAdapter", () => {
     await adapter.close();
   });
 
+  it("keeps a cancelled Turn open to interrupt the native turn of its written steer", async () => {
+    const { adapter, transports } = fixture({ continuationQuiescenceMs: 10 });
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const consuming = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const completed = (turnId: string) =>
+      outputs.some(
+        (output) =>
+          output.kind === "event" &&
+          output.event.type === "turn.completed" &&
+          output.event.turnId === turnId,
+      );
+    await session.execute(textTurn("turn-1"));
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+    const steered = session.execute({
+      type: "turn.steer",
+      turnId: hostTurnIdSchema.parse("turn-1"),
+      input: [{ type: "text", text: "steer then stop" }],
+    });
+    await vi.waitFor(() => expect(transport.steers).toHaveLength(1));
+    const messageId = transport.steers[0]?.messageId ?? "";
+    transport.recordSteer(messageId);
+    await expect(steered).resolves.toEqual({ ok: true, value: { accepted: true } });
+
+    await expect(
+      session.execute({ type: "turn.cancel", turnId: hostTurnIdSchema.parse("turn-1") }),
+    ).resolves.toEqual({ ok: true, value: { cancellationRequested: true } });
+    // Claude Code 2.1.316 ends the interrupted Root with its result, then still runs the
+    // written steer as its next native turn: the interrupt does not drop queued input.
+    transport.finish({ status: "cancelled", reason: "aborted_tools" });
+    await Promise.resolve();
+    expect(completed("turn-1")).toBe(false);
+    // A new Turn must not take over the stream that still owes the steer's native turn.
+    await expect(session.execute(textTurn("turn-2"))).resolves.toMatchObject({
+      ok: false,
+      error: { code: "sessionBusy" },
+    });
+
+    transport.startSteer(messageId);
+    await vi.waitFor(() => expect(transport.abortContinuation).toHaveBeenCalledTimes(2));
+    transport.event({ type: "segment.started" });
+    transport.delta("Stale steer answer.", "stale-steer-answer");
+    transport.finish({ status: "cancelled", reason: "aborted_streaming" });
+    await vi.waitFor(() => expect(completed("turn-1")).toBe(true));
+    expect(
+      outputs.find((output) => output.kind === "event" && output.event.type === "turn.completed"),
+    ).toMatchObject({ event: { turnId: "turn-1", outcome: { status: "cancelled" } } });
+
+    await expect(session.execute(textTurn("turn-2"))).resolves.toEqual({
+      ok: true,
+      value: { turnId: "turn-2" },
+    });
+    transport.delta("Fresh answer.", "fresh-answer");
+    transport.finish({ status: "succeeded" });
+    await vi.waitFor(() => expect(completed("turn-2")).toBe(true));
+    const turnTwoText = outputs
+      .flatMap((output) =>
+        output.kind === "event" &&
+        output.event.type === "item.completed" &&
+        output.event.turnId === "turn-2" &&
+        output.event.snapshot.item.type === "agentMessage"
+          ? [output.event.snapshot.item.text]
+          : [],
+      )
+      .join("");
+    expect(turnTwoText).toBe("Fresh answer.");
+    expect(
+      outputs.some(
+        (output) => output.kind === "event" && output.event.type === "turn.autonomous.started",
+      ),
+    ).toBe(false);
+    await session.close();
+    await consuming;
+    await adapter.close();
+  });
+
+  it("preserves cancellation when a native steer starts before its idle accumulator exists", async () => {
+    const { adapter, dependencies } = fixture({ continuationQuiescenceMs: 10 });
+    const fakeQuery = new FakeQuery();
+    let transport: ClaudeSdkTransport | undefined;
+    let writtenInput: AsyncIterator<SDKUserMessage> | undefined;
+    dependencies.createTransport = (input) => {
+      transport = new ClaudeSdkTransport({
+        ...input,
+        command: process.execPath,
+        closeTimeoutMs: 50,
+        queryFactory: ({ prompt }) => {
+          if (typeof prompt === "string") throw new Error("Expected streaming input");
+          writtenInput = prompt[Symbol.asyncIterator]();
+          return fakeQuery as unknown as Query;
+        },
+      });
+      return transport;
+    };
+    const session = await openSession(adapter);
+    const outputs: HarnessOutput[] = [];
+    const consuming = (async () => {
+      for await (const output of session.outputs) outputs.push(output);
+    })();
+    const completed = (turnId: string) =>
+      outputs.find(
+        (output) =>
+          output.kind === "event" &&
+          output.event.type === "turn.completed" &&
+          output.event.turnId === turnId,
+      );
+    try {
+      await session.execute(textTurn("turn-1"));
+      if (!writtenInput) throw new Error("SDK streaming input was not created");
+      await writtenInput.next();
+      fakeQuery.push({
+        type: "system",
+        subtype: "init",
+        capabilities: ["msg_lifecycle_v1"],
+      } as unknown as SDKMessage);
+      fakeQuery.push({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "toolu_root", name: "Bash", input: { command: "sleep 1" } },
+          ],
+        },
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(transport?.canSteerActiveTurn()).toBe(true));
+      const steered = session.execute({
+        type: "turn.steer",
+        turnId: hostTurnIdSchema.parse("turn-1"),
+        input: [{ type: "text", text: "steer then stop" }],
+      });
+      const steer = await writtenInput.next();
+      const messageId = steer.value?.uuid;
+      expect(messageId).toBeTruthy();
+      fakeQuery.push({
+        type: "command_lifecycle",
+        command_uuid: messageId,
+        state: "queued",
+      } as unknown as SDKMessage);
+      await expect(steered).resolves.toEqual({ ok: true, value: { accepted: true } });
+      await session.execute({ type: "turn.cancel", turnId: hostTurnIdSchema.parse("turn-1") });
+      expect(fakeQuery.interrupt).toHaveBeenCalledOnce();
+      fakeQuery.push({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        terminal_reason: "aborted_tools",
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(transport?.canSteerActiveTurn()).toBe(true));
+      expect(completed("turn-1")).toBeUndefined();
+      await expect(session.execute(textTurn("turn-2"))).resolves.toMatchObject({
+        ok: false,
+        error: { code: "sessionBusy" },
+      });
+
+      // This receipt is the first idle frame: its takeover callback interrupts before
+      // the consume loop would normally create the continuation's accumulator.
+      fakeQuery.push({
+        type: "command_lifecycle",
+        command_uuid: messageId,
+        state: "started",
+      } as unknown as SDKMessage);
+      await vi.waitFor(() => expect(fakeQuery.interrupt).toHaveBeenCalledTimes(2));
+      fakeQuery.push({ type: "system", subtype: "init" } as unknown as SDKMessage);
+      fakeQuery.push({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        terminal_reason: "aborted_streaming",
+      } as unknown as SDKMessage);
+      await vi.waitFor(() =>
+        expect(completed("turn-1")).toMatchObject({
+          event: { outcome: { status: "cancelled" } },
+        }),
+      );
+      await expect(session.execute(textTurn("turn-2"))).resolves.toMatchObject({ ok: true });
+      fakeQuery.push({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        terminal_reason: "completed",
+      } as unknown as SDKMessage);
+      await vi.waitFor(() =>
+        expect(completed("turn-2")).toMatchObject({
+          event: { outcome: { status: "succeeded" } },
+        }),
+      );
+      expect(
+        outputs.some(
+          (output) => output.kind === "event" && output.event.type === "turn.autonomous.started",
+        ),
+      ).toBe(false);
+    } finally {
+      await session.close();
+      await consuming;
+      await adapter.close();
+    }
+  });
+
   it("omits Auto when no runtime Model explicitly supports it", async () => {
     const { adapter, dependencies } = fixture();
     vi.mocked(dependencies.createInspector).mockReturnValueOnce({
@@ -1434,6 +2263,50 @@ describe("Claude Code HarnessAdapter", () => {
     });
     expect(dependencies.createInspector).toHaveBeenCalledTimes(4);
     expect(close).toHaveBeenCalledTimes(4);
+
+    // Explicit refresh: true bypasses an in-flight inspection instead of reusing it.
+    const inFlightPending = deferred<{
+      models: Array<{ value: string; displayName: string }>;
+      canSelectModel: boolean;
+      canSelectPermissionMode: boolean;
+    }>();
+    dependencies.createInspector
+      .mockReturnValueOnce({
+        inspect: () => inFlightPending.promise,
+        close,
+      })
+      .mockReturnValueOnce({
+        inspect: async () => ({
+          models: [
+            { value: "default", displayName: "Default" },
+            { value: "claude-sonnet-4-6", displayName: "Sonnet 4.6" },
+          ],
+          canSelectModel: true,
+          canSelectPermissionMode: true,
+        }),
+        close,
+      });
+    const staleInFlight = adapter.inspect({ cwd: "/refresh-in-flight" });
+    const forcedRefresh = adapter.inspect({ cwd: "/refresh-in-flight", refresh: true });
+    expect(dependencies.createInspector).toHaveBeenCalledTimes(6);
+    await expect(forcedRefresh).resolves.toMatchObject({
+      status: "ready",
+      catalog: {
+        models: expect.arrayContaining([expect.objectContaining({ label: "Sonnet 4.6" })]),
+      },
+    });
+    inFlightPending.resolve({
+      models: [{ value: "default", displayName: "Default" }],
+      canSelectModel: true,
+      canSelectPermissionMode: true,
+    });
+    await staleInFlight;
+    await expect(adapter.inspect({ cwd: "/refresh-in-flight" })).resolves.toMatchObject({
+      status: "ready",
+      catalog: {
+        models: expect.arrayContaining([expect.objectContaining({ label: "Sonnet 4.6" })]),
+      },
+    });
   });
 
   it("reports a missing installation without starting a Transport", async () => {
@@ -1520,69 +2393,96 @@ describe("Claude Code HarnessAdapter", () => {
     });
   });
 
-  it("reads and resumes Native history without starting a Transport until the next Turn", async () => {
-    const { adapter, dependencies, history, transports } = fixture();
-    const sourceRef = nativeSessionRefSchema.parse({
-      harnessId: "claude-code",
-      nativeSessionId: "source-session",
-      formatVersion: 1,
-    });
-    history.push(
-      {
-        type: "user",
-        uuid: "source-user",
-        session_id: "source-session",
-        message: { role: "user", content: "source prompt" },
-      },
-      {
-        type: "assistant",
-        uuid: "source-assistant",
-        session_id: "source-session",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "source response" }],
-          stop_reason: "end_turn",
+  it.each([false, true])(
+    "reads and resumes Native history without starting a Transport until the next Turn (steered=%s)",
+    async (steered) => {
+      const { adapter, dependencies, history, transports } = fixture();
+      const sourceRef = nativeSessionRefSchema.parse({
+        harnessId: "claude-code",
+        nativeSessionId: "source-session",
+        formatVersion: 1,
+      });
+      history.push(
+        {
+          type: "user",
+          uuid: "source-user",
+          session_id: "source-session",
+          message: { role: "user", content: "source prompt" },
         },
-      },
-    );
-
-    const opened = await adapter.open({ kind: "resume", cwd: "/synthetic", nativeRef: sourceRef });
-    if (!opened.ok) throw new Error(opened.error.message);
-    expect(opened.value.initialState).toEqual({ nativeRef: sourceRef });
-    await expect(opened.value.readSnapshot()).resolves.toMatchObject({
-      ok: true,
-      value: {
-        turns: [
-          {
-            nativeTurnRef: { nativeTurnKey: "source-user" },
-            input: [{ type: "text", text: "source prompt" }],
-            items: [{ item: { type: "agentMessage", text: "source response" } }],
+        ...(steered
+          ? [queuedCommand("source-attachment", "sdk-steer", "source steer", "source-session")]
+          : []),
+        {
+          type: "assistant",
+          uuid: "source-assistant",
+          session_id: "source-session",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "source response" }],
+            stop_reason: "end_turn",
           },
-        ],
-      },
-    });
-    expect(dependencies.createTransport).not.toHaveBeenCalled();
+        },
+      );
 
-    const iterator = opened.value.outputs[Symbol.asyncIterator]();
-    await expect(opened.value.execute(textTurn("continued"))).resolves.toMatchObject({ ok: true });
-    expect(dependencies.createTransport).toHaveBeenCalledWith(
-      expect.objectContaining({
-        cwd: path.resolve("/synthetic"),
-        sessionId: "source-session",
-        openMode: "resume",
-      }),
-    );
-    expect(await nextEvent(iterator)).toMatchObject({
-      type: "session.state.changed",
-      state: { nativeRef: sourceRef },
-    });
-    expect((await nextEvent(iterator)).type).toBe("turn.started");
-    expect((await nextEvent(iterator)).type).toBe("item.started");
-    transports[0]?.finish({ status: "succeeded" });
-    await nextEvent(iterator);
-    await nextEvent(iterator);
-    await opened.value.close();
-  });
+      const opened = await adapter.open({
+        kind: "resume",
+        cwd: "/synthetic",
+        nativeRef: sourceRef,
+        knownTurnRefs: [nativeTurnRefSchema.parse({ ...sourceRef, nativeTurnKey: "source-user" })],
+      });
+      if (!opened.ok) throw new Error(opened.error.message);
+      expect(opened.value.initialState).toEqual({ nativeRef: sourceRef });
+      await expect(opened.value.readSnapshot()).resolves.toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            {
+              nativeTurnRef: { nativeTurnKey: "source-user" },
+              checkpoint: { checkpointId: "source-assistant" },
+              input: [{ type: "text", text: "source prompt" }],
+              items: [
+                ...(steered
+                  ? [
+                      {
+                        item: {
+                          type: "userMessage",
+                          itemId: "source-attachment",
+                          input: [{ text: "source steer" }],
+                        },
+                      },
+                    ]
+                  : []),
+                { item: { type: "agentMessage", text: "source response" } },
+              ],
+            },
+          ],
+        },
+      });
+      expect(dependencies.createTransport).not.toHaveBeenCalled();
+
+      const iterator = opened.value.outputs[Symbol.asyncIterator]();
+      await expect(opened.value.execute(textTurn("continued"))).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(dependencies.createTransport).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: path.resolve("/synthetic"),
+          sessionId: "source-session",
+          openMode: "resume",
+        }),
+      );
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.state.changed",
+        state: { nativeRef: sourceRef },
+      });
+      expect((await nextEvent(iterator)).type).toBe("turn.started");
+      expect((await nextEvent(iterator)).type).toBe("item.started");
+      transports[0]?.finish({ status: "succeeded" });
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      await opened.value.close();
+    },
+  );
 
   it("defers resumed Query startup until the next Turn and applies the final configuration", async () => {
     const { adapter, dependencies, transports } = fixture();
@@ -2155,6 +3055,119 @@ describe("Claude Code HarnessAdapter", () => {
     await session.close();
   });
 
+  it.each([false, true])(
+    "adds signed narration as commentary before the answer (complete-only: %s)",
+    async (completeOnly) => {
+      const { adapter, history, transports } = fixture();
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+
+      await session.execute(textTurn("narration-commentary"));
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      const liveStarted = await nextEvent(iterator);
+      if (liveStarted.type !== "item.started" || liveStarted.item.type !== "agentMessage") {
+        throw new Error("Claude live Agent Message did not start");
+      }
+      const transport = transports[0];
+      const nativeTurnKey = transport?.turns[0]?.userMessageId;
+      if (!transport || !nativeTurnKey) throw new Error("Fake Claude Turn did not start");
+
+      const narrationId = "native-message:thinking:0";
+      if (!completeOnly) {
+        transport.reasoning(narrationId, "Checking the files");
+        expect(await nextEvent(iterator)).toMatchObject({
+          type: "item.started",
+          item: { type: "reasoning" },
+        });
+        expect(await nextEvent(iterator)).toMatchObject({
+          type: "item.updated",
+          update: { type: "text.append", text: "Checking the files" },
+        });
+        transport.completeReasoning(narrationId);
+        expect(await nextEvent(iterator)).toMatchObject({
+          type: "item.completed",
+          snapshot: { item: { type: "reasoning", text: "Checking the files" } },
+        });
+      }
+      transport.event({
+        type: "narration.completed",
+        messageId: narrationId,
+        text: "Checking the files first.",
+        ...(completeOnly ? { completeOnly: true } : {}),
+      });
+      await nextEvent(iterator);
+      const narration = await nextEvent(iterator);
+      expect(narration).toMatchObject({
+        type: "item.completed",
+        snapshot: {
+          item: {
+            type: "agentMessage",
+            itemId: liveStarted.item.itemId,
+            text: "Checking the files first.",
+            phase: "commentary",
+          },
+          outcome: { status: "succeeded" },
+        },
+      });
+
+      const reasoningId = "native-message:thinking:1";
+      transport.reasoning(reasoningId, "One more thought");
+      const answer = await nextEvent(iterator);
+      if (answer.type !== "item.started" || answer.item.type !== "agentMessage") {
+        throw new Error("Claude live answer did not start");
+      }
+      expect(answer.item.itemId).not.toBe(liveStarted.item.itemId);
+      expect(answer.item).not.toHaveProperty("phase");
+      const reasoning = await nextEvent(iterator);
+      if (reasoning.type !== "item.started" || reasoning.item.type !== "reasoning") {
+        throw new Error("Claude ordinary Reasoning did not start");
+      }
+      transport.completeReasoning(reasoningId);
+      transport.delta("The answer.", "native-message");
+      transport.finish({ status: "succeeded" });
+      while ((await nextEvent(iterator)).type !== "turn.completed") {
+        // Wait for the live Turn to settle before reading history.
+      }
+
+      history.push(
+        {
+          type: "user",
+          uuid: nativeTurnKey,
+          session_id: transport.sessionId,
+          message: { role: "user", content: "narration-commentary" },
+        },
+        {
+          type: "assistant",
+          uuid: "native-assistant",
+          session_id: transport.sessionId,
+          message: {
+            id: "native-message",
+            role: "assistant",
+            content: [
+              {
+                type: "thinking",
+                thinking: "Checking the files first.",
+                signature: "Eg0KC0IJbmFycmF0aW9u",
+              },
+              { type: "thinking", thinking: "One more thought" },
+              { type: "text", text: "The answer." },
+            ],
+            stop_reason: "end_turn",
+          },
+        },
+      );
+      const snapshot = await session.readSnapshot();
+      if (!snapshot.ok) throw new Error(snapshot.error.message);
+      expect(snapshot.value.turns[0]?.items.map(({ item }) => item)).toEqual([
+        { ...liveStarted.item, phase: "commentary", text: "Checking the files first." },
+        { ...reasoning.item, text: "One more thought" },
+        { ...answer.item, text: "The answer." },
+      ]);
+      await session.close();
+    },
+  );
+
   it("uses one Item identity for a live response and its native history snapshot", async () => {
     const { adapter, history, transports } = fixture();
     const session = await openSession(adapter);
@@ -2543,6 +3556,103 @@ describe("Claude Code HarnessAdapter", () => {
     }
   });
 
+  it("confirms persisted queued input by its source identity", async () => {
+    const { adapter, transports, history } = fixture();
+    const session = await openSession(adapter);
+    try {
+      await session.execute(textTurn("queued-history"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake Claude transport was not created");
+      const sent = transport.turns[0];
+      if (!sent) throw new Error("Fake Claude Turn was not submitted");
+      transport.event({ type: "message.completed", messageId: "answer", checkpointId: "answer" });
+      transport.finish({ status: "succeeded" });
+      await Promise.resolve();
+      history.push(
+        {
+          type: "user",
+          uuid: "root-input",
+          session_id: transport.sessionId,
+          message: { role: "user", content: "original request" },
+        },
+        queuedCommand(
+          "queued-attachment",
+          sent.userMessageId,
+          "queued-history",
+          transport.sessionId,
+        ),
+        {
+          type: "assistant",
+          uuid: "answer",
+          session_id: transport.sessionId,
+          message: { role: "assistant", content: "done" },
+        },
+      );
+      await expect(session.readSnapshot()).resolves.toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            {
+              items: expect.arrayContaining([
+                {
+                  item: {
+                    type: "userMessage",
+                    itemId: "queued-attachment",
+                    input: [{ type: "text", text: "queued-history" }],
+                  },
+                  outcome: { status: "succeeded" },
+                },
+              ]),
+            },
+          ],
+        },
+      });
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("separates history read failures from malformed queued input", async () => {
+    const { adapter, dependencies, transports, history } = fixture();
+    const session = await openSession(adapter);
+    try {
+      await session.execute(textTurn("malformed-queued-history"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake Claude transport was not created");
+      transport.event({ type: "message.completed", messageId: "answer", checkpointId: "answer" });
+      transport.finish({ status: "succeeded" });
+      await Promise.resolve();
+      vi.mocked(dependencies.readSessionMessages).mockRejectedValueOnce(
+        new Error("synthetic read failure"),
+      );
+      await expect(session.readSnapshot()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "nativeFailure", retryable: true },
+      });
+      history.push(
+        {
+          type: "user",
+          uuid: "root-input",
+          session_id: transport.sessionId,
+          message: { role: "user", content: "original request" },
+        },
+        queuedCommand("queued-attachment", "", "queued-history", transport.sessionId),
+        {
+          type: "assistant",
+          uuid: "answer",
+          session_id: transport.sessionId,
+          message: { role: "assistant", content: "done" },
+        },
+      );
+      await expect(session.readSnapshot()).resolves.toMatchObject({
+        ok: false,
+        error: { code: "protocolError", retryable: false },
+      });
+    } finally {
+      await adapter.close();
+    }
+  });
+
   it("projects automatic Compaction and defers Usage refresh until Turn completion", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -2818,6 +3928,134 @@ describe("Claude Code HarnessAdapter", () => {
     await session.close();
   });
 
+  it("projects Claude MCP tools and WebSearch as MCP and web search Items", async () => {
+    const { adapter, transports } = fixture();
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+
+    await session.execute(textTurn("tools"));
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+
+    transport.event({
+      type: "tool.started",
+      callId: "mcp-1",
+      toolName: "mcp__docs__search__v2",
+      arguments: { q: "codex" },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: {
+        type: "mcpToolCall",
+        server: "docs",
+        tool: "search__v2",
+        arguments: { q: "codex" },
+      },
+    });
+    transport.event({
+      type: "tool.completed",
+      callId: "mcp-1",
+      toolName: "mcp__docs__search__v2",
+      outputText: "server unavailable",
+      isError: true,
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: {
+          type: "mcpToolCall",
+          output: { content: [{ type: "text", text: "server unavailable" }] },
+          durationMs: expect.any(Number),
+        },
+        outcome: { status: "failed", error: { code: "nativeFailure" } },
+      },
+    });
+
+    // A reported server whose Tool-name segment contains `__` decides the split.
+    transport.event({ type: "segment.started", mcpServers: ["team..docs"] });
+    transport.event({
+      type: "tool.started",
+      callId: "mcp-2",
+      toolName: "mcp__team__docs__search",
+      arguments: {},
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "mcpToolCall", server: "team__docs", tool: "search" },
+    });
+    transport.event({
+      type: "tool.completed",
+      callId: "mcp-2",
+      toolName: "mcp__team__docs__search",
+      outputText: "found",
+      isError: false,
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: { item: { type: "mcpToolCall", server: "team__docs", tool: "search" } },
+    });
+
+    transport.event({
+      type: "tool.started",
+      callId: "search-1",
+      toolName: "WebSearch",
+      arguments: { query: "codex app server" },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "webSearch", query: "codex app server" },
+    });
+    transport.event({
+      type: "tool.completed",
+      callId: "search-1",
+      toolName: "WebSearch",
+      outputText: "Web search results",
+      isError: false,
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: {
+          type: "webSearch",
+          query: "codex app server",
+          output: { content: [{ type: "text", text: "Web search results" }] },
+        },
+        outcome: { status: "succeeded" },
+      },
+    });
+
+    transport.event({
+      type: "tool.started",
+      callId: "monitor-1",
+      toolName: "Monitor",
+      arguments: { command: "tail -f log", description: "log events" },
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.started",
+      item: { type: "toolExecution", toolName: "Monitor" },
+    });
+    transport.event({
+      type: "tool.completed",
+      callId: "monitor-1",
+      toolName: "Monitor",
+      outputText: "Monitor started",
+      isError: false,
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: { type: "toolExecution", toolName: "Monitor" },
+        outcome: { status: "succeeded" },
+      },
+    });
+
+    transport.finish({ status: "succeeded" });
+    await session.close();
+  });
+
   it("projects Claude Task tools as accumulated Todo snapshots", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -2885,6 +4123,71 @@ describe("Claude Code HarnessAdapter", () => {
           type: "toolExecution",
           toolName: "Todo",
           arguments: { todos: [{ id: "1", content: "Run tests", status: "in_progress" }] },
+        },
+      },
+    });
+
+    transport.finish({ status: "succeeded" });
+    await nextEvent(iterator);
+    await session.close();
+  });
+
+  it("continues a resumed Session's Claude task list from its history", async () => {
+    const { adapter, history, transports } = fixture();
+    const sourceRef = nativeSessionRefSchema.parse({
+      harnessId: "claude-code",
+      nativeSessionId: "tasks-session",
+      formatVersion: 1,
+    });
+    const record = (type: "user" | "assistant", uuid: string, content: unknown) => ({
+      type,
+      uuid,
+      session_id: "tasks-session",
+      message: { role: type, content },
+    });
+    history.push(
+      record("user", "user-1", "plan"),
+      record("assistant", "create", [
+        { type: "tool_use", id: "create-1", name: "TaskCreate", input: { subject: "Write code" } },
+      ]),
+      {
+        ...record("user", "create-result", [
+          { type: "tool_result", tool_use_id: "create-1", content: "Task #1 created" },
+        ]),
+        toolUseResult: { task: { id: "1", subject: "Write code" } },
+      },
+    );
+    const opened = await adapter.open({ kind: "resume", cwd: "/synthetic", nativeRef: sourceRef });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const session = opened.value;
+    expect((await session.readSnapshot()).ok).toBe(true);
+
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute(textTurn("continue"));
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+    transport.event({
+      type: "tool.started",
+      callId: "update-1",
+      toolName: "TaskUpdate",
+      arguments: { taskId: "1", status: "in_progress" },
+    });
+    await nextEvent(iterator);
+    transport.event({
+      type: "tool.completed",
+      callId: "update-1",
+      toolName: "TaskUpdate",
+      isError: false,
+    });
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "item.completed",
+      snapshot: {
+        item: {
+          toolName: "Todo",
+          arguments: { todos: [{ id: "1", content: "Write code", status: "in_progress" }] },
         },
       },
     });
@@ -5448,9 +6751,10 @@ describe("Claude Code HarnessAdapter", () => {
     await session.close();
   });
 
-  it("applies a create-time alias lazily and publishes the configured Model before the Turn", async () => {
+  it("applies a create-time Model lazily and publishes the exact native ID before the Turn", async () => {
     const { adapter, dependencies, transports } = fixture();
-    const selected = encodeClaudeModelRef("sonnet");
+    const id = " provider/模型 [1m] & (test) ";
+    const selected = encodeClaudeModelRef(id);
     const thinkingOptionId = harnessThinkingOptionIdSchema.parse("max");
     const opened = await adapter.open({
       kind: "create",
@@ -5466,7 +6770,7 @@ describe("Claude Code HarnessAdapter", () => {
     await expect(session.execute(textTurn("selected-first"))).resolves.toMatchObject({ ok: true });
     expect(dependencies.createTransport).toHaveBeenCalledWith(
       expect.objectContaining({
-        model: "sonnet",
+        model: id,
         openMode: "create",
         thinkingOptionId: "max",
       }),
@@ -5510,7 +6814,7 @@ describe("Claude Code HarnessAdapter", () => {
     });
     expect(aliasState).not.toHaveProperty("state.resolvedModelLabel");
     await expect(selectingAlias).resolves.toEqual({ ok: true, value: { completed: true } });
-    expect(transport.setModel).toHaveBeenLastCalledWith("sonnet");
+    expect(transport.setModel).toHaveBeenLastCalledWith("sonnet", "auto");
 
     const resetting = session.execute({ type: "model.select", model: CLAUDE_DEFAULT_MODEL_REF });
     const defaultState = await nextEvent(iterator);
@@ -5520,9 +6824,248 @@ describe("Claude Code HarnessAdapter", () => {
     });
     expect(defaultState).not.toHaveProperty("state.resolvedModelLabel");
     await expect(resetting).resolves.toEqual({ ok: true, value: { completed: true } });
-    expect(transport.setModel).toHaveBeenLastCalledWith(undefined);
+    expect(transport.setModel).toHaveBeenLastCalledWith(undefined, "auto");
     expect(transport.getContextUsage).toHaveBeenCalledTimes(contextReadsBeforeSelection);
     await session.close();
+  });
+
+  it("resumes a stored Fable alias using the latest catalog Model and its Thinking options", async () => {
+    const { adapter, dependencies, transports } = fixture();
+    const cwd = "/synthetic";
+    const currentId = "claude-fable-5-2";
+    dependencies.createInspector = () => ({
+      close: async () => undefined,
+      inspect: async () => ({
+        canSelectModel: true,
+        canSelectPermissionMode: true,
+        models: [
+          {
+            value: "claude-fable-5",
+            displayName: "Fable 5",
+            supportedEffortLevels: ["low", "medium", "high"],
+            supportsThinkingOff: false,
+          },
+          {
+            value: "claude-fable-5-1",
+            displayName: "Fable 5.1",
+            supportedEffortLevels: ["low", "medium", "high", "xhigh"],
+            supportsThinkingOff: false,
+          },
+          {
+            value: currentId,
+            displayName: "Fable 5.2",
+            supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+            supportsThinkingOff: false,
+          },
+        ],
+      }),
+    });
+    const inspection = await adapter.inspect({ cwd });
+    if (inspection.status !== "ready" || !inspection.catalog) throw new Error("Missing catalog");
+    const model = adapter.normalizeStoredModelRef(
+      encodeClaudeModelRef("claude-model-v1.ZmFibGU"), // Base64url of the saved native ID `fable`.
+      inspection.catalog,
+    );
+    if (model?.id !== currentId) throw new Error("Stored Fable alias did not resolve");
+
+    const opened = await adapter.open({
+      kind: "resume",
+      cwd,
+      model,
+      nativeRef: nativeSessionRefSchema.parse({
+        harnessId: "claude-code",
+        nativeSessionId: "restored-fable-session",
+        formatVersion: 1,
+      }),
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const session = opened.value;
+    const events = session.outputs[Symbol.asyncIterator]();
+    await expect(
+      session.execute({
+        type: "thinking.select",
+        thinkingOptionId: harnessThinkingOptionIdSchema.parse("max"),
+      }),
+    ).resolves.toMatchObject({ ok: true });
+    const optionIds = ["auto", "low", "medium", "high", "xhigh", "max", "ultracode"];
+    await expect(nextEvent(events)).resolves.toMatchObject({
+      type: "session.state.changed",
+      state: {
+        effectiveModel: model,
+        effectiveThinkingOptionId: "max",
+        availableThinkingOptions: optionIds.map((id) => ({ id })),
+      },
+    });
+    await expect(session.execute(textTurn("restored-fable"))).resolves.toMatchObject({ ok: true });
+    expect(dependencies.createTransport).toHaveBeenCalledWith(
+      expect.objectContaining({ openMode: "resume", model: currentId, thinkingOptionId: "max" }),
+    );
+    expect(transports[0]?.turns.map(({ text }) => text)).toEqual(["restored-fable"]);
+    transports[0]?.finish({ status: "succeeded" });
+    await session.close();
+  });
+
+  it("fits Thinking to the selected Model's catalog options", async () => {
+    const { adapter, dependencies, transports } = fixture();
+    await adapter.inspect({ cwd: "/synthetic" });
+    const sonnet = encodeClaudeModelRef("sonnet");
+    const xhigh = harnessThinkingOptionIdSchema.parse("xhigh");
+
+    // A requested effort the Model does not list never reaches Claude Code.
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: "/synthetic",
+      model: sonnet,
+      thinkingOptionId: xhigh,
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const session = opened.value;
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await expect(
+      session.execute({ type: "thinking.select", thinkingOptionId: xhigh }),
+    ).resolves.toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+    await session.execute(textTurn("fitted"));
+    expect(dependencies.createTransport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "sonnet", thinkingOptionId: "high" }),
+    );
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+    transport.finish({ status: "succeeded" });
+
+    await expect(
+      session.execute({ type: "model.select", model: CLAUDE_DEFAULT_MODEL_REF }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      session.execute({ type: "thinking.select", thinkingOptionId: xhigh }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(transport.setThinkingOption).toHaveBeenLastCalledWith("xhigh");
+
+    await expect(session.execute({ type: "model.select", model: sonnet })).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(transport.setModel).toHaveBeenLastCalledWith("sonnet", "high");
+    const nextState = async (matches: (state: HarnessSessionState) => boolean) => {
+      for (;;) {
+        const event = await nextEvent(iterator);
+        if (event.type === "session.state.changed" && matches(event.state)) return event.state;
+      }
+    };
+    await nextState(({ effectiveThinkingOptionId }) => effectiveThinkingOptionId === "xhigh");
+    await expect(
+      nextState(({ effectiveModel }) => effectiveModel?.id === sonnet.id),
+    ).resolves.toMatchObject({
+      effectiveThinkingOptionId: "high",
+      availableThinkingOptions: [{ id: "off" }, { id: "auto" }, { id: "low" }, { id: "high" }],
+    });
+    await session.close();
+  });
+
+  it("fits Thinking to the catalog of the Session's own folder", async () => {
+    const { adapter, dependencies } = fixture();
+    const createInspector = dependencies.createInspector;
+    dependencies.createInspector = (input) => {
+      const inspector = createInspector(input);
+      if (input.cwd !== path.resolve("/other")) return inspector;
+      return {
+        ...inspector,
+        inspect: async () => ({
+          ...(await inspector.inspect()),
+          models: [{ value: "sonnet", displayName: "Sonnet", supportedEffortLevels: ["xhigh"] }],
+        }),
+      };
+    };
+    const sonnet = encodeClaudeModelRef("sonnet");
+    const xhigh = harnessThinkingOptionIdSchema.parse("xhigh");
+    const openIn = async (cwd: string) => {
+      const opened = await adapter.open({
+        kind: "create",
+        cwd,
+        model: sonnet,
+        thinkingOptionId: xhigh,
+      });
+      if (!opened.ok) throw new Error(opened.error.message);
+      return opened.value;
+    };
+
+    await adapter.inspect({ cwd: "/synthetic" });
+    await adapter.inspect({ cwd: "/other" });
+    await adapter.inspect();
+    const synthetic = await openIn("/synthetic");
+    const other = await openIn("/other");
+    await synthetic.execute(textTurn("synthetic"));
+    await other.execute(textTurn("other"));
+    expect(vi.mocked(dependencies.createTransport).mock.calls.map(([input]) => input)).toEqual([
+      expect.objectContaining({ cwd: path.resolve("/synthetic"), thinkingOptionId: "high" }),
+      expect.objectContaining({ cwd: path.resolve("/other"), thinkingOptionId: "xhigh" }),
+    ]);
+    await synthetic.close();
+    await other.close();
+  });
+
+  it("refits Thinking when the catalog arrives after the Session opened", async () => {
+    const { adapter, dependencies } = fixture();
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: "/synthetic",
+      model: encodeClaudeModelRef("sonnet"),
+      thinkingOptionId: harnessThinkingOptionIdSchema.parse("xhigh"),
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const session = opened.value;
+
+    await adapter.inspect({ cwd: "/synthetic" });
+    // The stored choice now matches what is shown, so a later Model switch starts from it.
+    await expect(
+      session.execute({ type: "model.select", model: CLAUDE_DEFAULT_MODEL_REF }),
+    ).resolves.toMatchObject({ ok: true });
+    await session.execute(textTurn("refitted"));
+    expect(dependencies.createTransport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ thinkingOptionId: "high" }),
+    );
+    await session.close();
+  });
+
+  it("publishes catalog Thinking options even when the selected option stays valid", async () => {
+    const { adapter, dependencies } = fixture();
+    dependencies.createInspector = () => ({
+      close: async () => undefined,
+      inspect: async () => ({
+        canSelectModel: true,
+        canSelectPermissionMode: true,
+        models: [
+          {
+            value: "default",
+            displayName: "Default",
+            supportsThinkingOff: false,
+            supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+          },
+        ],
+      }),
+    });
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute({
+      type: "thinking.select",
+      thinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
+    });
+    await expect(nextEvent(iterator)).resolves.toMatchObject({
+      type: "session.state.changed",
+      state: {
+        effectiveThinkingOptionId: "high",
+        availableThinkingOptions: expect.arrayContaining([expect.objectContaining({ id: "off" })]),
+      },
+    });
+
+    await adapter.inspect({ cwd: "/synthetic" });
+    await session.close(); // A missing update fails immediately instead of waiting for a timeout.
+    const optionIds = ["auto", "low", "medium", "high", "xhigh", "max", "ultracode"];
+    await expect(nextEvent(iterator)).resolves.toMatchObject({
+      type: "session.state.changed",
+      state: {
+        effectiveThinkingOptionId: "high",
+        availableThinkingOptions: optionIds.map((id) => ({ id })),
+      },
+    });
   });
 
   it("dynamically switches Thinking on an Idle Query", async () => {
@@ -5553,7 +7096,7 @@ describe("Claude Code HarnessAdapter", () => {
     await session.close();
   });
 
-  it("uses auto Permission Mode for unattended delegation sessions", async () => {
+  it("uses bypass permissions for unattended delegation sessions", async () => {
     const { adapter, dependencies } = fixture();
     const opened = await adapter.open({
       kind: "create",
@@ -5564,8 +7107,34 @@ describe("Claude Code HarnessAdapter", () => {
 
     await opened.value.execute(textTurn("unattended"));
     expect(dependencies.createTransport).toHaveBeenCalledWith(
-      expect.objectContaining({ permissionMode: "auto" }),
+      expect.objectContaining({
+        permissionMode: "bypassPermissions",
+        allowDangerouslySkipPermissions: true,
+      }),
     );
+    await opened.value.close();
+  });
+
+  it("falls back to auto Permission Mode for unattended sessions when bypass is unavailable", async () => {
+    const { adapter, dependencies, transports } = fixture(
+      {},
+      { bypassPermissionsAvailable: false },
+    );
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: "/synthetic",
+      executionPolicy: "unattended-full-access",
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+
+    await opened.value.execute(textTurn("unattended-without-bypass"));
+    expect(dependencies.createTransport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        permissionMode: "auto",
+        allowDangerouslySkipPermissions: false,
+      }),
+    );
+    transports[0]?.finish({ status: "succeeded" });
     await opened.value.close();
   });
 
@@ -5872,7 +7441,7 @@ describe("Claude Code HarnessAdapter", () => {
     await expect(session.execute({ type: "model.select", model: alias })).resolves.toMatchObject({
       ok: true,
     });
-    expect(transport.setModel).toHaveBeenCalledWith("sonnet");
+    expect(transport.setModel).toHaveBeenCalledWith("sonnet", "auto");
     expect(await nextEvent(iterator)).toMatchObject({
       type: "session.state.changed",
       state: { effectiveModel: alias },
@@ -6033,63 +7602,376 @@ describe("Claude Code HarnessAdapter", () => {
     await session.close();
   });
 
-  it("projects Context from the Result's context window without an exact refresh", async () => {
+  it.each([500_000, 1_000_000])(
+    "uses the effective %i-token Session window instead of Result capacity",
+    async (maxTokens) => {
+      const { adapter, transports } = fixture();
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+
+      await session.execute(textTurn("result-context"));
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake Claude transport was not created");
+
+      transport.event({
+        type: "message.completed",
+        messageId: "assistant-1",
+        lastRequestUsage: {
+          requestId: "request-1",
+          model: "claude-sonnet-4-6",
+          inputTokens: 10,
+          outputTokens: 5,
+          cacheCreationInputTokens: 20,
+          cacheReadInputTokens: 70_000,
+        },
+      });
+      const estimate = await nextEvent(iterator);
+      expect(estimate).toMatchObject({ type: "session.usage.changed" });
+      expect(estimate).not.toHaveProperty("usage.contextWindowTokens");
+      transport.contextUsage = { usedTokens: 70_000, maxTokens, model: "claude-sonnet-4-6" };
+
+      transport.event({
+        type: "usage.result",
+        modelUsage: [
+          {
+            model: "claude-haiku-4-5",
+            inputTokens: 900_000,
+            outputTokens: 1,
+            promptTokens: 900_000,
+            contextWindowTokens: 200_000,
+          },
+          {
+            model: "claude-sonnet-4-6",
+            inputTokens: 10,
+            outputTokens: 5,
+            promptTokens: 70_030,
+            contextWindowTokens: 1_000_000,
+          },
+        ],
+      });
+      const resultUsage = await nextEvent(iterator);
+      expect(resultUsage).toMatchObject({ type: "session.usage.changed" });
+      expect(resultUsage).not.toHaveProperty("usage.contextWindowTokens");
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { contextUsedTokens: 70_030, contextWindowTokens: maxTokens },
+      });
+      expect(transport.getContextUsage).toHaveBeenCalledExactlyOnceWith("summary");
+
+      // A full refresh is not skipped just because the summary succeeded.
+      transport.contextUsage = { usedTokens: 80_000, maxTokens, model: "claude-sonnet-4-6" };
+      await session.refreshUsage?.();
+      expect(transport.getContextUsage).toHaveBeenLastCalledWith("full");
+      expect(await nextEvent(iterator)).toMatchObject({
+        usage: { contextUsedTokens: 80_000, contextWindowTokens: maxTokens },
+      });
+      transport.finish({ status: "succeeded" });
+      for (;;) {
+        if ((await nextEvent(iterator)).type === "turn.completed") break;
+      }
+      await session.close();
+    },
+  );
+
+  it("does not publish Result capacity when a summary fails or block Turn completion", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
     const iterator = session.outputs[Symbol.asyncIterator]();
-
-    await session.execute(textTurn("result-context"));
+    await session.execute(textTurn("context-summary-failure"));
     await nextEvent(iterator);
     await nextEvent(iterator);
     await nextEvent(iterator);
     const transport = transports[0];
     if (!transport) throw new Error("Fake Claude transport was not created");
-
+    const pending = deferred<ClaudeTransportContextUsage | null>();
+    transport.getContextUsage.mockImplementationOnce(() => pending.promise);
     transport.event({
       type: "message.completed",
       messageId: "assistant-1",
       lastRequestUsage: {
-        requestId: "request-1",
-        model: "claude-sonnet-4-6",
         inputTokens: 10,
         outputTokens: 5,
-        cacheCreationInputTokens: 20,
+        cacheCreationInputTokens: 0,
         cacheReadInputTokens: 70_000,
+      },
+    });
+    await nextEvent(iterator);
+    transport.event({
+      type: "usage.result",
+      modelUsage: [
+        {
+          model: "claude-opus-4-6",
+          inputTokens: 10,
+          outputTokens: 5,
+          contextWindowTokens: 1_000_000,
+        },
+      ],
+    });
+    transport.finish({ status: "succeeded" });
+    for (;;) {
+      const event = await nextEvent(iterator);
+      expect(event).not.toHaveProperty("usage.contextWindowTokens");
+      if (event.type === "turn.completed") break;
+    }
+    expect(transport.getContextUsage).toHaveBeenCalledExactlyOnceWith("summary");
+    pending.resolve(null);
+    // A failed summary does not cool down the explicit full refresh.
+    transport.contextUsage = { usedTokens: 80_000, maxTokens: 500_000, model: "claude-opus-4-6" };
+    await session.refreshUsage?.();
+    expect(transport.getContextUsage).toHaveBeenLastCalledWith("full");
+    expect(await nextEvent(iterator)).toMatchObject({
+      usage: { contextUsedTokens: 80_000, contextWindowTokens: 500_000 },
+    });
+    await session.close();
+  });
+
+  it("queries native context summary mid-turn on a resumed Session and cools down summary failures without blocking full refresh", async () => {
+    const { adapter, history, transports } = fixture();
+    history.push({
+      type: "assistant",
+      request_id: "prior-req-1",
+      uuid: "prior-assistant-1",
+      session_id: "resumed-context-session",
+      parent_tool_use_id: null,
+      provider: "firstParty",
+      message: {
+        id: "prior-msg-1",
+        model: "claude-opus-5-5",
+        usage: {
+          input_tokens: 1_000,
+          output_tokens: 200,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 80_000,
+        },
+      },
+    });
+    const opened = await adapter.open({
+      kind: "resume",
+      cwd: "/synthetic",
+      nativeRef: nativeSessionRefSchema.parse({
+        harnessId: "claude-code",
+        nativeSessionId: "resumed-context-session",
+        formatVersion: 1,
+      }),
+    });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const session = opened.value;
+    const iterator = session.outputs[Symbol.asyncIterator]();
+
+    await session.execute(textTurn("resumed-mid-turn"));
+    for (;;) {
+      const event = await nextEvent(iterator);
+      if (event.type === "item.started") break;
+    }
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+    transport.contextUsage = {
+      usedTokens: 90_000,
+      maxTokens: 1_000_000,
+      model: "claude-opus-5-5",
+    };
+
+    // First live request on a resumed Session triggers lightweight summary lookup mid-turn.
+    transport.event({
+      type: "message.completed",
+      messageId: "assistant-resumed-1",
+      lastRequestUsage: {
+        requestId: "resumed-req-1",
+        model: "claude-opus-5-5",
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheCreationInputTokens: 900,
+        cacheReadInputTokens: 119_000,
       },
     });
     const estimate = await nextEvent(iterator);
     expect(estimate).toMatchObject({ type: "session.usage.changed" });
     expect(estimate).not.toHaveProperty("usage.contextWindowTokens");
+    expect(await nextEvent(iterator)).toMatchObject({
+      type: "session.usage.changed",
+      observedForTurnId: "resumed-mid-turn",
+      usage: { contextUsedTokens: 120_000, contextWindowTokens: 1_000_000 },
+    });
+    expect(transport.getContextUsage).toHaveBeenCalledExactlyOnceWith("summary");
 
+    // Subsequent live requests update contextUsedTokens locally without re-querying getContextUsage.
     transport.event({
-      type: "usage.result",
-      modelUsage: [
-        {
-          model: "claude-haiku-4-5",
-          inputTokens: 900_000,
-          outputTokens: 1,
-          promptTokens: 900_000,
-          contextWindowTokens: 200_000,
-        },
-        {
-          model: "claude-sonnet-4-6",
-          inputTokens: 10,
-          outputTokens: 5,
-          promptTokens: 70_030,
-          contextWindowTokens: 1_000_000,
-        },
-      ],
+      type: "message.completed",
+      messageId: "assistant-resumed-2",
+      lastRequestUsage: {
+        requestId: "resumed-req-2",
+        model: "claude-opus-5-5",
+        inputTokens: 200,
+        outputTokens: 80,
+        cacheCreationInputTokens: 800,
+        cacheReadInputTokens: 134_000,
+      },
     });
     expect(await nextEvent(iterator)).toMatchObject({
       type: "session.usage.changed",
-      usage: { contextUsedTokens: 70_030, contextWindowTokens: 1_000_000 },
+      observedForTurnId: "resumed-mid-turn",
+      usage: { contextUsedTokens: 135_000, contextWindowTokens: 1_000_000 },
     });
+    expect(transport.getContextUsage).toHaveBeenCalledTimes(1);
+
     transport.finish({ status: "succeeded" });
     for (;;) {
       if ((await nextEvent(iterator)).type === "turn.completed") break;
     }
-    expect(transport.getContextUsage).not.toHaveBeenCalled();
     await session.close();
+
+    // A failed mid-turn summary cools down repeated automatic summaries without blocking explicit refreshUsage().
+    const failing = fixture();
+    const failingOpened = await failing.adapter.open({
+      kind: "resume",
+      cwd: "/synthetic",
+      nativeRef: nativeSessionRefSchema.parse({
+        harnessId: "claude-code",
+        nativeSessionId: "resumed-failing-summary",
+        formatVersion: 1,
+      }),
+    });
+    if (!failingOpened.ok) throw new Error(failingOpened.error.message);
+    const failingSession = failingOpened.value;
+    const failingIterator = failingSession.outputs[Symbol.asyncIterator]();
+    await failingSession.execute(textTurn("resumed-summary-cooldown"));
+    for (;;) {
+      const event = await nextEvent(failingIterator);
+      if (event.type === "item.started") break;
+    }
+    const failingTransport = failing.transports[0];
+    if (!failingTransport) throw new Error("Fake Claude transport was not created");
+    failingTransport.getContextUsage.mockResolvedValueOnce(null);
+
+    failingTransport.event({
+      type: "message.completed",
+      messageId: "assistant-fail-1",
+      lastRequestUsage: {
+        requestId: "fail-req-1",
+        inputTokens: 50,
+        outputTokens: 10,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 9_950,
+      },
+    });
+    await nextEvent(failingIterator);
+    await vi.waitFor(() => {
+      expect(failingTransport.getContextUsage).toHaveBeenCalledExactlyOnceWith("summary");
+    });
+
+    // Second request within cooldown must not spam summary calls.
+    failingTransport.event({
+      type: "message.completed",
+      messageId: "assistant-fail-2",
+      lastRequestUsage: {
+        requestId: "fail-req-2",
+        inputTokens: 50,
+        outputTokens: 10,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 19_950,
+      },
+    });
+    await nextEvent(failingIterator);
+    await Promise.resolve();
+    expect(failingTransport.getContextUsage).toHaveBeenCalledTimes(1);
+
+    // Explicit full refresh still runs immediately despite summary failure cooldown.
+    failingTransport.contextUsage = {
+      usedTokens: 25_000,
+      maxTokens: 200_000,
+      model: "claude-opus-5-5",
+    };
+    await failingSession.refreshUsage?.();
+    expect(failingTransport.getContextUsage).toHaveBeenLastCalledWith("full");
+    expect(await nextEvent(failingIterator)).toMatchObject({
+      usage: { contextUsedTokens: 25_000, contextWindowTokens: 200_000 },
+    });
+
+    failingTransport.finish({ status: "succeeded" });
+    for (;;) {
+      if ((await nextEvent(failingIterator)).type === "turn.completed") break;
+    }
+
+    // Starting a new Turn resets the summary failure cooldown immediately (<5s).
+    const resetFixture = fixture();
+    const resetOpened = await resetFixture.adapter.open({
+      kind: "resume",
+      cwd: "/synthetic",
+      nativeRef: nativeSessionRefSchema.parse({
+        harnessId: "claude-code",
+        nativeSessionId: "resumed-summary-turn-reset",
+        formatVersion: 1,
+      }),
+    });
+    if (!resetOpened.ok) throw new Error(resetOpened.error.message);
+    const resetSession = resetOpened.value;
+    const resetIterator = resetSession.outputs[Symbol.asyncIterator]();
+    await resetSession.execute(textTurn("resumed-turn-1"));
+    for (;;) {
+      const event = await nextEvent(resetIterator);
+      if (event.type === "item.started") break;
+    }
+    const resetTransport = resetFixture.transports[0];
+    if (!resetTransport) throw new Error("Fake Claude transport was not created");
+    resetTransport.getContextUsage.mockResolvedValueOnce(null);
+    resetTransport.event({
+      type: "message.completed",
+      messageId: "assistant-turn1",
+      lastRequestUsage: {
+        requestId: "turn1-req-1",
+        inputTokens: 50,
+        outputTokens: 10,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 9_950,
+      },
+    });
+    await nextEvent(resetIterator);
+    await vi.waitFor(() => {
+      expect(resetTransport.getContextUsage).toHaveBeenCalledTimes(1);
+    });
+    resetTransport.finish({ status: "succeeded" });
+    for (;;) {
+      if ((await nextEvent(resetIterator)).type === "turn.completed") break;
+    }
+
+    resetTransport.contextUsage = {
+      usedTokens: 40_000,
+      maxTokens: 1_000_000,
+      model: "claude-opus-5-5",
+    };
+    await resetSession.execute(textTurn("resumed-turn-2"));
+    for (;;) {
+      const event = await nextEvent(resetIterator);
+      if (event.type === "item.started") break;
+    }
+    resetTransport.event({
+      type: "message.completed",
+      messageId: "assistant-turn2",
+      lastRequestUsage: {
+        requestId: "turn2-req-1",
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 49_900,
+      },
+    });
+    await nextEvent(resetIterator);
+    expect(await nextEvent(resetIterator)).toMatchObject({
+      type: "session.usage.changed",
+      observedForTurnId: "resumed-turn-2",
+      usage: { contextUsedTokens: 50_000, contextWindowTokens: 1_000_000 },
+    });
+    expect(resetTransport.getContextUsage).toHaveBeenCalledTimes(2);
+    expect(resetTransport.getContextUsage).toHaveBeenLastCalledWith("summary");
+    resetTransport.finish({ status: "succeeded" });
+    for (;;) {
+      if ((await nextEvent(resetIterator)).type === "turn.completed") break;
+    }
+    await resetSession.close();
+    await failingSession.close();
   });
 
   it("keeps passive Usage isolated across concurrent Claude Sessions", async () => {
@@ -6354,6 +8236,41 @@ describe("Claude Code HarnessAdapter", () => {
     await session.close();
   });
 
+  it.each(["plan-limit replacement", "usage result"])(
+    "publishes identical %s usage for each Turn",
+    async (source) => {
+      const { adapter, transports } = fixture();
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+
+      try {
+        for (const [index, turnId] of ["usage-first", "usage-second"].entries()) {
+          await session.execute(textTurn(turnId));
+          for (let event = 0; event < (index === 0 ? 3 : 2); event += 1) await nextEvent(iterator);
+          const transport = transports.at(-1);
+          if (!transport) throw new Error("Fake Claude transport was not created");
+          if (source === "plan-limit replacement") {
+            session.replacePlanLimit({ fiveHour: { utilizationPercent: 45 } });
+          } else {
+            transport.event({
+              type: "usage.result",
+              modelUsage: [{ model: "claude-sonnet-4-6", inputTokens: 10, outputTokens: 2 }],
+            });
+          }
+          transport.finish({ status: "succeeded" });
+          expect(await nextEvent(iterator)).toMatchObject({
+            type: "session.usage.changed",
+            observedForTurnId: turnId,
+          });
+          expect((await nextEvent(iterator)).type).toBe("item.completed");
+          expect((await nextEvent(iterator)).type).toBe("turn.completed");
+        }
+      } finally {
+        await adapter.close();
+      }
+    },
+  );
+
   it("publishes a Claude.ai five-hour plan window and preserves it across a later seven-day window", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -6495,6 +8412,922 @@ describe("Claude Code HarnessAdapter", () => {
   it("has no plan usage on the Adapter before any rate-limit event is observed", () => {
     const { adapter } = fixture();
     expect(adapter.credits()).toBeNull();
+  });
+
+  it("seeds the credits cache from an account inspection so a restarted chat can show quota without a new message", async () => {
+    const { adapter } = fixture({}, { accountCreditsSupported: true });
+    expect(adapter.credits()).toBeNull();
+    await expect(adapter.inspectAccount()).resolves.toEqual({
+      credits: { usedPercent: 10, periodType: "five_hour" },
+    });
+    expect(adapter.credits()).toEqual({ usedPercent: 10, periodType: "five_hour" });
+  });
+
+  it("refreshCredits inspects the account and returns the seeded snapshot", async () => {
+    const { adapter } = fixture({}, { accountCreditsSupported: true });
+    await expect(adapter.refreshCredits()).resolves.toEqual({
+      usedPercent: 10,
+      periodType: "five_hour",
+    });
+    expect(adapter.credits()).toEqual({ usedPercent: 10, periodType: "five_hour" });
+  });
+
+  it("seeds credits at most once via refreshCredits, relies on passive pushes afterward, and keeps inspectAccount fresh", async () => {
+    const { adapter, dependencies, transports } = fixture({}, { accountCreditsSupported: true });
+    const responses = [
+      { credits: { usedPercent: 10, periodType: "five_hour" as const } },
+      { credits: { usedPercent: 20, periodType: "five_hour" as const } },
+    ];
+    let inspectCalls = 0;
+    const createInspector = dependencies.createInspector;
+    dependencies.createInspector = (input) => ({
+      ...createInspector(input),
+      inspectAccount: async () => responses[inspectCalls++] ?? null,
+    });
+    try {
+      await expect(adapter.refreshCredits()).resolves.toEqual({
+        usedPercent: 10,
+        periodType: "five_hour",
+      });
+      expect(inspectCalls).toBe(1);
+
+      // Subsequent runtime refreshCredits calls reuse cached credits without spawning a probe.
+      await expect(adapter.refreshCredits()).resolves.toEqual({
+        usedPercent: 10,
+        periodType: "five_hour",
+      });
+      expect(inspectCalls).toBe(1);
+
+      // Explicit Settings inspection still probes live account credits.
+      await expect(adapter.inspectAccount()).resolves.toEqual({
+        credits: { usedPercent: 20, periodType: "five_hour" },
+      });
+      expect(inspectCalls).toBe(2);
+      expect(adapter.credits()).toEqual({ usedPercent: 20, periodType: "five_hour" });
+
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      await session.execute(textTurn("passive-plan-limit-push"));
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake Claude transport was not created");
+
+      // Single-window passive push updates credits without re-arming active probes.
+      transport.planLimit({ fiveHour: { utilizationPercent: 46 } });
+      await nextEvent(iterator);
+
+      await expect(adapter.refreshCredits()).resolves.toEqual({
+        usedPercent: 46,
+        periodType: "five_hour",
+      });
+      expect(inspectCalls).toBe(2);
+
+      transport.finish({ status: "succeeded" });
+      await session.close();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("does not re-probe via refreshCredits after an empty cold-start inspection or a prior passive push", async () => {
+    const { adapter, dependencies } = fixture({}, { accountCreditsSupported: true });
+    let inspectCalls = 0;
+    const createInspector = dependencies.createInspector;
+    dependencies.createInspector = (input) => ({
+      ...createInspector(input),
+      inspectAccount: async () => {
+        inspectCalls += 1;
+        return inspectCalls === 1
+          ? null
+          : { credits: { usedPercent: 15, periodType: "five_hour" as const } };
+      },
+    });
+    try {
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(inspectCalls).toBe(1);
+
+      // Explicit inspection still refreshes and seeds cache.
+      await expect(adapter.inspectAccount()).resolves.toEqual({
+        credits: { usedPercent: 15, periodType: "five_hour" },
+      });
+      expect(inspectCalls).toBe(2);
+    } finally {
+      await adapter.close();
+    }
+
+    // If a live session already received a passive push, refreshCredits skips cold-start probing.
+    const passive = fixture({}, { accountCreditsSupported: true });
+    let passiveInspectCalls = 0;
+    const baseInspector = passive.dependencies.createInspector;
+    passive.dependencies.createInspector = (input) => ({
+      ...baseInspector(input),
+      inspectAccount: async () => {
+        passiveInspectCalls += 1;
+        return null;
+      },
+    });
+    try {
+      const session = await openSession(passive.adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      await session.execute(textTurn("passive-before-refresh"));
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      passive.transports[0]?.planLimit({ fiveHour: { utilizationPercent: 33 } });
+      await nextEvent(iterator);
+
+      await expect(passive.adapter.refreshCredits()).resolves.toEqual({
+        usedPercent: 33,
+        periodType: "five_hour",
+      });
+      expect(passiveInspectCalls).toBe(0);
+
+      passive.transports[0]?.finish({ status: "succeeded" });
+      await session.close();
+    } finally {
+      await passive.adapter.close();
+    }
+  });
+
+  it("keeps a previously observed weekly window when inspection only returns the five-hour window", async () => {
+    const { adapter, transports } = fixture({}, { accountCreditsSupported: true });
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute(textTurn("inspect-partial-windows"));
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+
+    transport.planLimit({
+      fiveHour: { utilizationPercent: 44 },
+      sevenDay: { utilizationPercent: 18 },
+    });
+    expect(await nextEvent(iterator)).toEqual({
+      type: "session.usage.changed",
+      observedForTurnId: "inspect-partial-windows",
+      usage: { planFiveHourUsedPercent: 44, planSevenDayUsedPercent: 18 },
+    });
+    await adapter.inspectAccount();
+    expect(adapter.credits()).toEqual({
+      usedPercent: 10,
+      periodType: "five_hour",
+      productUsage: [{ product: "7-day window", periodType: "seven_day", usagePercent: 18 }],
+    });
+    expect(await nextEvent(iterator)).toEqual({
+      type: "session.usage.changed",
+      observedForTurnId: "inspect-partial-windows",
+      usage: { planFiveHourUsedPercent: 10, planSevenDayUsedPercent: 18 },
+    });
+    transport.finish({ status: "succeeded" });
+    await session.close();
+  });
+
+  it("does not let a slower account inspection overwrite a native plan-limit push", async () => {
+    const { adapter, dependencies, transports } = fixture({}, { accountCreditsSupported: true });
+    const accountResult = deferred<{ credits: { usedPercent: number; periodType: "five_hour" } }>();
+    const createInspector = dependencies.createInspector;
+    dependencies.createInspector = (input) => ({
+      ...createInspector(input),
+      inspectAccount: () => accountResult.promise,
+    });
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    await session.execute(textTurn("inspect-race"));
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    await nextEvent(iterator);
+    const transport = transports[0];
+    if (!transport) throw new Error("Fake Claude transport was not created");
+
+    const inspection = adapter.inspectAccount();
+    transport.planLimit({ fiveHour: { utilizationPercent: 44 } });
+    await nextEvent(iterator);
+    accountResult.resolve({ credits: { usedPercent: 10, periodType: "five_hour" } });
+    await expect(inspection).resolves.toEqual({
+      credits: { usedPercent: 10, periodType: "five_hour" },
+    });
+    expect(adapter.credits()).toEqual({ usedPercent: 44, periodType: "five_hour" });
+    transport.finish({ status: "succeeded" });
+    await session.close();
+  });
+
+  it("uses custom Provider quota without spawning Claude CLI and throttles composer refreshes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, dependencies } = fixture({}, { accountCreditsSupported: true });
+      const firstCredits = {
+        usedPercent: 12,
+        periodType: "five_hour" as const,
+        resetsAt: "2026-12-02T05:20:00Z",
+        productUsage: [
+          {
+            product: "7-day window",
+            periodType: "seven_day" as const,
+            usagePercent: 13,
+            resetsAt: "2026-12-05T07:00:00Z",
+          },
+          {
+            product: "Fable · 7-day",
+            periodType: "seven_day" as const,
+            scope: { id: "Fable", label: "Fable" },
+            usagePercent: 0,
+            resetsAt: "2026-12-05T07:00:00Z",
+          },
+        ],
+      };
+      const updatedCredits = { ...firstCredits, usedPercent: 18 };
+      const responses = [
+        [
+          { label: "TEAM · #1", plan: "Max 5x", credits: firstCredits },
+          {
+            label: "TEAM · #2",
+            plan: "Max 20x",
+            credits: { usedPercent: 5, periodType: "five_hour" as const },
+          },
+        ],
+        [{ label: "TEAM · #1", plan: "Max 5x", credits: updatedCredits }],
+        [],
+        [
+          {
+            label: "TEAM · #1",
+            plan: "Max 5x",
+            credits: { usedPercent: 22, periodType: "five_hour" as const },
+          },
+        ],
+      ];
+      let calls = 0;
+      dependencies.inspectCustomProviderAccounts = vi.fn(async () => responses[calls++] ?? []);
+
+      await expect(adapter.inspectAccounts()).resolves.toEqual(responses[0]);
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+      expect(adapter.credits()).toEqual(firstCredits);
+      expect(adapter.balance()).toBeNull();
+
+      // Within the 60s cooldown window, refreshCredits reuses the cached snapshot.
+      await expect(adapter.refreshCredits()).resolves.toEqual(firstCredits);
+      expect(calls).toBe(1);
+
+      // After the cooldown expires, refreshCredits fetches updated custom Provider quota via HTTP.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual(updatedCredits);
+      expect(calls).toBe(2);
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+      // A failed or empty refresh clears stale credits without spawning Claude CLI, and recovers later.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(adapter.credits()).toBeNull();
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual({
+        usedPercent: 22,
+        periodType: "five_hour",
+      });
+      await adapter.close();
+      expect(adapter.credits()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("exposes custom Provider prepaid balance and falls back to native SDK when custom Provider returns none", async () => {
+    const { adapter, dependencies } = fixture({}, { accountCreditsSupported: true });
+    dependencies.inspectCustomProviderAccounts = vi
+      .fn()
+      .mockResolvedValueOnce([
+        { label: "WALLET", balance: { amount: 42.5, currency: "USD", label: "WALLET" } },
+      ])
+      .mockResolvedValueOnce([]);
+
+    await expect(adapter.refreshBalance()).resolves.toEqual({
+      amount: 42.5,
+      currency: "USD",
+      label: "WALLET",
+    });
+    expect(adapter.credits()).toBeNull();
+    expect(adapter.balance()).toEqual({ amount: 42.5, currency: "USD", label: "WALLET" });
+    expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+    // When custom Provider stops returning accounts, explicit inspection falls back to native SDK.
+    await expect(adapter.inspectAccount()).resolves.toEqual({
+      credits: { usedPercent: 10, periodType: "five_hour" },
+    });
+    expect(dependencies.createInspector).toHaveBeenCalledOnce();
+    expect(adapter.balance()).toBeNull();
+    expect(adapter.credits()).toEqual({ usedPercent: 10, periodType: "five_hour" });
+    await adapter.close();
+  });
+
+  it("does not let an older concurrent custom Provider refresh overwrite a newer inspection", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, dependencies } = fixture({}, { accountCreditsSupported: true });
+      const olderRefresh =
+        deferred<
+          readonly { label: string; credits: { usedPercent: number; periodType: "five_hour" } }[]
+        >();
+      const newerInspection =
+        deferred<
+          readonly { label: string; credits: { usedPercent: number; periodType: "five_hour" } }[]
+        >();
+      let call = 0;
+      dependencies.inspectCustomProviderAccounts = vi.fn(() => {
+        call += 1;
+        if (call === 1) {
+          return Promise.resolve([
+            { label: "TEAM", credits: { usedPercent: 12, periodType: "five_hour" as const } },
+          ]);
+        }
+        return call === 2 ? olderRefresh.promise : newerInspection.promise;
+      });
+
+      await adapter.inspectAccounts();
+      expect(adapter.credits()).toEqual({ usedPercent: 12, periodType: "five_hour" });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      const refreshTask = adapter.refreshCredits();
+      const inspectTask = adapter.inspectAccounts();
+
+      newerInspection.resolve([
+        { label: "TEAM", credits: { usedPercent: 22, periodType: "five_hour" } },
+      ]);
+      await inspectTask;
+      expect(adapter.credits()).toEqual({ usedPercent: 22, periodType: "five_hour" });
+
+      olderRefresh.resolve([
+        { label: "TEAM", credits: { usedPercent: 18, periodType: "five_hour" } },
+      ]);
+      await refreshTask;
+      expect(adapter.credits()).toEqual({ usedPercent: 22, periodType: "five_hour" });
+      await adapter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears published custom plan windows on open sessions when custom Provider quota disappears", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, dependencies, transports } = fixture({}, { accountCreditsSupported: true });
+      dependencies.inspectCustomProviderAccounts = vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            label: "TEAM",
+            credits: {
+              usedPercent: 12,
+              periodType: "five_hour" as const,
+              productUsage: [
+                { product: "7-day window", periodType: "seven_day" as const, usagePercent: 13 },
+              ],
+            },
+          },
+        ])
+        .mockResolvedValueOnce([]);
+
+      const session = await openSession(adapter);
+      const planOnlySession = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      const planOnlyIterator = planOnlySession.outputs[Symbol.asyncIterator]();
+      await session.execute(textTurn("clear-custom-plan"));
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      const transport = transports[0];
+      if (!transport) throw new Error("Fake Claude transport was not created");
+
+      transport.event({
+        type: "usage.result",
+        modelUsage: [{ model: "claude-opus-5-5", inputTokens: 100, outputTokens: 20 }],
+      });
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { inputTokens: 100, outputTokens: 20 },
+      });
+
+      await adapter.inspectAccounts();
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: {
+          inputTokens: 100,
+          outputTokens: 20,
+          planFiveHourUsedPercent: 12,
+          planSevenDayUsedPercent: 13,
+        },
+      });
+      expect(await nextEvent(planOnlyIterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 12, planSevenDayUsedPercent: 13 },
+      });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      const cleared = await nextEvent(iterator);
+      expect(cleared).toMatchObject({
+        type: "session.usage.changed",
+        usage: { inputTokens: 100, outputTokens: 20 },
+      });
+      if (cleared.type !== "session.usage.changed" || !cleared.usage) {
+        throw new Error("Expected non-null usage event");
+      }
+      expect(cleared.usage.planFiveHourUsedPercent).toBeUndefined();
+      expect(cleared.usage.planSevenDayUsedPercent).toBeUndefined();
+      // A session whose snapshot only held plan windows emits usage: null to revoke it.
+      expect(await nextEvent(planOnlyIterator)).toEqual({
+        type: "session.usage.changed",
+        usage: null,
+      });
+
+      // Subsequent usage updates do not re-emit cleared custom plan windows.
+      transport.event({
+        type: "usage.result",
+        modelUsage: [{ model: "claude-opus-5-5", inputTokens: 150, outputTokens: 30 }],
+      });
+      const subsequent = await nextEvent(iterator);
+      expect(subsequent).toMatchObject({
+        type: "session.usage.changed",
+        usage: { inputTokens: 150, outputTokens: 30 },
+      });
+      if (subsequent.type !== "session.usage.changed" || !subsequent.usage) {
+        throw new Error("Expected non-null usage event");
+      }
+      expect(subsequent.usage.planFiveHourUsedPercent).toBeUndefined();
+      expect(subsequent.usage.planSevenDayUsedPercent).toBeUndefined();
+
+      // Re-seed custom 5h + 7d windows, then switch to a native single-window push:
+      // the custom 7d window must be replaced, while later native pushes merge normally.
+      dependencies.inspectCustomProviderAccounts = vi.fn(async () => [
+        {
+          label: "TEAM",
+          credits: {
+            usedPercent: 12,
+            periodType: "five_hour" as const,
+            productUsage: [
+              { product: "7-day window", periodType: "seven_day" as const, usagePercent: 13 },
+            ],
+          },
+        },
+      ]);
+      await adapter.inspectAccounts();
+      await nextEvent(iterator);
+      await nextEvent(planOnlyIterator);
+
+      transport.planLimit({ fiveHour: { utilizationPercent: 44 } });
+      const switched = await nextEvent(iterator);
+      if (switched.type !== "session.usage.changed" || !switched.usage) {
+        throw new Error("Expected switched usage event");
+      }
+      expect(switched.usage.planFiveHourUsedPercent).toBe(44);
+      expect(switched.usage.planSevenDayUsedPercent).toBeUndefined();
+      const switchedPeer = await nextEvent(planOnlyIterator);
+      if (switchedPeer.type !== "session.usage.changed" || !switchedPeer.usage) {
+        throw new Error("Expected switched peer usage event");
+      }
+      expect(switchedPeer.usage.planFiveHourUsedPercent).toBe(44);
+      expect(switchedPeer.usage.planSevenDayUsedPercent).toBeUndefined();
+
+      transport.planLimit({ sevenDay: { utilizationPercent: 20 } });
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 44, planSevenDayUsedPercent: 20 },
+      });
+
+      transport.finish({ status: "succeeded" });
+      await planOnlySession.close();
+      await session.close();
+      await adapter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries cold-start custom Provider quota with exponential backoff without latching #creditsSeeded or spawning Claude CLI", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, dependencies } = fixture({}, { accountCreditsSupported: true });
+      const recoveredCredits = { usedPercent: 18, periodType: "five_hour" as const };
+      let calls = 0;
+      dependencies.probeCustomProviderAccounts = vi.fn(async () => {
+        calls += 1;
+        if (calls <= 3) return { status: "transientError" as const, accounts: [] as const };
+        return {
+          status: "ready" as const,
+          accounts: [{ label: "TEAM", plan: "Max 5x", credits: recoveredCredits }],
+        };
+      });
+
+      // Failure #1 -> 15s backoff.
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(calls).toBe(1);
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(calls).toBe(1);
+
+      // Failure #2 at +15s -> 30s backoff.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(calls).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(25_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(calls).toBe(2);
+
+      // Failure #3 at +30s -> 60s capped backoff.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(calls).toBe(3);
+
+      await vi.advanceTimersByTimeAsync(50_000);
+      await expect(adapter.refreshCredits()).resolves.toBeNull();
+      expect(calls).toBe(3);
+
+      // Recovery at +60s succeeds without ever spawning Claude CLI.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual(recoveredCredits);
+      expect(calls).toBe(4);
+      expect(adapter.credits()).toEqual(recoveredCredits);
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+      await adapter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to native SDK only when unconfigured, skips native SDK on confirmed empty custom Provider, and preserves prepaid balance across transient failures", async () => {
+    vi.useFakeTimers();
+    try {
+      const unconfigured = fixture({}, { accountCreditsSupported: true });
+      unconfigured.dependencies.probeCustomProviderAccounts = vi.fn(async () => ({
+        status: "unconfigured" as const,
+        accounts: [] as const,
+      }));
+      await expect(unconfigured.adapter.refreshCredits()).resolves.toEqual({
+        usedPercent: 10,
+        periodType: "five_hour",
+      });
+      expect(unconfigured.dependencies.createInspector).toHaveBeenCalledOnce();
+      await unconfigured.adapter.close();
+
+      const confirmedEmpty = fixture({}, { accountCreditsSupported: true });
+      confirmedEmpty.dependencies.probeCustomProviderAccounts = vi.fn(async () => ({
+        status: "empty" as const,
+        accounts: [] as const,
+      }));
+      await expect(confirmedEmpty.adapter.refreshCredits()).resolves.toBeNull();
+      await expect(confirmedEmpty.adapter.inspectAccounts()).resolves.toEqual([]);
+      expect(confirmedEmpty.adapter.credits()).toBeNull();
+      expect(confirmedEmpty.dependencies.createInspector).not.toHaveBeenCalled();
+      await confirmedEmpty.adapter.close();
+
+      // Prepaid balance retries on cold-start transient failure and stays preserved on refresh failure.
+      const wallet = fixture({}, { accountCreditsSupported: true });
+      const initialBalance = { amount: 42.5, currency: "USD", label: "WALLET" };
+      const updatedBalance = { amount: 39.25, currency: "USD", label: "WALLET" };
+      const probe = vi
+        .fn()
+        .mockResolvedValueOnce({ status: "transientError" as const, accounts: [] as const })
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "WALLET", balance: initialBalance }],
+        })
+        .mockResolvedValueOnce({ status: "transientError" as const, accounts: [] as const })
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "WALLET", balance: updatedBalance }],
+        });
+      wallet.dependencies.probeCustomProviderAccounts = probe;
+
+      await expect(wallet.adapter.refreshBalance()).resolves.toBeNull();
+      expect(wallet.dependencies.createInspector).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(wallet.adapter.refreshBalance()).resolves.toEqual(initialBalance);
+      expect(wallet.adapter.balance()).toEqual(initialBalance);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(wallet.adapter.refreshBalance()).resolves.toEqual(initialBalance);
+      expect(wallet.adapter.balance()).toEqual(initialBalance);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(wallet.adapter.refreshBalance()).resolves.toEqual(updatedBalance);
+      expect(wallet.adapter.balance()).toEqual(updatedBalance);
+      expect(wallet.dependencies.createInspector).not.toHaveBeenCalled();
+
+      await wallet.adapter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves last-known-good custom Provider quota across transient refresh failures and retries after backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, dependencies, transports } = fixture({}, { accountCreditsSupported: true });
+      const initialCredits = {
+        usedPercent: 18,
+        periodType: "five_hour" as const,
+        productUsage: [
+          { product: "7-day window", periodType: "seven_day" as const, usagePercent: 25 },
+        ],
+      };
+      const updatedCredits = { ...initialCredits, usedPercent: 24 };
+      const probe = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "TEAM", credits: initialCredits }],
+        })
+        .mockResolvedValueOnce({ status: "transientError" as const, accounts: [] as const })
+        .mockResolvedValueOnce({ status: "transientError" as const, accounts: [] as const })
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "TEAM", credits: updatedCredits }],
+        });
+      dependencies.probeCustomProviderAccounts = probe;
+
+      const session = await openSession(adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      await session.execute(textTurn("preserve-custom-quota"));
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+
+      await expect(adapter.inspectAccounts()).resolves.toEqual([
+        { label: "TEAM", credits: initialCredits },
+      ]);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 18, planSevenDayUsedPercent: 25 },
+      });
+
+      // After 60s, a transient refresh error preserves cached credits and session plan windows.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual(initialCredits);
+      expect(adapter.credits()).toEqual(initialCredits);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+      // Within the 15s backoff window, refreshCredits reuses preserved credits without re-probing.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual(initialCredits);
+      expect(probe).toHaveBeenCalledTimes(2);
+
+      // Explicit inspectAccounts() during a transient outage returns [] to Settings without wiping Composer credits.
+      await expect(adapter.inspectAccounts()).resolves.toEqual([]);
+      expect(probe).toHaveBeenCalledTimes(3);
+      expect(adapter.credits()).toEqual(initialCredits);
+      expect(dependencies.createInspector).not.toHaveBeenCalled();
+
+      // Second consecutive transient failure backs off to 30s, then background refreshCredits recovers.
+      await vi.advanceTimersByTimeAsync(20_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual(initialCredits);
+      expect(probe).toHaveBeenCalledTimes(3);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(adapter.refreshCredits()).resolves.toEqual(updatedCredits);
+      expect(probe).toHaveBeenCalledTimes(4);
+      expect(adapter.credits()).toEqual(updatedCredits);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 24, planSevenDayUsedPercent: 25 },
+      });
+
+      transports[0]?.finish({ status: "succeeded" });
+      for (;;) {
+        if ((await nextEvent(iterator)).type === "turn.completed") break;
+      }
+      await session.close();
+      await adapter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears cached custom Provider credits and balance on transient failure when Provider identity changes", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Prepaid balance: switching from Key A to Key B while Key B returns 503 revokes A's balance.
+      const wallet = fixture({}, { accountCreditsSupported: true });
+      const keyABalance = { amount: 42, currency: "USD", label: "KEY-A" };
+      const keyBBalance = { amount: 99, currency: "USD", label: "KEY-B" };
+      wallet.dependencies.probeCustomProviderAccounts = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "KEY-A", balance: keyABalance }],
+          providerIdentity: "identity-a",
+        })
+        .mockResolvedValueOnce({
+          status: "transientError" as const,
+          accounts: [] as const,
+          providerIdentity: "identity-a",
+        })
+        .mockResolvedValueOnce({
+          status: "transientError" as const,
+          accounts: [] as const,
+          providerIdentity: "identity-b",
+        })
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "KEY-B", balance: keyBBalance }],
+          providerIdentity: "identity-b",
+        });
+
+      await expect(wallet.adapter.refreshBalance()).resolves.toEqual(keyABalance);
+      expect(wallet.adapter.balance()).toEqual(keyABalance);
+
+      // Same identity transient error preserves Key A's balance.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(wallet.adapter.refreshBalance()).resolves.toEqual(keyABalance);
+
+      // Switching to Key B on transient error revokes Key A's balance and resets backoff to 15s.
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(wallet.adapter.refreshBalance()).resolves.toBeNull();
+      expect(wallet.adapter.balance()).toBeNull();
+      expect(wallet.dependencies.createInspector).not.toHaveBeenCalled();
+
+      // Key B recovers after fresh 15s backoff (not 30s inherited from Key A).
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(wallet.adapter.refreshBalance()).resolves.toEqual(keyBBalance);
+      expect(wallet.adapter.balance()).toEqual(keyBBalance);
+      await wallet.adapter.close();
+
+      // 2. Seat credits + open sessions: explicit inspectAccounts() with a new identity revokes A's plan windows.
+      const seats = fixture({}, { accountCreditsSupported: true });
+      const keyACredits = { usedPercent: 18, periodType: "five_hour" as const };
+      const keyBCredits = { usedPercent: 5, periodType: "five_hour" as const };
+      seats.dependencies.probeCustomProviderAccounts = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "TEAM-A", credits: keyACredits }],
+          providerIdentity: "identity-a",
+        })
+        .mockResolvedValueOnce({
+          status: "transientError" as const,
+          accounts: [] as const,
+          providerIdentity: "identity-b",
+        })
+        .mockResolvedValueOnce({
+          status: "ready" as const,
+          accounts: [{ label: "TEAM-B", credits: keyBCredits }],
+          providerIdentity: "identity-b",
+        });
+
+      const session = await openSession(seats.adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+      await seats.adapter.inspectAccounts();
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 18 },
+      });
+
+      await expect(seats.adapter.inspectAccounts()).resolves.toEqual([]);
+      expect(seats.adapter.credits()).toBeNull();
+      expect(await nextEvent(iterator)).toEqual({
+        type: "session.usage.changed",
+        usage: null,
+      });
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(seats.adapter.refreshCredits()).resolves.toEqual(keyBCredits);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 5 },
+      });
+
+      await session.close();
+      await seats.adapter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips official account inspection for non-official ANTHROPIC_BASE_URL without compatible quota and preserves official or custom quota paths", async () => {
+    const configDir = await mkdtemp(path.join(tmpdir(), "claude-base-url-quota-"));
+    try {
+      // 1. Non-official local gateway returning 404 skips official inspector.inspectAccount().
+      const notFoundFetch = vi.fn<typeof fetch>(
+        async () => new Response("Not Found", { status: 404 }),
+      );
+      const localGateway = fixture({}, { accountCreditsSupported: true });
+      localGateway.dependencies.probeCustomProviderAccounts = (signal) =>
+        probeClaudeCustomProviderAccounts({
+          environment: {
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_BASE_URL: "http://127.0.0.1:8317",
+            ANTHROPIC_AUTH_TOKEN: "sk-local",
+          },
+          fetch: notFoundFetch,
+          ...(signal ? { signal } : {}),
+        });
+      await expect(localGateway.adapter.inspectAccounts()).resolves.toEqual([]);
+      await expect(localGateway.adapter.refreshCredits()).resolves.toBeNull();
+      expect(localGateway.adapter.credits()).toBeNull();
+      expect(localGateway.dependencies.createInspector).not.toHaveBeenCalled();
+      expect(notFoundFetch).toHaveBeenCalledTimes(2);
+      await localGateway.adapter.close();
+
+      // 2. Non-official relay with compatible quota endpoint returns custom quota and skips official inspector.
+      const compatibleFetch = vi.fn<typeof fetch>(async (url) => {
+        if (String(url).endsWith("/quota-api/seats")) {
+          return new Response(
+            JSON.stringify({
+              object: "key_seats",
+              name: "RELAY",
+              seats: [{ no: 1, tier: "Max 5x", w5h: { used: 0.35 } }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      });
+      const compatibleRelay = fixture({}, { accountCreditsSupported: true });
+      compatibleRelay.dependencies.probeCustomProviderAccounts = (signal) =>
+        probeClaudeCustomProviderAccounts({
+          environment: {
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_BASE_URL: "  https://relay.example.test/v1/  ",
+            ANTHROPIC_AUTH_TOKEN: "sk-relay",
+          },
+          fetch: compatibleFetch,
+          ...(signal ? { signal } : {}),
+        });
+      await expect(compatibleRelay.adapter.inspectAccounts()).resolves.toEqual([
+        {
+          label: "RELAY",
+          plan: "Max 5x",
+          credits: { usedPercent: 35, periodType: "five_hour" },
+        },
+      ]);
+      expect(compatibleRelay.dependencies.createInspector).not.toHaveBeenCalled();
+      await compatibleRelay.adapter.close();
+
+      // 3. Unset or official ANTHROPIC_BASE_URL probes official inspector, and switching settings.json
+      // to a non-official gateway without compatible quota clears stale official credits without probing again.
+      const switching = fixture({}, { accountCreditsSupported: true });
+      const switchingFetch = vi.fn<typeof fetch>(
+        async () => new Response("Not Found", { status: 404 }),
+      );
+      let currentEnv: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: configDir };
+      switching.dependencies.probeCustomProviderAccounts = (signal) =>
+        probeClaudeCustomProviderAccounts({
+          environment: currentEnv,
+          fetch: switchingFetch,
+          ...(signal ? { signal } : {}),
+        });
+      const session = await openSession(switching.adapter);
+      const iterator = session.outputs[Symbol.asyncIterator]();
+
+      await expect(switching.adapter.inspectAccount()).resolves.toEqual({
+        credits: { usedPercent: 10, periodType: "five_hour" },
+      });
+      expect(switching.dependencies.createInspector).toHaveBeenCalledTimes(1);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.usage.changed",
+        usage: { planFiveHourUsedPercent: 10 },
+      });
+
+      currentEnv = {
+        CLAUDE_CONFIG_DIR: configDir,
+        ANTHROPIC_BASE_URL: "  https://api.anthropic.com/  ",
+      };
+      await expect(switching.adapter.inspectAccount()).resolves.toEqual({
+        credits: { usedPercent: 10, periodType: "five_hour" },
+      });
+      expect(switching.dependencies.createInspector).toHaveBeenCalledTimes(2);
+      expect(switchingFetch).not.toHaveBeenCalled();
+
+      await writeFile(
+        path.join(configDir, "settings.json"),
+        JSON.stringify({
+          env: {
+            ANTHROPIC_BASE_URL: "http://127.0.0.1:8317/",
+          },
+        }),
+      );
+      await expect(switching.adapter.inspectAccounts()).resolves.toEqual([]);
+      expect(switching.adapter.credits()).toBeNull();
+      expect(switching.dependencies.createInspector).toHaveBeenCalledTimes(2);
+      expect(await nextEvent(iterator)).toEqual({
+        type: "session.usage.changed",
+        usage: null,
+      });
+
+      await session.close();
+      await switching.adapter.close();
+    } finally {
+      await rm(configDir, { recursive: true, force: true });
+    }
   });
 
   it("projects the five-hour window as the primary credits pill, with the seven-day window riding along", async () => {
@@ -6653,6 +9486,16 @@ describe("Claude Code HarnessAdapter", () => {
         type: "interaction.requested",
         request: { type: "planApproval", requestId: "exit-plan", plan },
       });
+      const planStarted = await nextEvent(iterator);
+      expect(planStarted).toMatchObject({
+        type: "item.started",
+        item: { type: "agentMessage", text: plan },
+      });
+      if (planStarted.type !== "item.started") throw new Error("Expected plan Item");
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "item.completed",
+        snapshot: { item: planStarted.item, outcome: { status: "succeeded" } },
+      });
       const interaction = await nextInteraction(iterator);
       expect(interaction).toMatchObject({
         type: "question",
@@ -6672,7 +9515,8 @@ describe("Claude Code HarnessAdapter", () => {
         ],
       });
       if (interaction.type !== "question") throw new Error("Expected a plan review Question");
-      expect(interaction.questions[0]?.prompt).toContain(plan);
+      expect(interaction.questions[0]?.prompt).not.toContain(plan);
+      expect(interaction.questions[0]?.prompt.length).toBeLessThan(300);
       expect(interaction.questions[0]?.prompt).toContain(
         "restore the permission mode used before planning",
       );
@@ -7330,7 +10174,62 @@ describe("Claude Code HarnessAdapter", () => {
     }
   });
 
-  it("retains a failed hard-cancel Transport and rejects reuse and confirmed close", async () => {
+  it("waits on the same native close after a Session close times out", async () => {
+    const { adapter, transports } = fixture({ closeTimeoutMs: 10 });
+    const session = await openSession(adapter);
+    await session.execute(textTurn("timed-out-close"));
+    const transport = transports[0];
+    if (!transport) throw new Error("Expected an active Transport");
+    const stopped = Promise.withResolvers<undefined>();
+    // An overlapping close would return success even though native cleanup is still pending.
+    transport.close.mockReturnValueOnce(stopped.promise).mockResolvedValue(undefined);
+    try {
+      await expect(session.close()).rejects.toThrow("could not stop safely");
+      await expect(session.close()).rejects.toThrow("could not stop safely");
+    } finally {
+      stopped.resolve(undefined);
+      await session.close();
+    }
+  });
+
+  it("bounds the Windows Session settle headroom by an explicit close timeout", async () => {
+    // Windows adds headroom over the shutdown budget so the Transport's own failure surfaces
+    // instead of a generic timeout. The headroom never exceeds the budget itself: a fixed 2s
+    // would swamp an explicit short timeout.
+    const original = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      const { adapter, transports } = fixture({ closeTimeoutMs: 20 });
+      const session = await openSession(adapter);
+      await session.execute(textTurn("windows-close-budget"));
+      const transport = transports[0];
+      if (!transport) throw new Error("Expected an active Transport");
+      const stopped = Promise.withResolvers<undefined>();
+      transport.close.mockReturnValue(stopped.promise);
+      vi.useFakeTimers();
+      const closing = session.close();
+      let settled = false;
+      void closing.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(39);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(closing).rejects.toThrow("Claude Code Session close timed out");
+      stopped.resolve(undefined);
+      await session.close();
+    } finally {
+      vi.useRealTimers();
+      if (original) Object.defineProperty(process, "platform", original);
+    }
+  });
+
+  it("retains a failed hard-cancel Transport and retries shutdown without allowing reuse", async () => {
     const { adapter, transports } = fixture({ cancelTimeoutMs: 10 });
     const session = await openSession(adapter);
     const events: HarnessOutput[] = [];
@@ -7350,6 +10249,16 @@ describe("Claude Code HarnessAdapter", () => {
     expect(
       events.some((output) => output.kind === "event" && output.event.type === "session.faulted"),
     ).toBe(true);
+
+    const rechecked = Promise.withResolvers<undefined>();
+    transport.close.mockReturnValue(rechecked.promise);
+    const confirmed = session.close();
+    expect(session.close()).toBe(confirmed);
+    await expect(session.execute(textTurn("still-unsafe"))).resolves.toMatchObject({ ok: false });
+    rechecked.resolve(undefined);
+    await expect(confirmed).resolves.toBeUndefined();
+    expect(session.close()).toBe(confirmed);
+    await expect(session.readSnapshot()).resolves.toMatchObject({ ok: false });
   });
 
   it("maps failed native results without faulting a reusable Session", async () => {
@@ -7371,6 +10280,62 @@ describe("Claude Code HarnessAdapter", () => {
       outcome: { status: "failed", error: { code: "authenticationRequired" } },
     });
     await expect(session.execute(textTurn("retry"))).resolves.toMatchObject({ ok: true });
+    transports[0]?.finish({ status: "succeeded" });
+    await session.close();
+  });
+
+  it("projects rate-limit, quota-exhausted (with resetsAt), and billing failures without faulting", async () => {
+    const { adapter, transports } = fixture();
+    const session = await openSession(adapter);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    const cases = [
+      {
+        terminal: { status: "failed" as const, kind: "rateLimited" as const },
+        expected: {
+          code: "rateLimited",
+          message: "Claude Code rate limit reached",
+          retryable: true,
+        },
+      },
+      {
+        terminal: {
+          status: "failed" as const,
+          kind: "quotaExhausted" as const,
+          resetsAtUnix: 1_787_674_200,
+        },
+        expected: {
+          code: "quotaExhausted",
+          message: "Claude Code usage limit reached (resets at 2026-08-25T16:10:00.000Z)",
+          retryable: true,
+          resetsAt: "2026-08-25T16:10:00.000Z",
+        },
+      },
+      {
+        terminal: { status: "failed" as const, kind: "billing" as const },
+        expected: {
+          code: "quotaExhausted",
+          message: "Claude Code billing or credit limit reached",
+          retryable: false,
+        },
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      await session.execute(textTurn(`limit-${index}`));
+      if (index === 0) await nextEvent(iterator);
+      await nextEvent(iterator);
+      await nextEvent(iterator);
+      transports[0]?.finish(entry.terminal);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "item.completed",
+        snapshot: { outcome: { status: "failed", error: entry.expected } },
+      });
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "turn.completed",
+        outcome: { status: "failed", error: entry.expected },
+      });
+    }
+    await expect(session.execute(textTurn("after-limits"))).resolves.toMatchObject({ ok: true });
     transports[0]?.finish({ status: "succeeded" });
     await session.close();
   });
@@ -7855,5 +10820,47 @@ describe("Claude Code Workflow runs", () => {
     });
     expect(outputs.some((event) => event.type === "item.started")).toBe(false);
     await session.close();
+  });
+
+  it("reads a persisted Claude Session snapshot cold without creating a transport", async () => {
+    const { adapter, dependencies, history } = fixture();
+    history.push(
+      {
+        type: "user",
+        uuid: "claude-u1",
+        session_id: "claude-cold-1",
+        message: { role: "user", content: "cold prompt" },
+      },
+      {
+        type: "assistant",
+        uuid: "claude-a1",
+        session_id: "claude-cold-1",
+        message: {
+          id: "msg-1",
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "cold claude reply" }],
+        },
+      },
+    );
+    const nativeRef = nativeSessionRefSchema.parse({
+      harnessId: "claude-code",
+      nativeSessionId: "claude-cold-1",
+      formatVersion: 1,
+    });
+    const result = await adapter.readSnapshot({ nativeRef, cwd: "/synthetic" });
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        turns: [{ nativeTurnRef: { nativeTurnKey: "claude-u1" } }],
+      },
+    });
+    expect(JSON.stringify(result)).toContain("cold claude reply");
+    expect(dependencies.createTransport).not.toHaveBeenCalled();
+    expect(dependencies.readSessionMessages).toHaveBeenCalledWith({
+      sessionId: "claude-cold-1",
+      cwd: "/synthetic",
+    });
+    await adapter.close();
   });
 });

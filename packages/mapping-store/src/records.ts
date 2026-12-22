@@ -1,10 +1,16 @@
 import {
+  persistedThreadUsageValuesSchema,
+  usageMeasurementsSchema,
+} from "@codexhost/shared-contracts";
+import {
+  HARNESS_TRANSPORT_MODEL_ID_MAX_LENGTH,
   harnessIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
   nativeCheckpointRefSchema,
   nativeSessionRefSchema,
   nativeTurnRefSchema,
+  threadRoleSnapshotSchema,
   type HarnessId,
   type HostThreadId,
   type HostTurnId,
@@ -23,15 +29,26 @@ const isoDateSchema = z.string().refine((value) => !Number.isNaN(Date.parse(valu
   message: "Timestamp must be an ISO date",
 });
 
-export const storedTurnMappingV1Schema = z
-  .object({
-    hostTurnId: hostTurnIdSchema,
-    nativeTurnRef: nativeTurnRefSchema,
-    nativeCheckpointRef: nativeCheckpointRefSchema.optional(),
-  })
-  .strict();
+export const storedTurnMappingV1Schema = z.object({
+  hostTurnId: hostTurnIdSchema,
+  nativeTurnRef: nativeTurnRefSchema,
+  nativeCheckpointRef: nativeCheckpointRefSchema.optional(),
+  /** Terminal result observed live. Execution failures are recorded in failedTurns. */
+  liveOutcome: z.enum(["succeeded", "cancelled"]).optional().catch(undefined),
+});
 
 export type StoredTurnMappingV1 = z.infer<typeof storedTurnMappingV1Schema>;
+
+export const storedTurnTimingV1Schema = z
+  .object({
+    startedAtMs: z.number().int().nonnegative(),
+    completedAtMs: z.number().int().nonnegative(),
+  })
+  .refine((value) => value.completedAtMs >= value.startedAtMs, {
+    message: "Turn completedAtMs must not precede startedAtMs",
+  });
+
+export type StoredTurnTimingV1 = z.infer<typeof storedTurnTimingV1Schema>;
 
 const storedGitInfoV1Schema = z
   .object({
@@ -40,6 +57,9 @@ const storedGitInfoV1Schema = z
     sha: nonBlankTextSchema.max(1_024).optional(),
   })
   .strict();
+
+/** At most this many `thread/inject_items` texts wait for the next Turn. */
+export const MAX_PENDING_INJECTED_TEXTS = 64;
 
 /** Fields owned by the Thread record file; Desktop metadata is stored separately. */
 const storedThreadCoreV1Shape = {
@@ -50,10 +70,13 @@ const storedThreadCoreV1Shape = {
   harnessId: harnessIdSchema,
   state: z.enum(["creating", "ready"]),
   nativeSessionRef: nativeSessionRefSchema.optional(),
+  /** Original import identity, retained when preparation derives a different Native Session. */
+  importSourceRef: nativeSessionRefSchema.optional(),
   cwd: nonBlankTextSchema.max(16_384),
   title: z.string().max(4_096),
+  titleIsPromptFallback: z.literal(true).optional(),
   archived: z.boolean(),
-  transportModelId: nonBlankTextSchema.max(1_024),
+  transportModelId: nonBlankTextSchema.max(HARNESS_TRANSPORT_MODEL_ID_MAX_LENGTH),
   ephemeral: z.boolean(),
   historyMode: z.enum(["legacy", "paginated"]),
   forkSource: z
@@ -71,21 +94,103 @@ const storedThreadCoreV1Shape = {
     })
     .strict()
     .optional(),
+  // Side Chat fields fall back to absent rather than quarantining the Thread.
+  /** Desktop Side Chat source; attached Threads are listed only under it. */
+  attachedToThreadId: hostThreadIdSchema.optional().catch(undefined),
+  /** Leading Turns an attached Side Chat inherited from its source; they are not listed. */
+  inheritedTurnCount: z.number().int().nonnegative().optional().catch(undefined),
+  /** Role identity captured at Thread creation, independent of future Role edits. */
+  roleSnapshot: threadRoleSnapshotSchema.optional().catch(undefined),
+  /** Text not yet delivered; the next Turn carries it. */
+  pendingInjectedText: z
+    .array(z.string())
+    .max(MAX_PENDING_INJECTED_TEXTS)
+    .optional()
+    .catch(undefined),
+  /** How many held texts were released. A Turn releases by position, never by content. */
+  releasedInjectedTexts: z.number().int().nonnegative().optional().catch(undefined),
+  /**
+   * Turns whose native input carries delivered injected text, hidden when replayed. One entry per
+   * such Turn, never trimmed, so every replayed Turn stays clean.
+   */
+  injectedTurnPrefixes: z
+    .array(
+      z.object({
+        hostTurnId: hostTurnIdSchema,
+        length: z.number().int().positive(),
+        sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+        /** Index where the prefix was inserted in the Turn's first text; absent on older records. */
+        offset: z.number().int().nonnegative().optional(),
+      }),
+    )
+    .optional()
+    .catch(undefined),
   turnMappings: z.array(storedTurnMappingV1Schema),
+  /** Host execution outcomes, separate from Native history; never includes Items or input. */
+  failedTurns: z
+    .array(
+      z
+        .object({
+          hostTurnId: hostTurnIdSchema,
+          afterTurnId: hostTurnIdSchema.optional(),
+          nativeTurnRef: nativeTurnRefSchema.optional(),
+          error: z.enum(["authenticationRequired", "executionFailed"]),
+        })
+        .strict(),
+    )
+    .optional()
+    .catch(undefined),
+  /** Exact pending identities, keyed by failed Host Turn ID. Kept outside strict failedTurns entries. */
+  failedTurnSubmissions: z.record(hostTurnIdSchema, z.string().min(1)).optional().catch(undefined),
   createdAt: isoDateSchema,
   updatedAt: isoDateSchema,
 };
 
-/**
- * Desktop organization metadata, stored separately from the Thread's identity and mappings.
- */
+export const storedUsageSnapshotV1Schema = z.object({
+  nativeSessionRef: nativeSessionRefSchema,
+  lastHostTurnId: hostTurnIdSchema.optional(),
+  turnCount: z.number().int().nonnegative().optional(),
+  updatedAtMs: z.number().int().nonnegative().optional(),
+  values: persistedThreadUsageValuesSchema,
+});
+
+export type StoredUsageSnapshotV1 = z.infer<typeof storedUsageSnapshotV1Schema>;
+
+/** Thread presentation/organization metadata, stored separately from its identity and mappings. */
 const storedThreadMetadataFieldsShape = {
+  usageMeasurements: z
+    .object({ nativeSessionRef: nativeSessionRefSchema, values: usageMeasurementsSchema })
+    .strict()
+    .optional()
+    .catch(undefined),
+  /** Latest read-only usage snapshot for cold reads and reconnect continuity. */
+  usageSnapshot: storedUsageSnapshotV1Schema.optional().catch(undefined),
+  /** Turn start/completion fallback timestamps keyed by Host Turn ID. */
+  turnTimes: z.record(hostTurnIdSchema, storedTurnTimingV1Schema).optional().catch(undefined),
+  /** Bounded first user message, independent of the official title. Empty means textless. */
+  preview: z.string().max(4_096).optional(),
   projectId: nonBlankTextSchema.max(1_024).optional(),
+  projectlessWorkspace: z
+    .object({
+      workspaceRoot: nonBlankTextSchema.max(16_384),
+      outputDirectory: nonBlankTextSchema.max(16_384),
+    })
+    .strict()
+    .optional(),
   daybreakEnabled: z.boolean().optional(),
   gitInfo: storedGitInfoV1Schema.optional(),
 };
 
-export const THREAD_METADATA_FIELDS = ["projectId", "daybreakEnabled", "gitInfo"] as const;
+export const THREAD_METADATA_FIELDS = [
+  "usageMeasurements",
+  "usageSnapshot",
+  "turnTimes",
+  "preview",
+  "projectId",
+  "projectlessWorkspace",
+  "daybreakEnabled",
+  "gitInfo",
+] as const;
 
 export const storedThreadMetadataV1Schema = z
   .object({
@@ -113,6 +218,30 @@ function refineThreadRecord(
       code: "custom",
       path: ["nativeSessionRef", "harnessId"],
       message: "Native Session Harness must match the Thread Harness",
+    });
+  }
+  if (record.importSourceRef && record.importSourceRef.harnessId !== record.harnessId) {
+    context.addIssue({
+      code: "custom",
+      path: ["importSourceRef", "harnessId"],
+      message: "Import source Harness must match the Thread Harness",
+    });
+  }
+  if (record.importSourceRef && record.subagent) {
+    context.addIssue({
+      code: "custom",
+      path: ["importSourceRef"],
+      message: "Subagent Threads cannot have an import source",
+    });
+  }
+  if (
+    record.attachedToThreadId &&
+    (record.attachedToThreadId === record.hostThreadId || record.subagent)
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["attachedToThreadId"],
+      message: "Only a non-Subagent Thread can attach to another Thread",
     });
   }
   const hostTurnIds = new Set<string>();
@@ -178,6 +307,12 @@ export const storedThreadRecordV1Schema = z
 
 export type StoredThreadRecordV1 = z.infer<typeof storedThreadRecordV1Schema>;
 
+/** A Thread record without its Turn mappings, for catalogs that list Threads. */
+// Key remapping keeps the declared fields; `Omit` would collapse them into the passthrough index.
+export type StoredThreadSummaryV1 = {
+  [Key in keyof StoredThreadRecordV1 as Exclude<Key, "turnMappings">]: StoredThreadRecordV1[Key];
+};
+
 export const delegationStatusSchema = z.enum([
   "creating",
   "running",
@@ -198,6 +333,7 @@ export const storedDelegationRecordV1Schema = z
     sourceHarnessId: harnessIdSchema,
     targetHarnessId: harnessIdSchema,
     status: delegationStatusSchema,
+    detached: z.literal(true).optional(),
     requestId: nonBlankTextSchema.max(1_024).optional(),
     taskDigest: z.string().regex(/^[a-f0-9]{64}$/u),
     createdAt: isoDateSchema,
@@ -234,7 +370,10 @@ export interface FindRecentDelegationInput {
  * unchanged; `null` clears the stored value.
  */
 export interface ThreadMetadataPatch {
+  cwd?: string;
+  preview?: string | null;
   projectId?: string | null;
+  projectlessWorkspace?: StoredThreadRecordV1["projectlessWorkspace"] | null;
   daybreakEnabled?: boolean;
   gitInfo?: {
     branch?: string | null;
@@ -247,18 +386,28 @@ export interface CreateProvisionalThreadInput {
   hostThreadId: HostThreadId;
   createRequestId: string;
   harnessId: HarnessId;
+  importSourceRef?: NativeSessionRef;
   cwd: string;
   title?: string;
   transportModelId: string;
   ephemeral: boolean;
   historyMode: "legacy" | "paginated";
+  projectId?: StoredThreadRecordV1["projectId"];
+  projectlessWorkspace?: StoredThreadRecordV1["projectlessWorkspace"];
+  roleSnapshot?: StoredThreadRecordV1["roleSnapshot"];
+  pendingInjectedText?: StoredThreadRecordV1["pendingInjectedText"];
   forkSource?: { hostThreadId: HostThreadId; hostTurnId: HostTurnId };
+  attachedToThreadId?: HostThreadId;
+  inheritedTurnCount?: number;
   subagent?: {
     parentHostThreadId: HostThreadId;
     nativeSubagentId: string;
     role?: string;
   };
 }
+
+/** Delivered injected text within a Turn's native input. */
+export type InjectedTurnPrefix = NonNullable<StoredThreadRecordV1["injectedTurnPrefixes"]>[number];
 
 export interface CommitReadyThreadInput {
   hostThreadId: HostThreadId;
@@ -291,3 +440,5 @@ export interface ReplaceReadySessionAfterLastTurnInput {
   nativeSessionRef: NativeSessionRef;
   turnMappings: StoredTurnMappingV1[];
 }
+
+export type ReplaceReadySessionPrefixInput = ReplaceReadySessionAfterLastTurnInput;

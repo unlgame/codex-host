@@ -1,8 +1,14 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import {
+  HARNESS_MODEL_REF_MAX_LENGTH,
+  decodeHarnessPluginRoute,
+  encodeHarnessPluginRoute,
+  groupRoomSchema,
+  harnessPluginRouteSchema,
   harnessIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
@@ -16,7 +22,6 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   MappingStore,
-  packageMetadata,
   storedThreadCoreV1Schema,
   storedThreadRecordV1Schema,
   type MappingStoreError,
@@ -99,6 +104,31 @@ async function createProvisional(store: MappingStore, value: string): Promise<Ho
   return hostThreadId;
 }
 
+async function createReadyThread(store: MappingStore, value: string, title: string) {
+  const hostThreadId = hostThreadIdSchema.parse(value);
+  await store.createProvisional({
+    hostThreadId,
+    createRequestId: `create-${value}`,
+    harnessId,
+    cwd: "/synthetic",
+    title,
+    transportModelId: "codexhost/pi-native",
+    ephemeral: false,
+    historyMode: "legacy",
+  });
+  await store.commitReady({
+    hostThreadId,
+    nativeSessionRef: nativeSessionRefSchema.parse({
+      harnessId,
+      nativeSessionId: `native-${value}`,
+      locator: { sessionFile: `/synthetic/${value}.jsonl` },
+      formatVersion: 1,
+    }) as NativeSessionRef,
+    turnMappings: [],
+  });
+  return hostThreadId;
+}
+
 afterEach(async () => {
   await Promise.all(
     temporaryDirectories
@@ -108,11 +138,6 @@ afterEach(async () => {
 });
 
 describe("mapping-store package", () => {
-  it("participates in the shared contract", () => {
-    expect(packageMetadata.name).toBe("@codexhost/mapping-store");
-    expect(packageMetadata.contractVersion).toBe(1);
-  });
-
   it("resolves a repeated caller create request to the existing Thread", async () => {
     const directory = await temporaryStoreDirectory();
     const store = new MappingStore({ directory });
@@ -131,6 +156,32 @@ describe("mapping-store package", () => {
       }),
     ).resolves.toMatchObject({ hostThreadId: threadId, state: "ready" });
     await expect(store.listThreads()).resolves.toHaveLength(1);
+    await store.close();
+  });
+
+  it("lists Thread summaries without Turn mappings as independent copies", async () => {
+    const directory = await temporaryStoreDirectory();
+    const store = new MappingStore({ directory });
+    await store.initialize();
+    await createReady(store);
+
+    const [full] = await store.listThreads();
+    const [summary] = await store.listThreadSummaries();
+    if (!full || !summary) throw new Error("expected one stored Thread");
+    const { turnMappings, ...expected } = full;
+    expect(turnMappings).toHaveLength(1);
+    expect(summary).toEqual(expected);
+    expect(summary).not.toHaveProperty("turnMappings");
+
+    summary.title = "Changed by caller";
+    await expect(store.getThread(threadId)).resolves.toMatchObject({ title: "External Thread" });
+
+    const [readonlyBefore] = await store.listThreadSummaries({ readonly: true });
+    expect(readonlyBefore).toEqual(expected);
+    expect(Object.isFrozen(readonlyBefore)).toBe(true);
+    await store.setTitle(threadId, "Updated title");
+    const [readonlyAfter] = await store.listThreadSummaries({ readonly: true });
+    expect(readonlyAfter?.title).toBe("Updated title");
     await store.close();
   });
 
@@ -270,6 +321,43 @@ describe("mapping-store package", () => {
     await second.close();
   });
 
+  it.each([true, false])(
+    "keeps retries but not parent links after concurrent detach (finish first: %s)",
+    async (finishFirst) => {
+      const directory = await temporaryStoreDirectory();
+      const store = new MappingStore({ directory });
+      await store.initialize();
+      const child = hostThreadIdSchema.parse("child");
+      const id = hostThreadIdSchema.parse("delegation");
+      await store.createDelegation({
+        delegationId: id,
+        childHostThreadId: child,
+        parentHostThreadId: threadId,
+        sourceHarnessId: harnessId,
+        targetHarnessId: harnessId,
+        status: "running",
+        requestId: "retry",
+        taskDigest: "b".repeat(64),
+      });
+      const finish = () => store.setDelegationStatus(id, "completed");
+      const first = finishFirst ? finish() : store.detachDelegation(id);
+      const second = finishFirst ? store.detachDelegation(id) : finish();
+      expect(await Promise.all([first, second, store.detachDelegation(id)])).toContain(true);
+      expect(await store.detachDelegation(id)).toBe(false);
+      await store.close();
+      const reopened = new MappingStore({ directory });
+      await reopened.initialize();
+      expect(await reopened.listDelegations()).toEqual([]);
+      expect(await reopened.getDelegationByChild(child)).toBeNull();
+      expect(await reopened.findDelegationByRequest("retry")).toMatchObject({
+        childHostThreadId: child,
+        status: "completed",
+        detached: true,
+      });
+      await reopened.close();
+    },
+  );
+
   it("finds recent implicit Delegation duplicates by parent, target and task digest", async () => {
     const directory = await temporaryStoreDirectory();
     let now = new Date("2026-01-01T00:00:00.000Z");
@@ -379,7 +467,8 @@ describe("mapping-store package", () => {
     expect(repeated).toEqual(reconciled);
     await first.close();
 
-    const second = new MappingStore({ directory });
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const second = new MappingStore({ directory, now: () => now });
     await second.initialize();
     await expect(second.getThread(threadId)).resolves.toMatchObject({
       revision: reconciled.revision,
@@ -392,12 +481,17 @@ describe("mapping-store package", () => {
       mapping(4),
     ]);
     expect(dropped.turnMappings).toEqual([mapping(1), mapping(2), mapping(4)]);
+    // Removed and reordered Turns are conversation activity.
+    expect(dropped.updatedAt).toBe(now.toISOString());
+    now = new Date("2026-03-02T00:00:00.000Z");
     const reordered = await second.reconcileTurnMappings(threadId, [
       mapping(1),
       mapping(4),
       mapping(2),
     ]);
     expect(reordered.turnMappings).toEqual([mapping(1), mapping(4), mapping(2)]);
+    expect(reordered.updatedAt).toBe(now.toISOString());
+    now = new Date("2026-03-03T00:00:00.000Z");
     const nativeCheckpoint = {
       ...mapping(1),
       nativeCheckpointRef: {
@@ -411,6 +505,23 @@ describe("mapping-store package", () => {
       mapping(2),
     ]);
     expect(adopted.turnMappings[0]).toEqual(nativeCheckpoint);
+    // A newer checkpoint for the same Turns, as a Harness upgrade writes, keeps the Thread's place.
+    expect(adopted).toMatchObject({
+      revision: reordered.revision + 1,
+      updatedAt: reordered.updatedAt,
+    });
+
+    now = new Date("2026-03-04T00:00:00.000Z");
+    const coldRepaired = await second.reconcileTurnMappings(
+      threadId,
+      [nativeCheckpoint, mapping(4), mapping(2), mapping(3)],
+      { preserveUpdatedAt: true },
+    );
+    expect(coldRepaired).toMatchObject({
+      revision: adopted.revision + 1,
+      updatedAt: adopted.updatedAt,
+      turnMappings: [nativeCheckpoint, mapping(4), mapping(2), mapping(3)],
+    });
 
     await expect(
       second.reconcileTurnMappings(threadId, [
@@ -419,7 +530,7 @@ describe("mapping-store package", () => {
         mapping(2),
       ]),
     ).rejects.toMatchObject({ code: "MAPPING_CONFLICT" });
-    await expect(second.getThread(threadId)).resolves.toEqual(adopted);
+    await expect(second.getThread(threadId)).resolves.toEqual(coldRepaired);
     await second.close();
   });
 
@@ -653,22 +764,35 @@ describe("mapping-store package", () => {
     await store.close();
   });
 
-  it("persists the current transport configuration", async () => {
+  it("persists the current transport configuration without changing recency", async () => {
     const directory = await temporaryStoreDirectory();
-    const first = new MappingStore({ directory });
+    let now = new Date("2026-01-01T00:00:00.000Z");
+    const first = new MappingStore({ directory, now: () => now });
     await first.initialize();
     await createReady(first);
-    await first.setTransportModelId(
-      threadId,
-      "codexhost/claude-code-native@claude-model-v1.default@acceptEdits",
-    );
+    const before = await first.getThread(threadId);
+    if (!before) throw new Error("expected stored Thread");
+    const route = harnessPluginRouteSchema.parse({
+      harnessId,
+      model: { id: "模".repeat(HARNESS_MODEL_REF_MAX_LENGTH), serviceTier: "priority" },
+      thinkingOptionId: "high",
+      permissionModeId: "acceptEdits",
+    });
+    const transportModelId = encodeHarnessPluginRoute(route);
+    now = new Date("2026-06-01T00:00:00.000Z");
+    const updated = await first.setTransportModelId(threadId, transportModelId);
+    expect(updated).toMatchObject({
+      revision: before.revision + 1,
+      transportModelId,
+      updatedAt: before.updatedAt,
+    });
     await first.close();
 
     const second = new MappingStore({ directory });
     await second.initialize();
-    await expect(second.getThread(threadId)).resolves.toMatchObject({
-      transportModelId: "codexhost/claude-code-native@claude-model-v1.default@acceptEdits",
-    });
+    const stored = await second.getThread(threadId);
+    expect(decodeHarnessPluginRoute(stored?.transportModelId)).toEqual(route);
+    expect(stored?.updatedAt).toBe(before.updatedAt);
     await second.close();
   });
 
@@ -743,6 +867,75 @@ describe("mapping-store package", () => {
     expect(reloaded).not.toHaveProperty("projectId");
     expect(reloaded).not.toHaveProperty("gitInfo");
     await second.close();
+  });
+
+  it("applies a native title without changing recency and preserves a concurrent rename", async () => {
+    const directory = await temporaryStoreDirectory();
+    let now = new Date("2026-01-01T00:00:00.000Z");
+    const store = new MappingStore({ directory, now: () => now });
+    await store.initialize();
+    const id = await createReadyThread(store, "native-title", "");
+    now = new Date("2026-02-01T00:00:00.000Z");
+    try {
+      await expect(
+        store.setTitle(id, "First native title", { ifUnnamed: true }),
+      ).resolves.toMatchObject({
+        title: "First native title",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+
+      const [renamed, native] = await Promise.all([
+        store.setTitle(id, "User title"),
+        store.setTitle(id, "Late native title", { ifUnnamed: true }),
+      ]);
+      expect(renamed).toMatchObject({ title: "User title", updatedAt: now.toISOString() });
+      expect(native).toEqual(renamed);
+      await expect(
+        store.setTitle(id, "Late delegation title", { expectedTitle: "First native title" }),
+      ).resolves.toEqual(renamed);
+      await expect(
+        store.setTitle(id, "Improved delegation title", { expectedTitle: "User title" }),
+      ).resolves.toMatchObject({ title: "Improved delegation title" });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("persists preview separately without renaming or changing recency", async () => {
+    const directory = await temporaryStoreDirectory();
+    let now = new Date("2026-01-01T00:00:00.000Z");
+    const store = new MappingStore({ directory, now: () => now });
+    await store.initialize();
+    await createReady(store);
+    const before = await store.setTitle(threadId, "User title");
+    now = new Date("2026-02-01T00:00:00.000Z");
+    const saved = await store.updateMetadata(threadId, { preview: "First prompt" });
+    expect(saved).toMatchObject({
+      preview: "First prompt",
+      title: before.title,
+      updatedAt: before.updatedAt,
+    });
+    expect(await store.updateMetadata(threadId, { preview: "First prompt" })).toEqual(saved);
+    const core = JSON.parse(
+      await readFile(path.join(directory, "threads", `${threadId}.json`), "utf8"),
+    );
+    expect(storedThreadCoreV1Schema.safeParse(core).success).toBe(true);
+    expect(core).not.toHaveProperty("preview");
+    await store.close();
+    const reopened = new MappingStore({ directory });
+    await reopened.initialize();
+    try {
+      expect(await reopened.getThread(threadId)).toMatchObject({
+        title: "User title",
+        preview: "First prompt",
+      });
+      await reopened.updateMetadata(threadId, { preview: "" });
+      expect(await reopened.getThread(threadId)).toHaveProperty("preview", "");
+      await reopened.updateMetadata(threadId, { preview: null });
+      expect(await reopened.getThread(threadId)).not.toHaveProperty("preview");
+    } finally {
+      await reopened.close();
+    }
   });
 
   it("keeps Thread record files readable by releases without Desktop metadata", async () => {
@@ -885,6 +1078,27 @@ describe("mapping-store package", () => {
     await store.close();
   });
 
+  it("updates cwd with an absolute path without bumping updatedAt and rejects relative paths", async () => {
+    const store = new MappingStore({ directory: await temporaryStoreDirectory() });
+    await store.initialize();
+    await createReady(store);
+    const before = await store.getThread(threadId);
+    const updated = await store.updateMetadata(threadId, { cwd: "/workspace/renamed-project" });
+    expect(updated.cwd).toBe("/workspace/renamed-project");
+    expect(updated.updatedAt).toBe(before?.updatedAt);
+    expect((await store.getThread(threadId))?.cwd).toBe("/workspace/renamed-project");
+    await expect(store.updateMetadata(threadId, { cwd: "relative/path" })).rejects.toThrow(
+      "External Thread cwd must be an absolute path",
+    );
+    await expect(
+      store.upsertTurnMappings(threadId, [mapping(1)], {
+        metadataPatch: { cwd: "/workspace/other", preview: "ignored" } as never,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RECORD" });
+    expect((await store.getThread(threadId))?.cwd).toBe("/workspace/renamed-project");
+    await store.close();
+  });
+
   it("keeps prior archive state and Revision when archive replacement fails", async () => {
     const directory = await temporaryStoreDirectory();
     let fail = false;
@@ -941,6 +1155,72 @@ describe("mapping-store package", () => {
     await recovered.close();
   });
 
+  it("quarantines Thread metadata with a record whose primary and backup are unreadable", async () => {
+    const directory = await temporaryStoreDirectory();
+    const first = new MappingStore({ directory });
+    await first.initialize();
+    await createReady(first);
+    await first.updateMetadata(threadId, { projectId: "project-a", daybreakEnabled: true });
+    await first.close();
+    const metadataPath = path.join(directory, "thread-metadata", `${threadId}.json`);
+    const metadataContent = await readFile(metadataPath, "utf8");
+
+    await writeFile(path.join(directory, "threads", `${threadId}.json`), "{broken", "utf8");
+    await writeFile(path.join(directory, "backups", `${threadId}.json`), "{broken", "utf8");
+    const reopened = new MappingStore({ directory, now: () => new Date(1_700_000_000_000) });
+    await reopened.initialize();
+    await expect(reopened.getThread(threadId)).resolves.toBeNull();
+    await reopened.close();
+
+    await expect(readdir(path.join(directory, "thread-metadata"))).resolves.toEqual([]);
+    const quarantined = `${threadId}.json.1700000000000.invalid`;
+    await expect(readdir(path.join(directory, "quarantine"))).resolves.toEqual([
+      quarantined,
+      `${quarantined}.metadata`,
+    ]);
+    await expect(
+      readFile(path.join(directory, "quarantine", `${quarantined}.metadata`), "utf8"),
+    ).resolves.toBe(metadataContent);
+  });
+
+  it("reloads from disk when retrying after a partially loaded initialization fails", async () => {
+    const directory = await temporaryStoreDirectory();
+    const first = new MappingStore({ directory });
+    await first.initialize();
+    await createReady(first);
+    await first.updateMetadata(threadId, { projectId: "project-a" });
+    const changed = await createReadyThread(first, "thread-changed", "Loaded title");
+    const removed = await createReadyThread(first, "thread-removed", "Removed Thread");
+    await first.close();
+    const primaryPath = path.join(directory, "threads", `${threadId}.json`);
+    const primaryContent = await readFile(primaryPath, "utf8");
+    const record = JSON.parse(primaryContent) as { createRequestId: string };
+    record.createRequestId = `create-${changed}`;
+    await writeFile(primaryPath, JSON.stringify(record), "utf8");
+    const reopened = new MappingStore({ directory });
+    await expect(reopened.initialize()).rejects.toMatchObject({
+      code: "DUPLICATE_CREATE_REQUEST",
+    });
+    await expect(readFile(path.join(directory, "store.lock"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    const changedPath = path.join(directory, "threads", `${changed}.json`);
+    const changedRecord = JSON.parse(await readFile(changedPath, "utf8")) as { title: string };
+    changedRecord.title = "Title changed on disk";
+    await writeFile(changedPath, JSON.stringify(changedRecord), "utf8");
+    await rm(path.join(directory, "threads", `${removed}.json`));
+    await rm(path.join(directory, "backups", `${removed}.json`), { force: true });
+    await writeFile(primaryPath, primaryContent, "utf8");
+    await reopened.initialize();
+    await expect(reopened.getThread(threadId)).resolves.toMatchObject({ projectId: "project-a" });
+    await expect(reopened.getThread(changed)).resolves.toMatchObject({
+      title: "Title changed on disk",
+    });
+    await expect(reopened.getThread(removed)).resolves.toBeNull();
+    await reopened.close();
+  });
+
   it("cleans a provisional create without Native identity on restart", async () => {
     const directory = await temporaryStoreDirectory();
     const first = new MappingStore({ directory });
@@ -963,6 +1243,140 @@ describe("mapping-store package", () => {
     const second = new MappingStore({ directory });
     await second.initialize();
     await expect(second.getThread(threadId)).resolves.toBeNull();
+    await second.close();
+  });
+
+  it("retains a roleless creating Thread referenced by an active group member on restart", async () => {
+    const directory = await temporaryStoreDirectory();
+    const first = new MappingStore({ directory });
+    await first.initialize();
+    const activeMemberThreadId = hostThreadIdSchema.parse("group-active-creating");
+    const mutedMemberThreadId = hostThreadIdSchema.parse("group-muted-creating");
+    const createCreating = (id: HostThreadId, requestId: string) =>
+      first.createProvisional({
+        hostThreadId: id,
+        createRequestId: requestId,
+        harnessId,
+        cwd: "/synthetic",
+        transportModelId: "codexhost/pi-native",
+        ephemeral: false,
+        historyMode: "legacy",
+      });
+    await createCreating(activeMemberThreadId, "group-active-create");
+    await createCreating(mutedMemberThreadId, "group-muted-create");
+    await first.saveGroupRoom(
+      groupRoomSchema.parse({
+        roomId: randomUUID(),
+        title: "Active Group",
+        defaultCwd: "/synthetic",
+        lastSeq: 0,
+        rosterVersion: 1,
+        humanEpoch: 0,
+        relayPaused: false,
+        pinned: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        members: [
+          {
+            memberId: randomUUID(),
+            threadId: activeMemberThreadId,
+            handle: "alpha",
+            displayName: "Alpha",
+            harnessId,
+            status: "active",
+            joinedAtSeq: 0,
+            lastDeliveredSeq: 0,
+            lastRosterVersion: 1,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            memberId: randomUUID(),
+            threadId: mutedMemberThreadId,
+            handle: "beta",
+            displayName: "Beta",
+            harnessId,
+            status: "muted",
+            joinedAtSeq: 0,
+            lastDeliveredSeq: 0,
+            lastRosterVersion: 1,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    );
+    await first.close();
+
+    const second = new MappingStore({ directory });
+    await second.initialize();
+    await expect(second.getThread(activeMemberThreadId)).resolves.toMatchObject({
+      hostThreadId: activeMemberThreadId,
+      state: "creating",
+    });
+    await expect(second.getThread(mutedMemberThreadId)).resolves.toMatchObject({
+      hostThreadId: mutedMemberThreadId,
+      state: "creating",
+    });
+    await second.close();
+  });
+
+  it("still cleans creating Threads for removed group members and unreferenced orphans on restart", async () => {
+    const directory = await temporaryStoreDirectory();
+    const first = new MappingStore({ directory });
+    await first.initialize();
+    const removedMemberThreadId = hostThreadIdSchema.parse("group-removed-creating");
+    const orphanThreadId = hostThreadIdSchema.parse("orphan-creating");
+    await first.createProvisional({
+      hostThreadId: removedMemberThreadId,
+      createRequestId: "group-removed-create",
+      harnessId,
+      cwd: "/synthetic",
+      transportModelId: "codexhost/pi-native",
+      ephemeral: false,
+      historyMode: "legacy",
+    });
+    await first.createProvisional({
+      hostThreadId: orphanThreadId,
+      createRequestId: "orphan-create",
+      harnessId,
+      cwd: "/synthetic",
+      transportModelId: "codexhost/pi-native",
+      ephemeral: false,
+      historyMode: "legacy",
+    });
+    await first.saveGroupRoom(
+      groupRoomSchema.parse({
+        roomId: randomUUID(),
+        title: "Removed Member Group",
+        defaultCwd: "/synthetic",
+        lastSeq: 0,
+        rosterVersion: 1,
+        humanEpoch: 0,
+        relayPaused: false,
+        pinned: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        members: [
+          {
+            memberId: randomUUID(),
+            threadId: removedMemberThreadId,
+            handle: "removed-member",
+            displayName: "Removed",
+            harnessId,
+            status: "removed",
+            joinedAtSeq: 0,
+            lastDeliveredSeq: 0,
+            lastRosterVersion: 1,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    );
+    await first.close();
+
+    const second = new MappingStore({ directory });
+    await second.initialize();
+    await expect(second.getThread(removedMemberThreadId)).resolves.toBeNull();
+    await expect(second.getThread(orphanThreadId)).resolves.toBeNull();
     await second.close();
   });
 
@@ -1032,54 +1446,108 @@ describe("mapping-store package", () => {
     await store.close();
   });
 
-  it("enumerates 1000 valid startup records without a persistent query index", async () => {
+  it.each(["backups", "thread-metadata"])(
+    "preserves a discoverable mapping when deletion of %s fails",
+    async (subdirectory) => {
+      const directory = await temporaryStoreDirectory();
+      const store = new MappingStore({ directory });
+      await store.initialize();
+      await createReady(store);
+      const blockedPath = path.join(directory, subdirectory, `${threadId}.json`);
+      await rm(blockedPath, { force: true });
+      await mkdir(blockedPath);
+      try {
+        await expect(store.removeThread(threadId)).rejects.toThrow();
+        await expect(store.getThread(threadId)).resolves.toMatchObject({ state: "ready" });
+      } finally {
+        await store.close();
+      }
+      await rm(blockedPath, { recursive: true });
+      const reopened = new MappingStore({ directory });
+      try {
+        await reopened.initialize();
+        await expect(reopened.getThread(threadId)).resolves.toMatchObject({ state: "ready" });
+        await reopened.removeThread(threadId);
+        await expect(reopened.getThread(threadId)).resolves.toBeNull();
+      } finally {
+        await reopened.close();
+      }
+    },
+  );
+
+  it("preserves all metadata when the primary record cannot be deleted", async () => {
     const directory = await temporaryStoreDirectory();
-    const threadsDirectory = path.join(directory, "threads");
-    await mkdir(threadsDirectory, { recursive: true });
-    const timestamp = new Date("2026-08-01T00:00:00.000Z").toISOString();
-    await Promise.all(
-      Array.from({ length: 1_000 }, async (_, index) => {
-        const id = `scale-thread-${index.toString().padStart(4, "0")}`;
-        const record = storedThreadRecordV1Schema.parse({
-          formatVersion: 1,
-          revision: 1,
-          hostThreadId: id,
-          createRequestId: `scale-create-${index}`,
-          harnessId,
-          state: "ready",
-          nativeSessionRef: {
-            harnessId,
-            nativeSessionId: `scale-native-${index}`,
-            formatVersion: 1,
-          },
-          cwd: "/scale",
-          title: `Scale Thread ${index}`,
-          archived: false,
-          transportModelId: "codexhost/pi-native",
-          ephemeral: false,
-          historyMode: "legacy",
-          turnMappings: [],
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        });
-        await writeFile(path.join(threadsDirectory, `${id}.json`), JSON.stringify(record), "utf8");
-      }),
-    );
     const store = new MappingStore({ directory });
     await store.initialize();
-    await expect(store.listThreads()).resolves.toHaveLength(1_000);
-    await store.close();
-  }, 15_000);
+    await createReady(store);
+    await store.updateMetadata(threadId, {
+      projectId: "project",
+      daybreakEnabled: true,
+      gitInfo: { branch: "main" },
+    });
+    const expected = await store.getThread(threadId);
+    const primary = path.join(directory, "threads", `${threadId}.json`);
+    const metadata = path.join(directory, "thread-metadata", `${threadId}.json`);
+    const content = await readFile(primary, "utf8");
+    const metadataContent = await readFile(metadata, "utf8");
+    await rm(primary);
+    await mkdir(primary);
+    try {
+      await expect(store.removeThread(threadId)).rejects.toThrow();
+      await expect(store.getThread(threadId)).resolves.toEqual(expected);
+      await expect(readFile(metadata, "utf8")).resolves.toBe(metadataContent);
+    } finally {
+      await rm(primary, { recursive: true });
+      await writeFile(primary, content);
+      await store.close();
+    }
+    const reopened = new MappingStore({ directory });
+    try {
+      await reopened.initialize();
+      await expect(reopened.getThread(threadId)).resolves.toEqual(expected);
+    } finally {
+      await reopened.close();
+    }
+  });
 
   it("enforces one live writer per directory", async () => {
     const directory = await temporaryStoreDirectory();
     const first = new MappingStore({ directory, instanceId: "first" });
     const second = new MappingStore({ directory, instanceId: "second" });
     await first.initialize();
-    await expect(second.initialize()).rejects.toEqual(
-      expect.objectContaining<Partial<MappingStoreError>>({ code: "STORE_LOCKED" }),
-    );
-    await first.close();
+    try {
+      const lockPath = path.join(directory, "store.lock");
+      const lock = await readFile(lockPath, "utf8");
+      const { startedAt } = JSON.parse(lock) as { startedAt: string };
+      await expect(second.initialize()).rejects.toEqual(
+        expect.objectContaining<Partial<MappingStoreError>>({
+          code: "STORE_LOCKED",
+          message: expect.stringContaining(`PID ${process.pid}`),
+        }),
+      );
+      await expect(second.initialize()).rejects.toThrow(startedAt);
+      await expect(second.initialize()).rejects.toThrow(directory);
+      expect(await readFile(lockPath, "utf8")).toBe(lock);
+    } finally {
+      await second.close();
+      await first.close();
+    }
+  });
+
+  it("reports a live legacy lock without dumping unrelated lock fields", async () => {
+    const directory = await temporaryStoreDirectory();
+    const lockPath = path.join(directory, "store.lock");
+    const lock = JSON.stringify({ pid: process.pid, instanceId: "legacy", token: "not-for-logs" });
+    await writeFile(lockPath, lock);
+    const store = new MappingStore({ directory });
+    try {
+      await expect(store.initialize()).rejects.toThrow(
+        `Another codexhost process owns Mapping Store at ${directory} (owner PID ${process.pid}; startedAt: unknown)`,
+      );
+      expect(await readFile(lockPath, "utf8")).toBe(lock);
+    } finally {
+      await store.close();
+    }
   });
 
   it("removes lock files left aside by earlier runs", async () => {
@@ -1087,7 +1555,7 @@ describe("mapping-store package", () => {
     await mkdir(directory, { recursive: true });
     await writeFile(path.join(directory, "store.lock.stale-1"), "{}\n", "utf8");
     await writeFile(path.join(directory, "store.lock.stale-2"), "{}\n", "utf8");
-    // An unparsable lock cannot prove a live owner, so initialization renames it aside.
+    // An unparsable lock cannot prove a live owner, so initialization reclaims it.
     await writeFile(path.join(directory, "store.lock"), "not json\n", "utf8");
 
     const store = new MappingStore({ directory, instanceId: "recovered" });
@@ -1137,4 +1605,292 @@ describe("mapping-store package", () => {
     await store.initialize();
     await store.close();
   });
+});
+
+it("stores latest measurements only in existing metadata without changing identity revision or activity", async () => {
+  const directory = await temporaryStoreDirectory();
+  const store = new MappingStore({ directory });
+  await store.initialize();
+  await createReady(store);
+  await store.updateMetadata(threadId, { preview: "keep preview", projectId: "project" });
+  const before = await store.getThread(threadId);
+  const core = await readFile(path.join(directory, "threads", `${threadId}.json`), "utf8");
+  const values = {
+    outputTokensPerSecond: { version: 4 as const, value: 100, turnId: "turn-1", at: 100 },
+    timeToFirstOutputMs: { value: 50, turnId: "turn-1", at: 90 },
+    outputTimings: [
+      {
+        version: 4 as const,
+        requestId: "one",
+        turnId: "turn-1",
+        outputTokens: 100,
+        startedAtMs: 1000,
+        completedAtMs: 2000,
+      },
+    ],
+  };
+  const saved = await store.saveUsageMeasurements(threadId, nativeRef, values);
+  expect(saved).toMatchObject({
+    revision: before?.revision,
+    updatedAt: before?.updatedAt,
+    preview: "keep preview",
+    usageMeasurements: { values },
+  });
+  expect(await readFile(path.join(directory, "threads", `${threadId}.json`), "utf8")).toBe(core);
+  expect(
+    JSON.parse(await readFile(path.join(directory, "thread-metadata", `${threadId}.json`), "utf8")),
+  ).toMatchObject({ projectId: "project", usageMeasurements: { values } });
+  const metadataPath = path.join(directory, "thread-metadata", `${threadId}.json`);
+  const stamp = await stat(metadataPath, { bigint: true });
+  await store.saveUsageMeasurements(threadId, nativeRef, values);
+  expect((await stat(metadataPath, { bigint: true })).mtimeNs).toBe(stamp.mtimeNs);
+  expect((await stat(metadataPath, { bigint: true })).ino).toBe(stamp.ino);
+  await store.close();
+  const reopened = new MappingStore({ directory });
+  await reopened.initialize();
+  expect((await reopened.getThread(threadId))?.usageMeasurements?.values).toEqual(values);
+  const wrong = nativeSessionRefSchema.parse({ ...nativeRef, nativeSessionId: "other" });
+  expect(
+    (await reopened.saveUsageMeasurements(threadId, wrong, {})).usageMeasurements?.values,
+  ).toEqual(values);
+  await reopened.reconcileTurnMappings(threadId, []);
+  expect(
+    (await reopened.saveUsageMeasurements(threadId, nativeRef, values)).usageMeasurements,
+  ).toBeUndefined();
+  expect((await reopened.getThread(threadId))?.preview).toBe("keep preview");
+  await reopened.close();
+});
+
+it("does not discard organization metadata when optional usage cache is invalid", async () => {
+  const directory = await temporaryStoreDirectory();
+  const first = new MappingStore({ directory });
+  await first.initialize();
+  await createReady(first);
+  await first.updateMetadata(threadId, { preview: "keep", projectId: "project" });
+  await first.close();
+  const file = path.join(directory, "thread-metadata", `${threadId}.json`);
+  const metadata = JSON.parse(await readFile(file, "utf8"));
+  metadata.usageMeasurements = {
+    nativeSessionRef: nativeRef,
+    values: { timeToFirstOutputMs: { value: -1, turnId: "turn-1", at: 1 } },
+  };
+  await writeFile(file, JSON.stringify(metadata));
+  const reopened = new MappingStore({ directory });
+  await reopened.initialize();
+  const record = await reopened.getThread(threadId);
+  expect(record).toMatchObject({ preview: "keep", projectId: "project" });
+  expect(record?.usageMeasurements).toBeUndefined();
+  await reopened.close();
+});
+
+it("caches official role snapshots in memory and batches turn completion persistence atomically", async () => {
+  const directory = await temporaryStoreDirectory();
+  let coreReplaceCount = 0;
+  const store = new MappingStore({
+    directory,
+    beforeReplace() {
+      coreReplaceCount += 1;
+    },
+  });
+  await store.initialize();
+
+  // Official role snapshots stay cached in memory without re-reading disk after initialize/save.
+  const officialId = hostThreadIdSchema.parse("official-role-cached");
+  const roleSnapshot = {
+    slug: "architect",
+    name: "Architect",
+    avatar: "builtin:pm-otter" as const,
+    accentColor: "aqua" as const,
+  };
+  await store.saveOfficialRoleSnapshot(officialId, roleSnapshot);
+  // Remove the underlying file behind the store's back to prove reads are served from memory.
+  await rm(path.join(directory, "official-role-snapshots", `${officialId}.json`));
+  await expect(store.getOfficialRoleSnapshot(officialId)).resolves.toEqual(roleSnapshot);
+  await expect(store.listOfficialRoleSnapshots()).resolves.toEqual(
+    new Map([[officialId, roleSnapshot]]),
+  );
+  await store.removeOfficialRoleSnapshot(officialId);
+  await expect(store.getOfficialRoleSnapshot(officialId)).resolves.toBeNull();
+
+  // Batched upsertTurnMappings writes core record once + metadata sidecar once.
+  await createReady(store);
+  const before = await store.getThread(threadId);
+  const replacesBeforeBatch = coreReplaceCount;
+  const turnMapping = mapping(1);
+  const updated = await store.upsertTurnMappings(threadId, [turnMapping], {
+    turnTimes: {
+      [turnMapping.hostTurnId]: { startedAtMs: 1_000, completedAtMs: 2_500 },
+    },
+    usageMeasurements: {
+      expectedNativeSessionRef: nativeRef,
+      values: {
+        outputTokensPerSecond: { version: 4 as const, value: 100, turnId: "turn-1", at: 100 },
+      },
+    },
+    metadataPatch: { preview: "Batched preview" },
+  });
+  expect(updated.preview).toBe("Batched preview");
+  expect(updated.turnMappings).toHaveLength(1);
+  expect(updated.revision).toBe((before?.revision ?? 0) + 1);
+  // 1 atomic core write for the entire batched turn completion.
+  expect(coreReplaceCount - replacesBeforeBatch).toBe(1);
+
+  // Reopen from disk to confirm every batched field survived persistence.
+  await store.close();
+  const reopened = new MappingStore({ directory });
+  await reopened.initialize();
+  const reloaded = await reopened.getThread(threadId);
+  expect(reloaded?.preview).toBe("Batched preview");
+  expect(reloaded?.turnMappings).toHaveLength(1);
+  expect(reloaded?.turnTimes).toEqual({
+    [turnMapping.hostTurnId]: { startedAtMs: 1_000, completedAtMs: 2_500 },
+  });
+  expect(reloaded?.usageMeasurements?.values.outputTokensPerSecond?.value).toBe(100);
+  await reopened.close();
+});
+
+it("persists, deduplicates, forward-parses, and invalidates optional usageSnapshot sidecar state", async () => {
+  const directory = await temporaryStoreDirectory();
+  const store = new MappingStore({ directory });
+  await store.initialize();
+  await createReady(store);
+  await store.updateMetadata(threadId, { preview: "keep preview", projectId: "project" });
+  const turn1 = mapping(1);
+  const turn2 = mapping(2);
+  await store.upsertTurnMappings(threadId, [turn1, turn2]);
+  const before = await store.getThread(threadId);
+  const corePath = path.join(directory, "threads", `${threadId}.json`);
+  const metadataPath = path.join(directory, "thread-metadata", `${threadId}.json`);
+  const coreBefore = await readFile(corePath, "utf8");
+
+  const values = {
+    inputTokens: 12_000,
+    cachedInputTokens: 9_000,
+    outputTokens: 1_500,
+    totalTokens: 13_500,
+    totalCostUsd: 0.42,
+    costSource: "publicPrice" as const,
+    unpricedModels: ["custom-model"],
+    contextUsedTokens: 45_000,
+    contextWindowTokens: 200_000,
+    contextUsagePercent: 22.5,
+    sessionCacheHitRatePercent: 75,
+  };
+  const saved = await store.saveUsageSnapshot(threadId, nativeRef, values);
+  expect(saved).toMatchObject({
+    revision: before?.revision,
+    updatedAt: before?.updatedAt,
+    preview: "keep preview",
+    usageSnapshot: {
+      nativeSessionRef: nativeRef,
+      lastHostTurnId: turn2.hostTurnId,
+      turnCount: 2,
+      values,
+    },
+  });
+  expect(await readFile(corePath, "utf8")).toBe(coreBefore);
+  expect(JSON.parse(await readFile(metadataPath, "utf8"))).toMatchObject({
+    projectId: "project",
+    usageSnapshot: {
+      nativeSessionRef: nativeRef,
+      lastHostTurnId: turn2.hostTurnId,
+      turnCount: 2,
+      values,
+    },
+  });
+
+  // Identical values must not rewrite the metadata file.
+  const stamp = await stat(metadataPath, { bigint: true });
+  await store.saveUsageSnapshot(threadId, nativeRef, values);
+  expect((await stat(metadataPath, { bigint: true })).mtimeNs).toBe(stamp.mtimeNs);
+  expect((await stat(metadataPath, { bigint: true })).ino).toBe(stamp.ino);
+
+  // Mismatched nativeSessionRef must be ignored.
+  const wrongRef = nativeSessionRefSchema.parse({ ...nativeRef, nativeSessionId: "other" });
+  expect((await store.saveUsageSnapshot(threadId, wrongRef, null)).usageSnapshot?.values).toEqual(
+    values,
+  );
+
+  // Forward-compatible parsing: extra future fields inside usageSnapshot & values are tolerated.
+  await store.close();
+  const rawMeta = JSON.parse(await readFile(metadataPath, "utf8"));
+  rawMeta.usageSnapshot.futureEnvelopeField = "ignored-by-older-reader";
+  rawMeta.usageSnapshot.values.futureMetric = 999;
+  await writeFile(metadataPath, JSON.stringify(rawMeta));
+  const reopened = new MappingStore({ directory });
+  await reopened.initialize();
+  expect((await reopened.getThread(threadId))?.usageSnapshot?.values).toEqual(values);
+
+  // In-place last-turn rollback (same nativeSessionRef) clears stale usageSnapshot.
+  const current = await reopened.getThread(threadId);
+  if (!current) throw new Error("Missing thread");
+  const rolledBack = await reopened.replaceReadySessionAfterLastTurn({
+    hostThreadId: threadId,
+    expectedRevision: current.revision,
+    expectedNativeSessionRef: nativeRef,
+    nativeSessionRef: nativeRef,
+    turnMappings: [turn1],
+  });
+  expect(rolledBack.usageSnapshot).toBeUndefined();
+  expect(JSON.parse(await readFile(metadataPath, "utf8"))).not.toHaveProperty("usageSnapshot");
+  expect(JSON.parse(await readFile(corePath, "utf8"))).not.toHaveProperty("usageSnapshot");
+
+  // Delayed save carrying the pre-rollback boundary must be rejected even on the same nativeSessionRef,
+  // and must remain rejected after a new turn restores the same turn count with a different turn ID.
+  const staleAfterRollback = await reopened.saveUsageSnapshot(threadId, nativeRef, values, {
+    turnCount: 2,
+    lastHostTurnId: turn2.hostTurnId,
+  });
+  expect(staleAfterRollback.usageSnapshot).toBeUndefined();
+  const turn3 = mapping(3);
+  await reopened.upsertTurnMappings(threadId, [turn3]);
+  const staleAfterNewTurn = await reopened.saveUsageSnapshot(threadId, nativeRef, values, {
+    turnCount: 2,
+    lastHostTurnId: turn2.hostTurnId,
+  });
+  expect(staleAfterNewTurn.usageSnapshot).toBeUndefined();
+  expect(JSON.parse(await readFile(metadataPath, "utf8"))).not.toHaveProperty("usageSnapshot");
+  // Roll back turn3 to return to [turn1] before continuing.
+  const currentBeforeTrim = await reopened.getThread(threadId);
+  if (!currentBeforeTrim) throw new Error("Missing thread");
+  await reopened.replaceReadySessionAfterLastTurn({
+    hostThreadId: threadId,
+    expectedRevision: currentBeforeTrim.revision,
+    expectedNativeSessionRef: nativeRef,
+    nativeSessionRef: nativeRef,
+    turnMappings: [turn1],
+  });
+
+  // Re-save on 1 turn, then shrink turnMappings via reconcileTurnMappings -> clears usageSnapshot.
+  await reopened.saveUsageSnapshot(threadId, nativeRef, values);
+  expect((await reopened.getThread(threadId))?.usageSnapshot?.turnCount).toBe(1);
+  const reconciled = await reopened.reconcileTurnMappings(threadId, []);
+  expect(reconciled.usageSnapshot).toBeUndefined();
+  expect(reconciled.preview).toBe("keep preview");
+
+  // Corrupt usageSnapshot degrades to undefined without losing organization metadata.
+  await reopened.close();
+  const corruptMeta = JSON.parse(await readFile(metadataPath, "utf8"));
+  corruptMeta.usageSnapshot = {
+    nativeSessionRef: nativeRef,
+    values: { contextUsedTokens: 100 }, // missing contextWindowTokens
+  };
+  await writeFile(metadataPath, JSON.stringify(corruptMeta));
+  const afterCorrupt = new MappingStore({ directory });
+  await afterCorrupt.initialize();
+  const recordAfterCorrupt = await afterCorrupt.getThread(threadId);
+  expect(recordAfterCorrupt).toMatchObject({ preview: "keep preview", projectId: "project" });
+  expect(recordAfterCorrupt?.usageSnapshot).toBeUndefined();
+
+  // Legacy record without usageSnapshot loads cleanly.
+  await afterCorrupt.close();
+  const legacyMeta = JSON.parse(await readFile(metadataPath, "utf8"));
+  delete legacyMeta.usageSnapshot;
+  await writeFile(metadataPath, JSON.stringify(legacyMeta));
+  const legacyStore = new MappingStore({ directory });
+  await legacyStore.initialize();
+  const legacyRecord = await legacyStore.getThread(threadId);
+  expect(legacyRecord).toMatchObject({ preview: "keep preview", projectId: "project" });
+  expect(legacyRecord?.usageSnapshot).toBeUndefined();
+  await legacyStore.close();
 });

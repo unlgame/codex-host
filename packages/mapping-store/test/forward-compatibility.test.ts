@@ -2,7 +2,13 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 
-import { hostThreadIdSchema } from "@codexhost/shared-contracts";
+import {
+  harnessIdSchema,
+  hostThreadIdSchema,
+  hostTurnIdSchema,
+  nativeSessionRefSchema,
+  nativeTurnRefSchema,
+} from "@codexhost/shared-contracts";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
@@ -10,6 +16,7 @@ import {
   storedThreadCoreV1Schema,
   storedThreadMetadataV1Schema,
   storedThreadRecordV1Schema,
+  storedTurnMappingV1Schema,
 } from "../src/index.js";
 
 const directories: string[] = [];
@@ -37,7 +44,7 @@ const record = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 const extensions = {
-  usageMeasurements: { values: { inputTokens: 123 }, futureDetail: [null, "opaque"] },
+  futureMeasurements: { values: { inputTokens: 123 }, futureDetail: [null, "opaque"] },
   futureFlag: false,
 };
 
@@ -124,7 +131,7 @@ describe("Mapping Store forward compatibility", () => {
     try {
       await first.initialize();
       await expect(first.getThread(threadId)).resolves.toMatchObject({ projectId: "project-a" });
-      await expect(first.getThread(threadId)).resolves.not.toHaveProperty("usageMeasurements");
+      await expect(first.getThread(threadId)).resolves.not.toHaveProperty("futureMeasurements");
       await first.updateMetadata(threadId, { projectId: "project-b" });
       expect(await readJson(metadataFile)).toMatchObject({ ...extensions, projectId: "project-b" });
       await first.updateMetadata(threadId, { projectId: null });
@@ -135,7 +142,7 @@ describe("Mapping Store forward compatibility", () => {
       });
       expect(
         await readJson(path.join(directory, "threads", `${threadId}.json`)),
-      ).not.toHaveProperty("usageMeasurements");
+      ).not.toHaveProperty("futureMeasurements");
       await expect(readdir(path.join(directory, "quarantine"))).resolves.toEqual([]);
     } finally {
       await first.close();
@@ -172,5 +179,122 @@ describe("Mapping Store forward compatibility", () => {
         projectId: 42,
       }).success,
     ).toBe(false);
+  });
+
+  it("keeps turnTimes out of core thread files, preserves unknown turn mapping/metadata fields, and prunes removed turns", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ch-turn-times-compat-"));
+    const compatThreadId = hostThreadIdSchema.parse("turn-times-compat-thread");
+    const turnId = hostTurnIdSchema.parse("turn-times-compat-turn");
+    const harnessId = harnessIdSchema.parse("opencode");
+    const nativeSessionRef = nativeSessionRefSchema.parse({
+      harnessId,
+      nativeSessionId: "session-compat",
+      formatVersion: 1,
+    });
+    const nativeTurnRef = nativeTurnRefSchema.parse({
+      harnessId,
+      nativeSessionId: "session-compat",
+      nativeTurnKey: "native-turn-1",
+      formatVersion: 1,
+    });
+
+    expect(
+      storedTurnMappingV1Schema.safeParse({
+        hostTurnId: turnId,
+        nativeTurnRef,
+        futureTiming: { startedAtMs: 10 },
+      }).success,
+    ).toBe(true);
+
+    const store = new MappingStore({ directory });
+    try {
+      await store.initialize();
+      await store.createProvisional({
+        hostThreadId: compatThreadId,
+        createRequestId: "req-turn-times-compat",
+        harnessId,
+        cwd: "/project",
+        transportModelId: "default",
+        ephemeral: false,
+        historyMode: "paginated",
+      });
+      await store.commitReady({
+        hostThreadId: compatThreadId,
+        nativeSessionRef,
+        turnMappings: [{ hostTurnId: turnId, nativeTurnRef }],
+      });
+      await store.close();
+
+      const metadataPath = path.join(directory, "thread-metadata", `${compatThreadId}.json`);
+      await mkdir(path.dirname(metadataPath), { recursive: true });
+      await writeFile(
+        metadataPath,
+        JSON.stringify({ formatVersion: 1, hostThreadId: compatThreadId, ...extensions }),
+        "utf8",
+      );
+
+      const reopened = new MappingStore({ directory });
+      try {
+        await reopened.initialize();
+        await reopened.saveTurnTimes(compatThreadId, {
+          [turnId]: { startedAtMs: 1_000, completedAtMs: 2_500 },
+        });
+        expect(
+          await readJson(path.join(directory, "threads", `${compatThreadId}.json`)),
+        ).not.toHaveProperty("turnTimes");
+        expect(await readJson(metadataPath)).toMatchObject({
+          ...extensions,
+          turnTimes: { [turnId]: { startedAtMs: 1_000, completedAtMs: 2_500 } },
+        });
+
+        const reconciled = await reopened.reconcileTurnMappings(compatThreadId, []);
+        expect(reconciled.turnTimes).toBeUndefined();
+        expect(await readJson(metadataPath)).toEqual({
+          formatVersion: 1,
+          hostThreadId: compatThreadId,
+          ...extensions,
+        });
+        await reopened.close();
+
+        await writeFile(
+          metadataPath,
+          JSON.stringify({
+            formatVersion: 1,
+            hostThreadId: compatThreadId,
+            turnTimes: { [turnId]: { startedAtMs: 20, completedAtMs: 10 } },
+          }),
+          "utf8",
+        );
+        const tolerant = new MappingStore({ directory });
+        try {
+          await tolerant.initialize();
+          const loaded = await tolerant.getThread(compatThreadId);
+          expect(loaded?.turnTimes).toBeUndefined();
+          await expect(readdir(path.join(directory, "quarantine"))).resolves.toEqual([]);
+
+          // Block metadata file writes with a directory and verify core reconciliation still persists.
+          await tolerant.saveTurnTimes(compatThreadId, {});
+          await rm(metadataPath, { recursive: true, force: true });
+          await tolerant.reconcileTurnMappings(compatThreadId, [
+            { hostTurnId: turnId, nativeTurnRef },
+          ]);
+          await tolerant.saveTurnTimes(compatThreadId, {
+            [turnId]: { startedAtMs: 5_000, completedAtMs: 6_000 },
+          });
+          await rm(metadataPath, { force: true });
+          await mkdir(metadataPath, { recursive: true });
+          const coreReconciled = await tolerant.reconcileTurnMappings(compatThreadId, []);
+          expect(coreReconciled.turnMappings).toEqual([]);
+          expect(coreReconciled.turnTimes).toBeUndefined();
+        } finally {
+          await tolerant.close();
+        }
+      } finally {
+        await reopened.close().catch(() => undefined);
+      }
+    } finally {
+      await store.close().catch(() => undefined);
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

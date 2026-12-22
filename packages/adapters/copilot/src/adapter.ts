@@ -1,6 +1,6 @@
 import path from "node:path";
 import { realpath, stat } from "node:fs/promises";
-import type { CopilotClient } from "@github/copilot-sdk";
+import type { CopilotClient } from "@microsoft/copilot-sdk";
 import type {
   HarnessAdapter,
   HarnessError,
@@ -17,13 +17,19 @@ import {
 } from "@codexhost/shared-contracts";
 import { createCopilotClient, copilotEnvironment } from "./client.js";
 import { resolveCopilotExecutable } from "./command.js";
-import { modelCatalog, readModels } from "./configuration.js";
+import { modelCatalog, normalizeStoredCopilotModelRef, readModels } from "./configuration.js";
 import { bounded, failure, nativeError, CopilotOperationError } from "./errors.js";
 import { forkBoundary, readPersistedEvents, rootMessages } from "./history.js";
 import { copilotId, sessionIdFromRef, sessionRef, sessionIsUnattended } from "./refs.js";
-import { CopilotHarnessSession, copilotCapabilities } from "./session.js";
+import { COPILOT_COMMAND_CATALOG, CopilotHarnessSession, copilotCapabilities } from "./session.js";
 import { projectHistory } from "./projection.js";
 import { CopilotAccount } from "./account.js";
+import { CopilotAuthController, type CopilotAuthDependencies } from "./auth.js";
+
+export interface CopilotAdapterOptions {
+  authSlotsDir?: string | undefined;
+  authDependencies?: CopilotAuthDependencies | undefined;
+}
 
 const permissionModes = harnessPermissionModeCatalogSchema.parse({
   defaultModeId: "manual",
@@ -55,25 +61,48 @@ const permissionModes = harnessPermissionModeCatalogSchema.parse({
 });
 
 export class CopilotAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef = normalizeStoredCopilotModelRef;
   readonly harnessId = copilotId;
+  readonly auth: CopilotAuthController;
+  readonly commandCatalog = COPILOT_COMMAND_CATALOG;
   private readonly sessions = new Map<string, CopilotHarnessSession>();
   private readonly clients = new Set<CopilotClient>();
-  private readonly inspections = new Map<string, Extract<HarnessInspection, { status: "ready" }>>();
+  private readonly inspections = new Map<string, HarnessInspection>();
   private readonly inspectionsInFlight = new Map<string, Promise<HarnessInspection>>();
+  private readonly inspectionTasks = new Set<Promise<HarnessInspection>>();
   private closed = false;
   private readonly account: CopilotAccount;
+  private readonly hasAuthSlots: boolean;
 
-  constructor(private readonly environment: NodeJS.ProcessEnv) {
-    this.account = new CopilotAccount(environment);
+  constructor(
+    private readonly environment: NodeJS.ProcessEnv,
+    options?: CopilotAdapterOptions,
+  ) {
+    this.hasAuthSlots = Boolean(options?.authSlotsDir);
+    this.auth = new CopilotAuthController({
+      baseEnvironment: environment,
+      authSlotsDir: options?.authSlotsDir,
+      dependencies: options?.authDependencies,
+      onAuthChanged: () => this.invalidateAuthCaches(),
+    });
+    this.account = new CopilotAccount(() => this.auth.effectiveEnvironment());
   }
 
-  inspectAccount() {
+  private invalidateAuthCaches(): void {
+    this.inspections.clear();
+    this.inspectionsInFlight.clear();
+    this.account.invalidate();
+  }
+
+  async inspectAccount() {
+    if (this.hasAuthSlots) await this.auth.ensureEnvironmentLoaded();
     return this.account.inspect();
   }
   credits() {
     return this.account.credits();
   }
   async refreshCredits() {
+    if (this.hasAuthSlots) await this.auth.ensureEnvironmentLoaded();
     return (await this.account.refresh())?.credits ?? null;
   }
 
@@ -85,13 +114,27 @@ export class CopilotAdapter implements HarnessAdapter {
       };
     const cwd = path.resolve(input.cwd ?? this.environment.HOME ?? process.cwd());
     const pending = this.inspectionsInFlight.get(cwd);
+    if (input.refresh) {
+      this.inspections.clear();
+      this.inspectionsInFlight.clear();
+      if (pending) this.inspectionsInFlight.set(cwd, pending);
+    }
     if (pending) return pending;
     const cached = this.inspections.get(cwd);
-    if (!input.refresh && cached) return cached;
-    this.inspections.delete(cwd);
-    const inspection = this.inspectCwd(cwd);
+    if (cached) return cached;
+    const inspection = this.inspectCwd(cwd).then((result) => {
+      if (
+        !this.closed &&
+        (result.status === "ready" || result.status === "notInstalled") &&
+        this.inspectionsInFlight.get(cwd) === inspection
+      )
+        this.inspections.set(cwd, result);
+      return result;
+    });
     this.inspectionsInFlight.set(cwd, inspection);
+    this.inspectionTasks.add(inspection);
     return inspection.finally(() => {
+      this.inspectionTasks.delete(inspection);
       if (this.inspectionsInFlight.get(cwd) === inspection) this.inspectionsInFlight.delete(cwd);
     });
   }
@@ -101,8 +144,13 @@ export class CopilotAdapter implements HarnessAdapter {
     let result: HarnessInspection;
     let stage = "inspect.start";
     try {
-      client = createCopilotClient({ cwd, environment: this.environment });
+      const effectiveEnvironment = this.hasAuthSlots
+        ? await this.auth.ensureEnvironmentLoaded()
+        : this.environment;
+      client = await createCopilotClient({ cwd, environment: effectiveEnvironment });
       this.clients.add(client);
+      if (this.closed)
+        throw new CopilotOperationError("invalidState", "Copilot Adapter is closed.");
       await bounded(client.start());
       if (this.closed)
         throw new CopilotOperationError("invalidState", "Copilot Adapter is closed.");
@@ -162,7 +210,6 @@ export class CopilotAdapter implements HarnessAdapter {
         status: "unavailable",
         error: { code: "invalidState", message: "Copilot Adapter is closed.", retryable: false },
       };
-    if (result.status === "ready") this.inspections.set(cwd, result);
     return result;
   }
 
@@ -178,16 +225,31 @@ export class CopilotAdapter implements HarnessAdapter {
     try {
       if (!path.isAbsolute(input.cwd))
         return failure("invalidRequest", "Copilot cwd must be absolute.");
-      if (!(await stat(input.cwd)).isDirectory())
+      let cwdStats: Awaited<ReturnType<typeof stat>>;
+      try {
+        cwdStats = await stat(input.cwd);
+      } catch (error) {
+        const code =
+          error !== null && typeof error === "object" && "code" in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (code === "ENOENT" || code === "ENOTDIR")
+          return failure("invalidRequest", "Copilot cwd must be an existing directory.");
+        throw error;
+      }
+      if (!cwdStats.isDirectory())
         return failure("invalidRequest", "Copilot cwd must be a directory.");
+      const effectiveEnvironment = this.hasAuthSlots
+        ? await this.auth.ensureEnvironmentLoaded()
+        : this.environment;
       resolveCopilotExecutable({
-        environment: copilotEnvironment(this.environment, input.environment),
+        environment: copilotEnvironment(effectiveEnvironment, input.environment),
       });
       if (input.kind === "fork" || input.kind === "rollbackLastTurn")
         return await this.derive(input);
       if (input.kind === "resume" && this.sessions.has(sessionIdFromRef(input.nativeRef)))
         return failure("sessionBusy", "Copilot session already has a writer.");
-      const session = new CopilotHarnessSession(input, this.environment, () =>
+      const session = new CopilotHarnessSession(input, effectiveEnvironment, () =>
         this.sessions.delete(session.nativeId),
       );
       this.sessions.set(session.nativeId, session);
@@ -229,9 +291,10 @@ export class CopilotAdapter implements HarnessAdapter {
     sourceId: string,
     source?: CopilotHarnessSession,
   ): Promise<HarnessResult<HarnessSession>> {
-    const client = createCopilotClient({
+    const effectiveEnvironment = await this.auth.ensureEnvironmentLoaded();
+    const client = await createCopilotClient({
       cwd: input.cwd,
-      environment: this.environment,
+      environment: effectiveEnvironment,
       ...(input.environment ? { sessionEnvironment: input.environment } : {}),
     });
     this.clients.add(client);
@@ -244,6 +307,7 @@ export class CopilotAdapter implements HarnessAdapter {
       return { ok: false, error: primary };
     };
     try {
+      if (this.closed) return reject("invalidState", "Copilot Adapter is closed.");
       await bounded(client.start());
       if (
         !source &&
@@ -422,11 +486,12 @@ export class CopilotAdapter implements HarnessAdapter {
     this.closed = true;
     this.inspections.clear();
     const results = await Promise.allSettled([
+      this.auth.dispose(),
       ...[...this.sessions.values()].map((session) => session.close()),
       this.account.close(),
       ...[...this.clients].map((client) => client.forceStop()),
     ]);
-    await Promise.allSettled([...this.inspectionsInFlight.values()]);
+    await Promise.allSettled(this.inspectionTasks);
     this.inspectionsInFlight.clear();
     if (results.some((result) => result.status === "rejected"))
       throw new Error("Copilot sessions could not all be closed; retry close.");

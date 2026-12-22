@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   catalogModelForRef,
+  isKnownHarnessDefaultModel,
+  sameHarnessModelRef,
+  decodeHarnessPluginRoute,
+  encodeHarnessPluginRoute,
+  harnessPluginRouteSchema,
   HARNESS_MODEL_REF_MAX_LENGTH,
   HARNESS_THINKING_OPTION_ID_MAX_LENGTH,
   THREAD_OWNERSHIP_LIST_MAX_LENGTH,
@@ -58,7 +63,7 @@ function readyInspection() {
 
 describe("Harness Model runtime contracts", () => {
   it("resolves an advertised Fast ref to the same Model without adding a menu row", () => {
-    const fast = { id: "priority" };
+    const fast = { ...firstRef, serviceTier: "priority" };
     const catalog = harnessModelCatalogSchema.parse({
       models: [{ ref: firstRef, fastModel: fast, label: "Model" }],
       defaultModel: fast,
@@ -66,15 +71,24 @@ describe("Harness Model runtime contracts", () => {
     });
     expect(catalog.models).toHaveLength(1);
     expect(catalogModelForRef(catalog, harnessModelRefSchema.parse(fast))).toBe(catalog.models[0]);
+    expect(sameHarnessModelRef(harnessModelRefSchema.parse(firstRef), catalog.defaultModel)).toBe(
+      false,
+    );
     expect(
-      catalogModelForRef(catalog, harnessModelRefSchema.parse({ id: "unknown" })),
+      catalogModelForRef(
+        catalog,
+        harnessModelRefSchema.parse({ ...firstRef, serviceTier: "ultrafast" }),
+      ),
     ).toBeUndefined();
-    expect(
-      harnessModelCatalogSchema.safeParse({
-        ...catalog,
-        models: [{ ref: firstRef, fastModel: firstRef, label: "Model" }],
-      }).success,
-    ).toBe(false);
+    for (const fastModel of [firstRef, { ...secondRef, serviceTier: "priority" }]) {
+      expect(
+        harnessModelCatalogSchema.safeParse({
+          ...catalog,
+          defaultModel: firstRef,
+          models: [{ ref: firstRef, fastModel, label: "Model" }],
+        }).success,
+      ).toBe(false);
+    }
     expect(
       harnessModelCatalogSchema.safeParse({
         ...catalog,
@@ -188,15 +202,10 @@ describe("Harness Model runtime contracts", () => {
     }
   });
 
-  it("requires bounded transport-safe opaque Model refs", () => {
-    for (const id of [
-      "",
-      "   ",
-      "provider/model",
-      "provider:model",
-      "provider model",
-      "x".repeat(HARNESS_MODEL_REF_MAX_LENGTH + 1),
-    ]) {
+  it("preserves non-empty native Model IDs without control characters", () => {
+    for (const id of ["provider@model", "provider/model", "provider:model", " 模型 A ", "   "])
+      expect(harnessModelRefSchema.parse({ id })).toEqual({ id });
+    for (const id of ["", "model\n", "model\u0085", "x".repeat(HARNESS_MODEL_REF_MAX_LENGTH + 1)]) {
       expect(harnessModelRefSchema.safeParse({ id }).success).toBe(false);
     }
     expect(harnessModelRefSchema.parse(firstRef)).toEqual(firstRef);
@@ -256,6 +265,20 @@ describe("Harness Model runtime contracts", () => {
       }).success,
     ).toBe(false);
     expect(
+      harnessModelCatalogSchema.parse({
+        models: [{ ref: firstRef, label: "first" }],
+        thinkingOptions: [],
+        thinkingOptionsScope: "activeModel",
+      }).thinkingOptionsScope,
+    ).toBe("activeModel");
+    expect(
+      harnessModelCatalogSchema.safeParse({
+        models: [{ ref: firstRef, label: "first" }],
+        thinkingOptions: [],
+        thinkingOptionsScope: "unknown",
+      }).success,
+    ).toBe(false);
+    expect(
       harnessModelSelectionStateSchema.safeParse({
         effectiveThinkingOptionId: "high",
         availableThinkingOptions: [{ id: "off", label: "Off" }],
@@ -305,6 +328,30 @@ describe("Harness Model runtime contracts", () => {
       }).success,
     ).toBe(false);
   });
+
+  it.each(["模型 @/: A ", "模".repeat(512), "\ud800".repeat(512)])(
+    "round-trips the entire plugin route through Thread inspection (%#)",
+    (id) => {
+      const route = harnessPluginRouteSchema.parse({
+        harnessId: "a".repeat(128),
+        model: { id, serviceTier: "ultrafast" },
+        thinkingOptionId: "h".repeat(128),
+        permissionModeId: "p".repeat(128),
+        prewarm: true,
+      });
+      const inspection = threadInspectionSchema.parse({
+        owner: "external",
+        harnessId: route.harnessId,
+        transportModelId: encodeHarnessPluginRoute(route),
+        effectiveModel: route.model,
+        history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: false },
+        locked: true,
+      });
+      expect(
+        inspection.owner === "external" && decodeHarnessPluginRoute(inspection.transportModelId),
+      ).toEqual(route);
+    },
+  );
 
   it("validates fixed Thread ownership inspection without Native details", () => {
     expect(threadInspectionParamsSchema.parse({ threadId: "thread-1" })).toEqual({
@@ -357,7 +404,28 @@ describe("Harness Model runtime contracts", () => {
     };
 
     expect(threadOwnershipListParamsSchema.parse(params)).toEqual(params);
+    expect(
+      threadOwnershipListParamsSchema.parse({ ...params, includeRoleSnapshots: true }),
+    ).toEqual({ ...params, includeRoleSnapshots: true });
     expect(threadOwnershipListResultSchema.parse(result)).toEqual(result);
+    const roleSnapshot = {
+      slug: "reviewer",
+      name: "Code Reviewer",
+      avatar: "builtin:reviewer-otter" as const,
+      accentColor: "mist" as const,
+    };
+    const withRoles = {
+      threads: [
+        { threadId: "official-thread", owner: "codex" as const, roleSnapshot },
+        {
+          threadId: "pi-thread",
+          owner: "external" as const,
+          harnessId: "pi",
+          roleSnapshot,
+        },
+      ],
+    };
+    expect(threadOwnershipListResultSchema.parse(withRoles)).toEqual(withRoles);
     for (const invalid of [
       { threadIds: [] },
       { threadIds: ["thread-1", "thread-1"] },
@@ -415,5 +483,18 @@ describe("Harness Model runtime contracts", () => {
         },
       }).success,
     ).toBe(false);
+  });
+
+  it("identifies concrete pre-session default models and excludes black-box or placeholder defaults", () => {
+    expect(isKnownHarnessDefaultModel("codex", "gpt-5.4")).toBe(true);
+    expect(isKnownHarnessDefaultModel("codex", "gpt-5.4\u001fpriority")).toBe(true);
+    expect(isKnownHarnessDefaultModel("pi", "provider/model-v1")).toBe(true);
+    expect(isKnownHarnessDefaultModel("deepseek-harness", "deepseek-v4-pro")).toBe(true);
+    expect(isKnownHarnessDefaultModel("claude-code", "default")).toBe(false);
+    expect(isKnownHarnessDefaultModel("claude-code", "Default")).toBe(false);
+    expect(isKnownHarnessDefaultModel("claude-code", "default\u001fpriority")).toBe(false);
+    expect(isKnownHarnessDefaultModel("antigravity", "gemini-4-neon")).toBe(false);
+    expect(isKnownHarnessDefaultModel("codex", undefined)).toBe(false);
+    expect(isKnownHarnessDefaultModel("codex", "   ")).toBe(false);
   });
 });

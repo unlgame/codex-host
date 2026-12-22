@@ -53,7 +53,7 @@ describe("WorkBuddy desktop application updates", () => {
         canUpdate: false,
         manualUpdateUrl: `${installerRoot}/${target}/WorkBuddy-${target}-5.8.4.41366630-73952edb.${extension}`,
       });
-      expect(mocks.resolve).toHaveBeenCalledWith(environment, { platform });
+      expect(mocks.resolve).toHaveBeenCalledWith(environment, { platform, distribution: "global" });
       expect(fetchText).toHaveBeenCalledWith(
         `https://www.workbuddy.ai/v2/update?platform=workbuddy-${target}`,
       );
@@ -90,6 +90,33 @@ describe("WorkBuddy desktop application updates", () => {
     expect(readProduct).toHaveBeenCalledWith(
       "D:\\Apps\\WorkBuddy\\resources\\app.asar.unpacked\\cli\\product.json",
     );
+  });
+
+  it("reads the Linux app version without a Linux update feed", async () => {
+    const cli = "/opt/WorkBuddy/resources/app.asar.unpacked/cli/bin/codebuddy";
+    mocks.resolve.mockReturnValue({ executable: "/opt/WorkBuddy/workbuddy", bundle: { cli } });
+    const readProduct = vi.fn(async () => ({
+      applicationName: "WorkBuddy",
+      genieVersion: "5.6.2",
+      updateUrl: null,
+    }));
+    const fetchText = vi.fn();
+    const result = await createWorkBuddyInstallation(
+      {},
+      { platform: "linux", arch: "x64", readProduct, fetchText },
+    )("check");
+    expect(readProduct).toHaveBeenCalledWith(
+      "/opt/WorkBuddy/resources/app.asar.unpacked/cli/product.json",
+    );
+    expect(result).toMatchObject({
+      currentVersion: "5.6.2",
+      latestVersion: "Unknown",
+      latestVersionKind: "unknown",
+      updateAvailable: false,
+      canUpdate: false,
+    });
+    expect(fetchText).not.toHaveBeenCalled();
+    expect(mocks.run).not.toHaveBeenCalled();
   });
 
   it("keeps the China edition on its own public channel", async () => {
@@ -237,10 +264,51 @@ describe("WorkBuddy desktop application updates", () => {
       await expect(adapter.installation("check")).rejects.toThrow("selected installation");
       expect(mocks.resolve).toHaveBeenCalledWith(
         { CODEXHOST_WORKBUDDY_COMMAND: "/saved/install" },
-        { platform: process.platform },
+        { platform: process.platform, distribution: "global" },
       );
     } finally {
       await adapter.close();
     }
+  });
+
+  it("checks the China release through its own launch override and update channel", async () => {
+    mocks.resolve.mockReturnValue({
+      executable: "/Applications/WorkBuddy.app/Contents/MacOS/Electron",
+      bundle: {
+        cli: "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy",
+      },
+    });
+    const readProduct = vi.fn(async () => ({
+      applicationName: "workbuddy",
+      genieVersion: "5.6.2.39298511",
+      updateUrl: "https://www.workbuddy.cn",
+    }));
+    const fetchText = vi.fn(async () =>
+      feed("darwin-arm64", "5.6.2.39458645", "https://download.codebuddy.cn/workbuddy/saas"),
+    );
+    const environment = {
+      CODEXHOST_WORKBUDDY_COMMAND: "/international/install",
+      CODEXHOST_WORKBUDDYCN_COMMAND: "/china/install",
+    };
+    const installation = createWorkBuddyInstallation(environment, {
+      platform: "darwin",
+      arch: "arm64",
+      distribution: "cn",
+      readProduct,
+      fetchText,
+    });
+    await expect(installation("check")).resolves.toMatchObject({
+      currentVersion: "5.6.2",
+      latestVersion: "5.6.2",
+      versionKind: "application",
+      updateAvailable: false,
+    });
+    expect(mocks.resolve).toHaveBeenCalledWith(environment, {
+      platform: "darwin",
+      distribution: "cn",
+    });
+    expect(fetchText).toHaveBeenCalledWith(
+      "https://www.workbuddy.cn/v2/update?platform=workbuddy-darwin-arm64",
+    );
   });
 });

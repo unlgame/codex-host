@@ -4,6 +4,8 @@ import { dataDirectory } from "./paths.js";
 import type {
   UpdateCheckResult,
   UpdateInstallation,
+  UpdateReleaseHistoryEntry,
+  UpdateReleaseHistoryResult,
   UpdateStartResult,
   UpdateStatus,
   UpdateStatusResult,
@@ -18,10 +20,11 @@ import {
   discoverActiveUpdateStatus,
   discoverRecentCompletedUpdateStatus,
   createNpmReleaseAvailability,
-  fetchLatestCnbRelease,
+  FORK_GITHUB_REPO,
   fetchLatestGitHubManifestRelease,
   fetchLatestNpmRelease,
   fetchLatestRelease,
+  fetchRecentGitHubReleases,
   formatUpdateError,
   readStagedUpdate,
   recoverUpdateOperationLock,
@@ -32,6 +35,7 @@ import {
   type BackgroundUpdateManager,
   type BackgroundUpdateStatus,
   type CodexhostLatestRelease,
+  type CodexhostReleaseHistoryEntry,
   type CommonUpdateOptions,
   type DistributionMetadata,
   type NpmRuntimePaths,
@@ -40,6 +44,9 @@ import {
 } from "@codexhost/update-manager";
 
 const ERROR_MAX_LENGTH = 500;
+const DEFAULT_CONSOLE_CHECK_CACHE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_CONSOLE_RELEASES_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_CONSOLE_RELEASES_LIMIT = 8;
 
 export class ConsoleUpdateError extends Error {
   constructor(
@@ -63,7 +70,15 @@ export interface ConsoleUpdateTarget {
 }
 
 export interface ConsoleUpdates {
-  check(target: ConsoleUpdateTarget, signal?: AbortSignal): Promise<UpdateCheckResult>;
+  check(
+    target: ConsoleUpdateTarget,
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; force?: boolean },
+  ): Promise<UpdateCheckResult>;
+  releases?(options?: {
+    force?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<UpdateReleaseHistoryResult>;
   start(target: ConsoleUpdateTarget): Promise<UpdateStartResult>;
   status(): Promise<UpdateStatusResult>;
 }
@@ -81,6 +96,10 @@ export interface CreateConsoleUpdatesOptions {
   stateDirectory?: string;
   manager?: BackgroundUpdateManager;
   fetchLatest?(signal?: AbortSignal): Promise<CodexhostLatestRelease>;
+  fetchRecentReleases?(options?: {
+    limit?: number;
+    signal?: AbortSignal;
+  }): Promise<readonly CodexhostReleaseHistoryEntry[]>;
   npmRelease?: NpmReleaseAvailability;
 }
 
@@ -130,13 +149,32 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
     if (options.fetchLatest) return options.fetchLatest(signal);
     return fetchLatestRelease({
       timeoutMs: 15_000,
+      githubRepo: FORK_GITHUB_REPO,
+      cnbMirror: false,
+      r2Mirror: false,
       ...(signal ? { signal } : {}),
       ...(currentVersion ? { currentVersion } : {}),
-      fetchGitHub: (githubSignal) => fetchLatestGitHubManifestRelease({ signal: githubSignal }),
-      fetchCnb: (cnbSignal) => fetchLatestCnbRelease({ signal: cnbSignal }),
+      fetchGitHub: (githubSignal) =>
+        fetchLatestGitHubManifestRelease({ signal: githubSignal, githubRepo: FORK_GITHUB_REPO }),
     });
   };
   let candidate: CodexhostLatestRelease | null = null;
+  let cachedCheck: {
+    versionKey: string;
+    release: CodexhostLatestRelease;
+    checkedAt: number;
+    installable: { available: boolean; error: string | null };
+  } | null = null;
+  let cachedReleases: {
+    entries: readonly UpdateReleaseHistoryEntry[];
+    fetchedAt: number;
+    capacity: number;
+  } | null = null;
+  let activeCheckRefresh: Promise<void> | null = null;
+  let activeReleases: {
+    capacity: number;
+    promise: Promise<UpdateReleaseHistoryResult>;
+  } | null = null;
   let handedOff = false;
 
   const resolveConsoleNpmPaths = async (target: ConsoleUpdateTarget): Promise<NpmRuntimePaths> => {
@@ -219,7 +257,7 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
       }
     }
     try {
-      selectInstallerReleaseArtifact(release, metadata.target);
+      selectInstallerReleaseArtifact(release, metadata.target, { githubRepo: FORK_GITHUB_REPO });
       return { available: true, error: null };
     } catch {
       return {
@@ -263,7 +301,9 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
         npmLauncherPath: npm.npmLauncherPath,
       });
     }
-    const artifact = selectInstallerReleaseArtifact(release, metadata.target).source;
+    const artifact = selectInstallerReleaseArtifact(release, metadata.target, {
+      githubRepo: FORK_GITHUB_REPO,
+    }).source;
     if (kind === "windows-installer") {
       return manager.prepareWindowsInstaller({ ...common, artifact, installRoot: resourcesRoot });
     }
@@ -276,7 +316,14 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
   }
 
   return Object.freeze({
-    async check(target: ConsoleUpdateTarget, signal?: AbortSignal): Promise<UpdateCheckResult> {
+    async check(
+      target: ConsoleUpdateTarget,
+      signalOrOptions?: AbortSignal | { signal?: AbortSignal; force?: boolean },
+    ): Promise<UpdateCheckResult> {
+      const signal =
+        signalOrOptions && "aborted" in signalOrOptions ? signalOrOptions : signalOrOptions?.signal;
+      const force =
+        signalOrOptions && !("aborted" in signalOrOptions) ? signalOrOptions.force === true : false;
       const metadata = target.distribution;
       const runtime = metadata
         ? null
@@ -303,12 +350,67 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
         await cleanupTerminalUpdateState(stateDirectory());
         await cleanupStagedUpdates(stateDirectory(), { currentVersion: metadata.version });
         status = await latestStatus();
-        const release = await resolveReleaseForTarget(metadata, target, metadata.version, signal);
-        candidate = release;
+        const versionKey = `${metadata.version}:${metadata.distribution}:${metadata.target}`;
+        const cacheMatches =
+          !force && cachedCheck !== null && cachedCheck.versionKey === versionKey;
+        let release: CodexhostLatestRelease;
+        let installationAvailable: boolean;
+        let error: string | null;
+        let checkedAt: number;
+        let stale = false;
+        if (cacheMatches && cachedCheck) {
+          release = cachedCheck.release;
+          const updateAvailable = compareSemanticVersions(metadata.version, release.version) < 0;
+          installationAvailable = updateAvailable ? cachedCheck.installable.available : false;
+          error = updateAvailable ? cachedCheck.installable.error : null;
+          checkedAt = cachedCheck.checkedAt;
+          stale = Date.now() - cachedCheck.checkedAt >= DEFAULT_CONSOLE_CHECK_CACHE_TTL_MS;
+          if (stale && !activeCheckRefresh) {
+            const refresh = (async () => {
+              try {
+                const freshRelease = await resolveReleaseForTarget(
+                  metadata,
+                  target,
+                  metadata.version,
+                );
+                candidate = freshRelease;
+                const freshUpdateAvailable =
+                  compareSemanticVersions(metadata.version, freshRelease.version) < 0;
+                const freshInstallable = freshUpdateAvailable
+                  ? await installable(metadata, target, freshRelease)
+                  : { available: false, error: null };
+                cachedCheck = {
+                  versionKey,
+                  release: freshRelease,
+                  checkedAt: Date.now(),
+                  installable: freshInstallable,
+                };
+              } catch {
+                // Keep the stale cached snapshot when background refresh fails.
+              }
+            })().finally(() => {
+              if (activeCheckRefresh === refresh) activeCheckRefresh = null;
+            });
+            activeCheckRefresh = refresh;
+          }
+        } else {
+          release = await resolveReleaseForTarget(metadata, target, metadata.version, signal);
+          candidate = release;
+          const updateAvailable = compareSemanticVersions(metadata.version, release.version) < 0;
+          const installableResult = updateAvailable
+            ? await installable(metadata, target, release)
+            : { available: false, error: null };
+          installationAvailable = installableResult.available;
+          error = installableResult.error;
+          checkedAt = Date.now();
+          cachedCheck = {
+            versionKey,
+            release,
+            checkedAt,
+            installable: installableResult,
+          };
+        }
         const updateAvailable = compareSemanticVersions(metadata.version, release.version) < 0;
-        const { available: installationAvailable, error } = updateAvailable
-          ? await installable(metadata, target, release)
-          : { available: false, error: null };
         let stagedVersion: string | null = null;
         if (updateAvailable && installationAvailable) {
           if (installationKind(metadata) === "npm") {
@@ -337,7 +439,9 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
               staged.target === metadata.target
             ) {
               try {
-                const selected = selectInstallerReleaseArtifact(release, metadata.target);
+                const selected = selectInstallerReleaseArtifact(release, metadata.target, {
+                  githubRepo: FORK_GITHUB_REPO,
+                });
                 const verified = await verifyStagedArtifact(
                   stateDirectory(),
                   staged,
@@ -359,11 +463,110 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
           releaseNotesUrl: release.releaseNotesUrl,
           status,
           error,
+          checkedAt,
+          ...(stale ? { stale: true } : {}),
           ...(stagedVersion ? { stagedVersion, backgroundPhase: "ready" as const } : {}),
         };
       } catch (error) {
         return { ...empty, status, error: boundedError(error) };
       }
+    },
+
+    async releases(
+      releaseOptions: { force?: boolean; limit?: number; signal?: AbortSignal } = {},
+    ): Promise<UpdateReleaseHistoryResult> {
+      const limit = Math.max(
+        1,
+        Math.min(20, Math.floor(releaseOptions.limit ?? DEFAULT_CONSOLE_RELEASES_LIMIT)),
+      );
+      if (
+        !releaseOptions.force &&
+        cachedReleases !== null &&
+        cachedReleases.entries.length > 0 &&
+        cachedReleases.capacity >= limit &&
+        Date.now() - cachedReleases.fetchedAt < DEFAULT_CONSOLE_RELEASES_TTL_MS
+      ) {
+        return {
+          releases: cachedReleases.entries.slice(0, limit),
+          fetchedAt: cachedReleases.fetchedAt,
+        };
+      }
+      if (!releaseOptions.force && activeReleases && activeReleases.capacity >= limit) {
+        const joined = await activeReleases.promise;
+        return {
+          ...joined,
+          releases: joined.releases.slice(0, limit),
+        };
+      }
+      const fetchReleases = async (): Promise<UpdateReleaseHistoryResult> => {
+        try {
+          const fetched = options.fetchRecentReleases
+            ? await options.fetchRecentReleases({
+                limit,
+                ...(releaseOptions.signal ? { signal: releaseOptions.signal } : {}),
+              })
+            : await fetchRecentGitHubReleases({
+                limit,
+                githubRepo: FORK_GITHUB_REPO,
+                ...(releaseOptions.signal ? { signal: releaseOptions.signal } : {}),
+              });
+          const entries: readonly UpdateReleaseHistoryEntry[] = Object.freeze(
+            fetched.map((entry) => ({
+              version: entry.version,
+              publishedAt: entry.publishedAt,
+              releaseNotes: entry.releaseNotes,
+              releaseNotesUrl: entry.releaseNotesUrl,
+            })),
+          );
+          const fetchedAt = Date.now();
+          if (entries.length > 0) {
+            if (
+              !cachedReleases ||
+              limit >= cachedReleases.capacity ||
+              Date.now() - cachedReleases.fetchedAt >= DEFAULT_CONSOLE_RELEASES_TTL_MS
+            ) {
+              cachedReleases = { entries, fetchedAt, capacity: limit };
+            }
+            return { releases: entries.slice(0, limit), fetchedAt };
+          }
+        } catch {
+          // Fall through to cached or candidate fallback.
+        }
+        if (cachedReleases && cachedReleases.entries.length > 0) {
+          return {
+            releases: cachedReleases.entries.slice(0, limit),
+            fetchedAt: cachedReleases.fetchedAt,
+            degraded: true,
+          };
+        }
+        if (candidate) {
+          return {
+            releases: [
+              {
+                version: candidate.version,
+                publishedAt: candidate.publishedAt ?? null,
+                releaseNotes: candidate.releaseNotes,
+                releaseNotesUrl: candidate.releaseNotesUrl,
+              },
+            ].slice(0, limit),
+            fetchedAt: cachedCheck?.checkedAt ?? null,
+            degraded: true,
+          };
+        }
+        return { releases: [], fetchedAt: null, degraded: true };
+      };
+      const flight = {
+        capacity: limit,
+        promise: fetchReleases().finally(() => {
+          if (activeReleases === flight) activeReleases = null;
+        }),
+      };
+      activeReleases = flight;
+      const result = await flight.promise;
+      return {
+        ...result,
+        releases: result.releases.slice(0, limit),
+      };
     },
 
     async start(target: ConsoleUpdateTarget): Promise<UpdateStartResult> {

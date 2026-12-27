@@ -283,9 +283,9 @@ describe("Host update coordinator", () => {
     );
   });
 
-  it("discovers updates purely via CNB mirror when GitHub CLI and API are unreachable", async () => {
+  it("ignores the upstream CNB mirror when GitHub CLI and API are unreachable", async () => {
     const fixture = await macFixture();
-    const bytes = Buffer.from("cnb-dmg-bytes");
+    discovery.cnb.mockClear();
     discovery.cli.mockResolvedValue(null);
     discovery.http.mockRejectedValue(new Error("ECONNREFUSED api.github.com"));
     discovery.cnb.mockResolvedValueOnce({
@@ -294,18 +294,7 @@ describe("Host update coordinator", () => {
       publishedAt: "2026-12-13T00:00:00.000Z",
       releaseNotes: "CNB Release 1.2.3",
       releaseNotesUrl: "https://github.com/BytePioneer-AI/codex-host/releases/tag/v1.2.3",
-      assets: [
-        {
-          name: "codexhost-1.2.3-macos-arm64.dmg",
-          size: bytes.length,
-          digest: `sha256:${digest(bytes)}`,
-          downloadUrl:
-            "https://cnb.cool/BytePioneer-AI/codex-host/-/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
-          alternateDownloadUrls: [
-            "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
-          ],
-        },
-      ],
+      assets: [],
     });
     const coordinator = createHostUpdateCoordinator({
       ...fixture,
@@ -313,14 +302,12 @@ describe("Host update coordinator", () => {
       architecture: "arm64",
     });
     const result = await coordinator.check();
-    expect(updateCheckResultSchema.parse(result)).toMatchObject({
+    expect(discovery.cnb).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
       currentVersion: "1.2.2",
-      installation: "macos-dmg",
-      latestVersion: "1.2.3",
-      updateAvailable: true,
-      installationAvailable: true,
-      releaseNotes: "CNB Release 1.2.3",
-      error: null,
+      latestVersion: null,
+      updateAvailable: false,
+      installationAvailable: false,
     });
   });
 
@@ -363,16 +350,12 @@ describe("Host update coordinator", () => {
     });
   });
 
-  it("converges check() and start() symmetrically even when GitHub returns an older version faster than CNB", async () => {
+  it("ignores a newer upstream CNB version when GitHub reports the installed version", async () => {
     const fixture = await npmFixture();
-    // Installed = 1.2.2, GitHub = 1.2.2 (faster), CNB = 1.3.0 (slightly slower).
+    discovery.cnb.mockClear();
     discovery.cli.mockResolvedValue(null);
-    discovery.http.mockResolvedValueOnce(release("1.2.2")).mockResolvedValueOnce(release("1.2.2"));
-    const slowCnb = async () => {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      return release("1.3.0");
-    };
-    discovery.cnb.mockImplementationOnce(slowCnb).mockImplementationOnce(slowCnb);
+    discovery.http.mockResolvedValue(release("1.2.2"));
+    discovery.cnb.mockResolvedValue(release("1.3.0"));
 
     const coordinator = createHostUpdateCoordinator({
       ...fixture,
@@ -382,23 +365,15 @@ describe("Host update coordinator", () => {
 
     await expect(coordinator.check()).resolves.toMatchObject({
       currentVersion: "1.2.2",
-      latestVersion: "1.3.0",
-      updateAvailable: true,
-      installationAvailable: true,
+      latestVersion: "1.2.2",
+      updateAvailable: false,
     });
-
-    const started = await coordinator.start();
-    expect(started.status).toMatchObject({
-      version: "1.3.0",
-      installation: "npm",
-    });
-    await vi.waitFor(async () => {
-      expect((await coordinator.status()).status?.phase).toBe("prepared");
-    });
+    expect(discovery.cnb).not.toHaveBeenCalled();
   });
 
-  it("does not fall back to npm dist-tags.latest when CNB returns a formal release equal to the installed version", async () => {
+  it("ignores the upstream CNB mirror and falls back to npm when GitHub fails", async () => {
     const fixture = await npmFixture();
+    discovery.cnb.mockClear();
     discovery.cli.mockResolvedValue(null);
     discovery.http.mockRejectedValue(
       new Error("GitHub latest Release request failed with HTTP 403"),
@@ -421,25 +396,13 @@ describe("Host update coordinator", () => {
       expect(updateCheckResultSchema.parse(result)).toMatchObject({
         currentVersion: "1.2.2",
         installation: "npm",
-        latestVersion: "1.2.2",
-        updateAvailable: false,
-        installationAvailable: false,
-        error: null,
-      });
-      expect(npmRegistry.latest).not.toHaveBeenCalled();
-
-      // When BOTH GitHub and CNB fail, npm fallback still resolves the release.
-      discovery.cnb.mockRejectedValueOnce(new Error("CNB unavailable"));
-      const fallbackResult = await coordinator.check();
-      expect(updateCheckResultSchema.parse(fallbackResult)).toMatchObject({
-        currentVersion: "1.2.2",
-        installation: "npm",
         latestVersion: "1.3.0",
         updateAvailable: true,
         installationAvailable: true,
         error: null,
       });
       expect(npmRegistry.latest).toHaveBeenCalledOnce();
+      expect(discovery.cnb).not.toHaveBeenCalled();
     } finally {
       npmRegistry.latest.mockReset();
       npmRegistry.latest.mockResolvedValue(null);
@@ -463,8 +426,7 @@ describe("Host update coordinator", () => {
       updateAvailable: false,
       installationAvailable: false,
     });
-    expect(result.error).toContain("GitHub: GitHub latest Release request failed with HTTP 403");
-    expect(result.error).toContain("CNB: CNB mirror unavailable in default mock");
+    expect(result.error).toContain("GitHub latest Release request failed with HTTP 403");
     expect(npmRegistry.latest).not.toHaveBeenCalled();
   });
 
@@ -523,8 +485,8 @@ describe("Host update coordinator", () => {
       expect(result).toMatchObject({ latestVersion: "1.2.3", error: null });
     }
 
-    // After the in-flight check settles, a subsequent check triggers a fresh discovery.
-    await expect(coordinator.check()).resolves.toMatchObject({
+    // After the in-flight check settles, a forced check triggers a fresh discovery.
+    await expect(coordinator.check({ force: true })).resolves.toMatchObject({
       latestVersion: "1.2.4",
       error: null,
     });
@@ -669,7 +631,7 @@ describe("Host update coordinator", () => {
             size: bytes.length,
             digest: `sha256:${digest(bytes)}`,
             downloadUrl:
-              "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
+              "https://github.com/unlgame/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
           },
         ],
       }),
@@ -936,7 +898,7 @@ describe("Host update coordinator", () => {
             size: bytes.length,
             digest: `sha256:${digest(bytes)}`,
             downloadUrl:
-              "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
+              "https://github.com/unlgame/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
           },
         ],
       }),
@@ -978,11 +940,24 @@ describe("Host update coordinator", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("recovers a stale active-update-v1.lock from a crashed run during background cycles", async () => {
+  it("recovers a stale active-update-v1.lock and cleans expired operations during background cycles", async () => {
     vi.useFakeTimers();
     const fixture = await macFixture();
     const stateDirectory = defaultUpdateStateDirectory("darwin", fixture.environment);
     const staleStatusPath = path.join(stateDirectory, "update-1.2.2-stale", "status-v1.json");
+    const expired = path.join(stateDirectory, "update-1.2.1-old");
+    await mkdir(expired, { recursive: true });
+    await writeFile(
+      path.join(expired, "status-v1.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        version: "1.2.1",
+        installation: "macos-dmg",
+        phase: "succeeded",
+        updatedAt: 1,
+      }),
+    );
+    await writeFile(path.join(expired, "update.dmg"), "old");
     await mkdir(path.dirname(staleStatusPath), { recursive: true });
     await writeFile(
       staleStatusPath,
@@ -1028,7 +1003,7 @@ describe("Host update coordinator", () => {
             size: bytes.length,
             digest: `sha256:${digest(bytes)}`,
             downloadUrl:
-              "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
+              "https://github.com/unlgame/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
           },
         ],
       }),
@@ -1038,6 +1013,10 @@ describe("Host update coordinator", () => {
       await vi.advanceTimersByTimeAsync(500);
       await vi.waitFor(async () => {
         expect(download).toHaveBeenCalledTimes(1);
+        // The silent cycle must clean up even if nobody opens the update page.
+        await expect(readFile(path.join(expired, "update.dmg"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
         expect((await coordinator.check()).backgroundPhase).toBe("ready");
       });
     } finally {
@@ -1081,7 +1060,7 @@ describe("Host update coordinator", () => {
             size: bytes.length,
             digest: `sha256:${digest(bytes)}`,
             downloadUrl:
-              "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
+              "https://github.com/unlgame/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
           },
         ],
       }),
@@ -1160,7 +1139,7 @@ describe("Host update coordinator", () => {
             size: bytes.length,
             digest: `sha256:${digest(bytes)}`,
             downloadUrl:
-              "https://github.com/BytePioneer-AI/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
+              "https://github.com/unlgame/codex-host/releases/download/v1.2.3/codexhost-1.2.3-macos-arm64.dmg",
           },
         ],
       }),
@@ -1213,5 +1192,131 @@ describe("Host update coordinator", () => {
     expect(result.error).toContain("http://proxy.internal:8080");
     expect(result.error).not.toContain("bob");
     expect(result.error).not.toContain("topsecret");
+  });
+
+  it("caches check() within TTL, serves stale cache immediately with background refresh, and bypasses cache on force", async () => {
+    const fixture = await npmFixture();
+    let clockMs = 1_700_000_000_000;
+    const fetchLatest = vi
+      .fn<() => Promise<CodexhostLatestRelease>>()
+      .mockResolvedValueOnce(release("1.2.2"))
+      .mockResolvedValueOnce(release("1.2.3"))
+      .mockResolvedValueOnce(release("1.2.4"));
+
+    const coordinator = createHostUpdateCoordinator({
+      ...fixture,
+      platform: "darwin",
+      architecture: "arm64",
+      fetchLatest,
+      checkCacheTtlMs: 10_000,
+      now: () => clockMs,
+    });
+
+    try {
+      const first = await coordinator.check();
+      expect(first).toMatchObject({
+        latestVersion: "1.2.2",
+        updateAvailable: false,
+        checkedAt: clockMs,
+      });
+      expect(first.stale).toBeUndefined();
+      expect(fetchLatest).toHaveBeenCalledTimes(1);
+
+      // Within TTL: returns cached result without calling remote discovery.
+      clockMs += 4_000;
+      const cached = await coordinator.check();
+      expect(cached).toMatchObject({
+        latestVersion: "1.2.2",
+        checkedAt: 1_700_000_000_000,
+      });
+      expect(cached.stale).toBeUndefined();
+      expect(fetchLatest).toHaveBeenCalledTimes(1);
+
+      // Past TTL: returns stale cached snapshot immediately and refreshes silently in background.
+      clockMs += 10_000;
+      const staleResult = await coordinator.check();
+      expect(staleResult).toMatchObject({
+        latestVersion: "1.2.2",
+        checkedAt: 1_700_000_000_000,
+        stale: true,
+      });
+      await vi.waitFor(() => expect(fetchLatest).toHaveBeenCalledTimes(2));
+
+      // Subsequent read observes the refreshed background result without another network call.
+      await vi.waitFor(async () => {
+        const refreshed = await coordinator.check();
+        expect(refreshed.latestVersion).toBe("1.2.3");
+        expect(refreshed.stale).toBeUndefined();
+      });
+      expect(fetchLatest).toHaveBeenCalledTimes(2);
+
+      // Explicit force refresh bypasses the fresh TTL cache.
+      clockMs += 1_000;
+      const forced = await coordinator.check({ force: true });
+      expect(forced).toMatchObject({
+        latestVersion: "1.2.4",
+        updateAvailable: true,
+        checkedAt: clockMs,
+      });
+      expect(fetchLatest).toHaveBeenCalledTimes(3);
+    } finally {
+      coordinator.dispose?.();
+    }
+  });
+
+  it("caches multi-version release history and degrades gracefully to cached latest release when offline", async () => {
+    const fixture = await npmFixture();
+    let clockMs = 1_700_000_000_000;
+    const fetchRecentReleases = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([
+        {
+          version: "1.2.3",
+          tagName: "v1.2.3",
+          publishedAt: "2026-12-23T00:00:00Z",
+          releaseNotes: "Release 1.2.3",
+          releaseNotesUrl: "https://github.com/BytePioneer-AI/codex-host/releases/tag/v1.2.3",
+        },
+        {
+          version: "1.2.2",
+          tagName: "v1.2.2",
+          publishedAt: "2026-12-22T00:00:00Z",
+          releaseNotes: "Release 1.2.2",
+          releaseNotesUrl: "https://github.com/BytePioneer-AI/codex-host/releases/tag/v1.2.2",
+        },
+      ]);
+
+    const coordinator = createHostUpdateCoordinator({
+      ...fixture,
+      platform: "darwin",
+      architecture: "arm64",
+      fetchLatest: async () => release("1.2.3"),
+      fetchRecentReleases,
+      releaseHistoryTtlMs: 60_000,
+      now: () => clockMs,
+    });
+
+    try {
+      await coordinator.check();
+      // First history fetch fails (offline) -> degrades cleanly to the latest cached release.
+      const degraded = await coordinator.releases!({ limit: 8 });
+      expect(degraded.degraded).toBe(true);
+      expect(degraded.releases).toHaveLength(1);
+      expect(degraded.releases[0]?.version).toBe("1.2.3");
+
+      // Next fetch succeeds and is cached within TTL.
+      clockMs += 5_000;
+      const fresh = await coordinator.releases!({ limit: 8 });
+      expect(fresh.degraded).toBeUndefined();
+      expect(fresh.releases.map((entry) => entry.version)).toEqual(["1.2.3", "1.2.2"]);
+      expect(fetchRecentReleases).toHaveBeenCalledTimes(2);
+
+      const cached = await coordinator.releases!({ limit: 8 });
+      expect(cached.releases.map((entry) => entry.version)).toEqual(["1.2.3", "1.2.2"]);
+      expect(fetchRecentReleases).toHaveBeenCalledTimes(2);
+    } finally {
+      coordinator.dispose?.();
+    }
   });
 });

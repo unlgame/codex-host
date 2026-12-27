@@ -104,10 +104,18 @@ jobs:
           else
             create_flags=(--latest)
           fi
+          MANIFEST="$RUNNER_TEMP/release-manifest.json"
+          node scripts/release/release-manifest.mjs \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --name "codexhost ${VERSION}" \
+            --prerelease "$PRERELEASE" \
+            --output "$MANIFEST" \
+            "$ARTIFACT"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ARTIFACT" --clobber --repo "${{ github.repository }}"
+            gh release upload "$TAG" "$ARTIFACT" "$MANIFEST" --clobber --repo "${{ github.repository }}"
           else
-            gh release create "$TAG" "$ARTIFACT" \
+            gh release create "$TAG" "$ARTIFACT" "$MANIFEST" \
               --repo "${{ github.repository }}" \
               --title "codexhost ${VERSION} windows-x64" \
               --generate-notes \

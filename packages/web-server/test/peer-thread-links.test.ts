@@ -62,6 +62,8 @@ it("translates outbound thread:// links across self, paired, unpaired, third-hos
   // Mixed Markdown + bare links + Chinese/English punctuation + Desktop SSH + non-thread URLs.
   const mixed = [
     `（thread://t-b?hostId=${encodeURIComponent(hostIdB)}）！thread://t-a?hostId=local! `,
+    `[child](thread://foo）bar?hostId=${encodeURIComponent(hostIdB)}) [encoded](<thread://foo%EF%BC%89bar?hostId=${encodeURIComponent(hostIdB)}>) thread://colon?hostId=local: `,
+    "[explicit](thread://foo?hostId=local:) ",
     "看下 [@A 会话](thread://t-a?hostId=local)，",
     `再看 [@B 会话](thread://t-b?hostId=${encodeURIComponent(hostIdB)}) 和 `,
     `thread://t-c?hostId=${encodeURIComponent(hostIdC)}；`,
@@ -74,6 +76,8 @@ it("translates outbound thread:// links across self, paired, unpaired, third-hos
     translateThreadLinksForPeer(mixed, ctx),
     [
       "（thread://t-b?hostId=local）！thread://t-a?hostId=remote-peer%3Apeer-a-on-b! ",
+      "[child](thread://foo）bar?hostId=local) [encoded](<thread://foo%EF%BC%89bar?hostId=local>) thread://colon?hostId=remote-peer%3Apeer-a-on-b: ",
+      "[explicit](thread://foo?hostId=local:) ",
       `看下 [@A 会话](thread://t-a?hostId=${encodeURIComponent("remote-peer:peer-a-on-b")})，`,
       "再看 [@B 会话](thread://t-b?hostId=local) 和 ",
       `thread://t-c?hostId=${encodeURIComponent("remote-peer:peer-c-on-b")}；`,
@@ -144,6 +148,10 @@ it("unambiguously restores inbound remote-peer:* links while leaving hostId=loca
     "[child 1](codex://threads/b98a2569-fb7c-4632-8220-7c8af909294f) ",
     "- [child 2](thread://child-2): completed\n",
     "看「thread://child-5」和（codex://threads/child-6）中的回复。 ",
+    "[child](codex://threads/foo）bar) [angle](<thread://foo.>) [encoded](codex://threads/foo%EF%BC%89bar) ",
+    "[back](<thread://foo）bar?hostId=remote-peer%3Apeer-c-on-b>) ",
+    "codex://threads/colon: ",
+    " [invalid](codex://threads/foo）bar?extra=1) [invalid](thread://foo）bar?hostId=local&extra=1) ",
     "看下 codex://threads/child-3! 和 thread://child-4。 ",
     "保留: [@A](thread://t-a?hostId=local) ",
     `[@C](thread://t-c?hostId=${encodeURIComponent("remote-peer:peer-c-on-b")}) `,
@@ -160,6 +168,10 @@ it("unambiguously restores inbound remote-peer:* links while leaving hostId=loca
       `[child 1](thread://b98a2569-fb7c-4632-8220-7c8af909294f?hostId=${encodedB}) `,
       `- [child 2](thread://child-2?hostId=${encodedB}): completed\n`,
       `看「thread://child-5?hostId=${encodedB}」和（thread://child-6?hostId=${encodedB}）中的回复。 `,
+      `[child](thread://foo）bar?hostId=${encodedB}) [angle](<thread://foo.?hostId=${encodedB}>) [encoded](thread://foo%EF%BC%89bar?hostId=${encodedB}) `,
+      "[back](<thread://foo）bar?hostId=remote-peer%3Apeer-c-on-a>) ",
+      `thread://colon?hostId=${encodedB}: `,
+      " [invalid](codex://threads/foo）bar?extra=1) [invalid](thread://foo）bar?hostId=local&extra=1) ",
       `看下 thread://child-3?hostId=${encodedB}! 和 thread://child-4?hostId=${encodedB}。 `,
       "保留: [@A](thread://t-a?hostId=local) ",
       `[@C](thread://t-c?hostId=${encodeURIComponent("remote-peer:peer-c-on-a")}) `,
@@ -202,8 +214,14 @@ it("translates outbound and inbound remote delegation mention links across peer 
     "[@本机 · Codex](subagent://codexhost-remote/local/codex) ",
     "[@本机](subagent://codexhost-remote/local) ",
     `[@Mac Studio · Pi](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi) `,
-    `[@Home Mini · Antigravity](subagent://codexhost-remote/${encodeURIComponent(hostIdC)}/antigravity) `,
-    `[@Unpaired](subagent://codexhost-remote/${encodeURIComponent(hostIdD)}/codex)`,
+    `[@Mac Studio · Pi · Fast](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/m/codex-alice%2Fgpt-5.4~fast/t/high) `,
+    `[@Home Mini · Antigravity](subagent://codexhost-remote/${encodeURIComponent(hostIdC)}/antigravity/m/gemini-3%3Apro) `,
+    `[@Unpaired](subagent://codexhost-remote/${encodeURIComponent(hostIdD)}/codex) `,
+    `[@BadPct](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/m/%ZZ) `,
+    `[@TickModel](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/m/%60) `,
+    `[@SpaceThinking](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/t/high%20effort) `,
+    `[@BadCtrl](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/m/%00) `,
+    `[@BlankThinking](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/t/%20)`,
   ].join("");
 
   assert.equal(
@@ -212,14 +230,21 @@ it("translates outbound and inbound remote delegation mention links across peer 
       `[@本机 · Codex](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-a-on-b")}/codex) `,
       `[@本机](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-a-on-b")}) `,
       "[@Mac Studio · Pi](subagent://codexhost.pi) ",
-      `[@Home Mini · Antigravity](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-c-on-b")}/antigravity) `,
-      `[@Unpaired](subagent://codexhost-remote/${encodeURIComponent(hostIdD)}/codex)`,
+      "[@Mac Studio · Pi · Fast](subagent://codexhost.pi/m/codex-alice%2Fgpt-5.4~fast/t/high) ",
+      `[@Home Mini · Antigravity](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-c-on-b")}/antigravity/m/gemini-3%3Apro) `,
+      `[@Unpaired](subagent://codexhost-remote/${encodeURIComponent(hostIdD)}/codex) `,
+      `[@BadPct](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/m/%ZZ) `,
+      "[@TickModel](subagent://codexhost.pi/m/%60) ",
+      "[@SpaceThinking](subagent://codexhost.pi/t/high%20effort) ",
+      `[@BadCtrl](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/m/%00) `,
+      `[@BlankThinking](subagent://codexhost-remote/${encodeURIComponent(hostIdB)}/pi/t/%20)`,
     ].join(""),
   );
 
   const inbound = [
-    `[@A](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-a-on-b")}/codex) `,
+    `[@A](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-a-on-b")}/codex/m/gpt-5.4~fast/t/xhigh) `,
     `[@C](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-c-on-b")}) `,
+    `[@BadInbound](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-a-on-b")}/codex/m/%ZZ) `,
     "[@Local](subagent://codexhost-remote/local)",
   ].join("");
   assert.equal(
@@ -229,8 +254,9 @@ it("translates outbound and inbound remote delegation mention links across peer 
         nodeId === "node-a" ? "local" : nodeId === "node-c" ? hostIdC : undefined,
     }),
     [
-      "[@A](subagent://codexhost-remote/local/codex) ",
+      "[@A](subagent://codexhost-remote/local/codex/m/gpt-5.4~fast/t/xhigh) ",
       `[@C](subagent://codexhost-remote/${encodeURIComponent(hostIdC)}) `,
+      `[@BadInbound](subagent://codexhost-remote/${encodeURIComponent("remote-peer:peer-a-on-b")}/codex/m/%ZZ) `,
       "[@Local](subagent://codexhost-remote/local)",
     ].join(""),
   );

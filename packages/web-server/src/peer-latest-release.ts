@@ -6,10 +6,9 @@
  */
 import * as c from "@codexhost/shared-contracts";
 import {
+  FORK_GITHUB_REPO,
   compareSemanticVersions,
-  fetchLatestCnbRelease,
   fetchLatestGitHubManifestRelease,
-  fetchLatestR2Release,
   raceReleaseDiscovery,
 } from "@codexhost/update-manager";
 
@@ -218,9 +217,9 @@ export class PeerLatestReleaseCache {
         timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
         freshnessWaitMs: this.options.freshnessWaitMs ?? DEFAULT_FRESHNESS_WAIT_MS,
         getVersion: (version) => version,
-        fetchGitHub: resolveFrom("GitHub", fetchLatestGitHubManifestRelease),
-        fetchCnb: resolveFrom("CNB", fetchLatestCnbRelease),
-        fetchR2: resolveFrom("R2", fetchLatestR2Release),
+        fetchGitHub: resolveFrom("GitHub", (options) =>
+          fetchLatestGitHubManifestRelease({ ...options, githubRepo: FORK_GITHUB_REPO }),
+        ),
       });
     } catch {
       return null;

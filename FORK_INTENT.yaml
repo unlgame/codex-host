@@ -8,6 +8,10 @@ intent: >
   set of behavioural patches kept from earlier fork work (claude-code launcher
   and verbatim-quoting fixes, external-thread refresh against the stored
   record, renderer plugin route identity assertions).
+  Built-in codexhost update discovery is pinned to unlgame/codex-host (GitHub
+  release manifest/API) so upstream releases cannot overwrite fork builds; the
+  fork Windows release workflow publishes release-manifest.json alongside the
+  installer.
   The Desktop "organization settings" gate bypass was removed in v0.15.1:
   measured logs on Desktop 26.1023 show the launcher's --inspect argument never
   reaches the AppX-activated Desktop, the real app-server is spawned, and
@@ -26,6 +30,16 @@ own:
       rationale: 'fork patch: forward verbatim quoting to the model inspector'
     - pattern: 'packages/host-runtime/src/external-thread-runtime.ts'
       rationale: 'fork patch: refresh reads the stored record instead of the in-memory copy, and surfaces the real error message instead of a generic -32081'
+    - pattern: 'packages/update-manager/src/github-release.ts'
+      rationale: 'fork patch: default update discovery repository is unlgame/codex-host; official upstream identity remains for mirror eligibility only'
+    - pattern: 'packages/update-manager/src/release-manifest.ts'
+      rationale: 'fork patch: release manifest and announcement discovery default to unlgame/codex-host'
+    - pattern: 'packages/update-manager/src/cnb-release.ts'
+      rationale: 'fork patch: default release discovery repository is unlgame/codex-host so upstream CNB/R2 mirrors are not raced'
+    - pattern: 'packages/update-manager/src/github-cli-release.ts'
+      rationale: 'fork patch: gh CLI fallback reads unlgame/codex-host/releases/latest'
+    - pattern: 'packages/web-server/src/peer-latest-release.ts'
+      rationale: 'fork patch: peer latest-version checks read only the fork GitHub manifest'
     - pattern: 'Cargo.toml'
       rationale: 'fork version must stay above the latest upstream tag'
     - pattern: 'package.json'
@@ -37,6 +51,8 @@ follow:
 invariants:
   - id: keep-updater-pin
     description: 'The launcher must keep injecting CODEX_SPARKLE_ENABLED=false into the Desktop environment; dropping it lets Desktop auto-update past the pinned build.'
+  - id: keep-codexhost-updater-fork
+    description: 'Built-in codexhost update discovery and the peer latest-version check must target unlgame/codex-host only (no upstream CNB/R2 race), and windows-release.yml must publish release-manifest.json alongside the installer; otherwise upstream releases overwrite fork builds and drop the clawgod adaptation.'
   - id: keep-windows-release
     description: 'The fork-only .github/workflows/windows-release.yml pipeline must survive syncs unchanged.'
   - id: keep-behavioural-patches

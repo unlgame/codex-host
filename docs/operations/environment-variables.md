@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | `CODEXHOST_DATA_DIR` | 指定 `codexhost` 持久化数据目录（日志、设置、映射、缓存等）。 | `~/.codexhost`（绝对路径） | 仅环境变量或 CLI `--data` |
 | `CODEXHOST_PLUGIN_DIRECTORY` | 覆盖用户侧 Harness 插件扫描目录（不影响发行包内置 `plugins/`）。 | `<数据目录>/plugins`（必须为绝对路径） | 无 |
-| `CODEXHOST_WORKTREES_DIR` | 覆盖委派 `--worktree` 创建独立 Git worktree 的统一根目录。 | `<数据目录>/worktrees`（自动分流） | 无 |
+| `CODEXHOST_WORKTREES_DIR` | 覆盖委派 `--worktree` 与群聊隔离工作区创建独立 Git worktree 的统一根目录（高于设置页自定义目录）。 | `${数据目录}-worktrees`（默认 `~/.codexhost-worktrees`，跨盘自动分流至 `<卷根>/.codexhost-worktrees`） | 支持 UI 配置（设置页「资源管理 → 存储与 Worktrees」/ `<数据目录>/worktree-storage-v1.json`） |
 | `CODEXHOST_UI_LOCALE` | 覆盖启动器、控制台与 Web 配对提示的界面语言。 | 跟随系统 `LC_ALL` / `LANG`（如 `zh-CN`、`en-US`） | Web 界面语言可在 Web 设置页切换 |
 | `CODEXHOST_TELEMETRY` | 控制匿名产品统计开关；设为禁用值立即停止全部出站上报。 | 默认开启；支持 `0` / `false` / `off` / `no` / `none` 关闭 | `<数据目录>/telemetry-v1.json`（`"enabled": false`） |
 | `CODEXHOST_TELEMETRY_URL` | 覆盖匿名产品统计上报基址，或设为 `off` 关闭上报。 | 官方默认端点；支持 `http(s)://...` 或 `off` | `<数据目录>/telemetry-v1.json` |
@@ -29,7 +29,8 @@
 | --- | --- | --- | --- |
 | `CODEXHOST_INSTALL_ROOT` | 指定便携版或绿色解压版 Codex Desktop 安装根目录（包含 `app/ChatGPT.exe` 或直接包含 `ChatGPT.exe`）。 | 自动探测系统已安装的 Codex Desktop | CLI `--custom-install` |
 | `CODEXHOST_STOCK_CODEX_PATH` | 指定官方 `codex` CLI 可执行文件路径。 | 自动探测 Desktop 内置或本机 `codex` | CLI `--stock-codex` |
-| `CODEXHOST_DESKTOP_SHELL_PATH` | 覆盖 CodexHost 独立原生桌面壳可执行文件路径。 | 发行包内置桌面壳 | 无 |
+| `CODEXHOST_DESKTOP_SHELL_PATH` | 覆盖 CodexHost 独立 Electron 桌面壳可执行文件路径。 | 发行包内置或 npm 运行时缓存的 Electron 桌面壳 | 无 |
+| `CODEXHOST_RUNTIME_CACHE_DIR` | 覆盖 npm 桌面壳 Electron 运行时共享缓存根目录。 | `<数据目录>/runtime`（仅接受绝对路径，相对路径会被忽略） | 无 |
 | `CODEXHOST_DESKTOP_PROXY_SERVER` | 仅 Windows：为通过 CodexHost 启动的官方 Codex Desktop 单独配置 Chromium 代理服务器。 | 不设置（沿用系统代理）；`http://host[:port]` 或 `https://host[:port]` | 无 |
 | `CODEXHOST_DESKTOP_PROXY_BYPASS_LIST` | 仅 Windows：配合 `CODEXHOST_DESKTOP_PROXY_SERVER` 设置分号分隔的 Chromium 代理绕过规则（不可包含 `<-loopback>`）。 | 空 | 无 |
 | `CODEXHOST_DISABLE_WAYLAND` | 仅 Linux：禁用自动附加的 Wayland Ozone/IME 参数，回退到 XWayland/X11。 | Wayland 会话默认启用；设为 `1` 或 `true` 禁用 | 无 |
@@ -64,6 +65,7 @@
 | `CODEXHOST_ALLOW_LOOPBACK_PEERS` | 允许 Peer Hub 连接回环地址的远端 `codexhost web`（默认因 SSRF 防护拒绝）。 | 默认拒绝；设为 `1` 允许 | 常规远端主机直接在 Web 设置页添加 |
 | `CODEXHOST_DISABLE_PEER_PAIRING` | 禁用 `/api/peer/v1/peers` 与 SSH 互配引入端点。 | 默认开启；设为 `1` 禁用 | 无 |
 | `CODEXHOST_DISABLE_PEER_DELEGATION` | 禁用 `/api/peer/v1/delegation` 跨机委派端点。 | 默认开启；设为 `1` 禁用 | 无 |
+| `CODEXHOST_DISABLE_PEER_TERMINALS` | 禁用 `/api/peer/v1/terminals/*` 远端侧栏终端端点及相关能力声明。 | 默认开启；设为 `1` 禁用 | 无 |
 | `CODEXHOST_RELAY_DATA_DIR` | 自建 `remote-relay` 服务端保存证书与注册名称的数据目录。 | `./data`（Docker 镜像默认 `/data`） | CLI `--data-dir` |
 | `CODEXHOST_RELAY_ACME_DIRECTORY` | 覆盖 `remote-relay` 与 Web 端自动申请证书使用的 ACME 目录 URL（如 Let's Encrypt staging 或自建 CA）。 | 默认生产 ACME 目录 | 无 |
 | `CODEXHOST_SSH_ASKPASS_TIMEOUT_MS` | 覆盖内置跨平台 OpenSSH `SSH_ASKPASS` 交互回调超时时间（毫秒）。 | `120000`（正整数） | 无 |

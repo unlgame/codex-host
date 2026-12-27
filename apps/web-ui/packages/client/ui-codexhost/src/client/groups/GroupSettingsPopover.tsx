@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
-import { ChevronRight, Users } from "lucide-react";
+import { ArrowRight01Icon, LinkSquare02Icon, UserMultiple02Icon } from "@hugeicons/core-free-icons";
 import {
   MAX_GROUP_AGENT_HOPS,
   resolveGroupMaxAgentHops,
@@ -27,6 +27,7 @@ import {
   Menu,
   PortalContainerProvider,
   Switch,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { SelectField } from "../SelectField.tsx";
 import { canConfigureGroupRoomAvatar, parseGroupMaxAgentHopsInput } from "./derive.ts";
@@ -40,6 +41,7 @@ import {
   type PendingReplyPolicy,
   type ReplyPolicySelectionId,
 } from "./reply-target.ts";
+import { buildGroupRoomWindowRoute, openRouteInNewWindow } from "../open-in-new-window.ts";
 import type { GroupStore } from "./store.ts";
 import css from "./GroupSettingsPopover.module.css";
 
@@ -716,18 +718,13 @@ export function GroupSettingsContent({
                 }}
               >
                 <span className={css.membersEntryLeft}>
-                  <Users
-                    size={14}
-                    strokeWidth={1.7}
-                    className={css.membersEntryIcon}
-                    aria-hidden="true"
-                  />
+                  <UiIcon icon={UserMultiple02Icon} size={14} className={css.membersEntryIcon} />
                   <span className={css.membersEntryLabel}>{t("settings.members.manageEntry")}</span>
                   <span className={css.membersEntryCount}>{members.length}</span>
                 </span>
                 <span className={css.membersEntryRight}>
                   <span>{t("settings.members.manageAction")}</span>
-                  <ChevronRight size={14} strokeWidth={1.7} aria-hidden="true" />
+                  <UiIcon icon={ArrowRight01Icon} size={14} />
                 </span>
               </button>
             </>
@@ -747,6 +744,24 @@ export function GroupSettingsContent({
           >
             {room.pinned ? <IconPinFillRegular size={13} /> : <IconPinOutlineRegular size={13} />}
             <span>{room.pinned ? t("settings.unpin") : t("settings.pin")}</span>
+          </button>
+
+          <button
+            type="button"
+            className={css.pinBtn}
+            onClick={() => {
+              handleClose();
+              void openRouteInNewWindow(buildGroupRoomWindowRoute(room.roomId), room.title).then(
+                (result) => {
+                  if (!result.ok) {
+                    onNotify(t("settings.openInNewWindowFailed", { message: result.error }));
+                  }
+                },
+              );
+            }}
+          >
+            <UiIcon icon={LinkSquare02Icon} size={13} />
+            <span>{t("settings.openInNewWindow")}</span>
           </button>
 
           <button

@@ -42,7 +42,7 @@ function tokenizeSshArgs(input: string): string[] {
     if (
       ch === "\\" &&
       next &&
-      (next === "\\" || next === '"' || next === "'" || (!quote && /\s/u.test(next)))
+      (next === "\\" || next === '"' || next === "'" || (!quote && next === " "))
     ) {
       current += next;
       i += 1;
@@ -60,10 +60,9 @@ function tokenizeSshArgs(input: string): string[] {
 }
 
 function parseDirective(rawLine: string): { key: string; args: string[] } | undefined {
-  const match = /^([A-Za-z][A-Za-z0-9]*)(?:\s*=\s*|\s+)(.*)$/u.exec(rawLine.trim());
-  if (!match?.[1] || !match[2]) return undefined;
-  const args = tokenizeSshArgs(match[2]);
-  return args.length ? { key: match[1].toLowerCase(), args } : undefined;
+  const match = /^([A-Za-z][A-Za-z0-9]*)(?:(?:\s*=\s*|\s+)(.*))?$/u.exec(rawLine.trim());
+  if (!match?.[1]) return undefined;
+  return { key: match[1].toLowerCase(), args: tokenizeSshArgs(match[2] ?? "") };
 }
 
 function globSegmentToRegExp(segment: string): RegExp {
@@ -157,6 +156,7 @@ function parseSshConfigFile(
   visited: Set<string>,
   depth: number,
   entriesByAlias: Map<string, SshConfigHostEntry>,
+  portSeenByAlias: Set<string>,
 ): void {
   const canonical = resolve(filePath);
   if (depth > MAX_INCLUDE_DEPTH || visited.has(canonical)) return;
@@ -177,7 +177,15 @@ function parseSshConfigFile(
     if (directive.key === "include") {
       for (const pattern of directive.args) {
         for (const included of expandIncludePattern(pattern, sshDir, homeDir)) {
-          parseSshConfigFile(included, sshDir, homeDir, visited, depth + 1, entriesByAlias);
+          parseSshConfigFile(
+            included,
+            sshDir,
+            homeDir,
+            visited,
+            depth + 1,
+            entriesByAlias,
+            portSeenByAlias,
+          );
         }
       }
       continue;
@@ -201,7 +209,7 @@ function parseSshConfigFile(
       continue;
     }
 
-    if (activeAliases.length === 0) continue;
+    if (activeAliases.length === 0 || directive.args.length === 0) continue;
 
     // OpenSSH uses first-match-wins per directive.
     for (const alias of activeAliases) {
@@ -223,10 +231,14 @@ function parseSshConfigFile(
           break;
         }
         case "port": {
-          if (entry.port === undefined) {
-            const parsed = Number.parseInt(directive.args[0]!, 10);
-            if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-              entry.port = parsed;
+          if (!portSeenByAlias.has(alias)) {
+            portSeenByAlias.add(alias);
+            const rawPort = directive.args[0]!;
+            if (/^\d+$/u.test(rawPort)) {
+              const parsed = Number.parseInt(rawPort, 10);
+              if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+                entry.port = parsed;
+              }
             }
           }
           break;
@@ -254,6 +266,6 @@ export function readSshConfigHosts(options: ReadSshConfigOptions = {}): SshConfi
   const configPath = options.configPath ?? join(homeDir, ".ssh", "config");
   const sshDir = dirname(resolve(configPath));
   const entriesByAlias = new Map<string, SshConfigHostEntry>();
-  parseSshConfigFile(configPath, sshDir, homeDir, new Set(), 0, entriesByAlias);
+  parseSshConfigFile(configPath, sshDir, homeDir, new Set(), 0, entriesByAlias, new Set());
   return [...entriesByAlias.values()];
 }

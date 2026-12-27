@@ -73,7 +73,7 @@ function windowsInstallerDownloadUrl(window: Window | null | undefined, version:
   const hints = navigator ? rendererUserAgentData(navigator) : undefined;
   const identity = `${hints?.architecture ?? ""} ${hints?.platform ?? ""} ${navigator?.platform ?? ""} ${navigator?.userAgent ?? ""}`;
   const architecture = /arm64|aarch64|\barm\b/iu.test(identity) ? "arm64" : "x64";
-  return `https://github.com/BytePioneer-AI/codex-host/releases/download/v${version}/codexhost-${version}-windows-${architecture}.exe`;
+  return `https://github.com/unlgame/codex-host/releases/download/v${version}/codexhost-${version}-windows-${architecture}.exe`;
 }
 
 function panelIconName(view: string): RendererSettingsIconName {

@@ -40,6 +40,8 @@ own:
       rationale: 'fork patch: gh CLI fallback reads unlgame/codex-host/releases/latest'
     - pattern: 'packages/web-server/src/peer-latest-release.ts'
       rationale: 'fork patch: peer latest-version checks read only the fork GitHub manifest'
+    - pattern: 'packages/renderer-extension/src/settings/updates-page.ts'
+      rationale: 'fork patch: manual Windows installer download link points at unlgame/codex-host releases'
     - pattern: 'Cargo.toml'
       rationale: 'fork version must stay above the latest upstream tag'
     - pattern: 'package.json'
